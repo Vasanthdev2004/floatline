@@ -1,0 +1,154 @@
+# Floatline
+
+An AI agent that holds an Agent ID borrows working capital against a customer payment that is
+already locked in escrow. The credit it earns or loses stays with its Agent ID.
+
+Runs on BNB Chain (BSC mainnet, chain 56). Settlement token: BSC USDT.
+
+> **Status:** contracts, the skill and the backend (data merchant plus read-only API) are
+> built and tested. Nothing is deployed yet, so `skills/floatline/config.json` has no contract
+> addresses. The website is not in this repository yet.
+
+## How it works
+
+A customer locks the job price in `JobVault`. The operator, the agent doing the job, can draw
+an advance from `FloatPool`, a pool funded only by the team. The operator does the work and
+delivers. When the customer accepts, one transaction repays the pool first (principal plus a
+2% fee) and pays the operator the rest. Each credited repayment raises the operator's advance
+rate by 5 points and its limit by 0.50 USDT; each write-off lowers the rate by 15 points.
+
+- **Agent ID is the gate.** Only an Agent ID holder can create a job or borrow. There is no
+  admin allowlist of operators.
+- **Credit is keyed by Agent ID**, not by wallet address: advance rate, limit, repayments and
+  every write-off. The ID is `keccak256` of the raw handle, which is also the registry's token
+  ID. A written-off operator cannot reset by moving to a new wallet.
+- **Both parties are checked and recorded.** The operator and the customer must hold different
+  Agent IDs. Their IDs are snapshotted on the job and must still match when the job is funded
+  and when an advance is drawn.
+- **Derived job IDs:** `keccak256(chainid, vault, operator, salt)`, so nobody can take another
+  operator's job ID.
+- **Bounded underwriting.** Advance = min(rate × price, the ID's remaining limit, the admin
+  cap, the job's budget). Losses never refill an ID's limit. Credit is earned only when the
+  customer accepts, the principal is at least 1 USDT, and at most once per operator-customer
+  pair. During the pilot only jobs for Safe-approved customers can draw.
+- **Hard ceilings in bytecode:** 100 USDT lifetime exposure (open advances plus everything ever
+  written off), 10 USDT per advance, 20 USDT per job.
+- **Single-use expense receipts**, an 18-decimal token check, and deployment with the Safe as
+  admin, paused, with no powers left on the deployer key.
+- **Exits never read the registry.** Settle, refund, dispute, cancel and withdraw work with
+  both contracts paused and the registry unavailable.
+
+## Layout
+
+```
+contracts/
+  src/AgentIdGate.sol   identity check shared by both contracts
+  src/JobVault.sol      escrow, job states, settlement
+  src/FloatPool.sol     team pool, advances, credit per Agent ID
+  script/Deploy.s.sol   deploys both, paused, Safe as admin
+  test/                 unit, fuzz, invariant, deploy-runbook and BSC fork tests
+skills/floatline/
+  SKILL.md              instructions an AI agent follows to run a job through the Agentic Wallet
+  scripts/floatline.mjs  helper CLI: reads state and builds calldata; never signs or sends
+  config.json           chain, contract, token and merchant addresses
+  test/e2e.mjs          the whole job flow through the helper, on a local chain
+backend/
+  src/                  data merchant and read-only API (Hono, SQLite), no private key
+  scripts/              gate-tracker.mjs (the 30-holder count), build-datasets.mjs
+  datasets/             the datasets the merchant sells, built from chain data
+  test/e2e.mjs          merchant rules and every API route, on a local chain
+PERMISSIONS.md          who controls what, and what nobody controls
+DISPUTE-POLICY.md       how a disputed delivery is decided
+```
+
+## Build and test
+
+Needs [Foundry](https://getfoundry.sh).
+
+```
+git submodule update --init --recursive
+cd contracts
+forge build
+forge test
+```
+
+The BSC fork tests are skipped unless `BSC_RPC_URL` is set:
+
+```
+BSC_RPC_URL=<a BSC RPC> forge test --match-contract BscForkTest -vv
+```
+
+They run one full job and one refunded job against the real registry
+(`0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F`) and the real USDT
+(`0x55d398326f99059fF775485246999027B3197955`).
+
+## The skill
+
+Every holder uses Floatline through `skills/floatline`. The helper builds calldata; every
+transaction then goes through `baw contract-call preview`, the user's explicit yes, and
+`baw contract-call execute`.
+
+```
+cd skills/floatline
+npm install
+node scripts/floatline.mjs help
+npm test          # needs `forge build` in contracts/ and anvil
+```
+
+After deployment, put the JobVault and FloatPool addresses, the deployment block, the
+merchant address and the API URL in `skills/floatline/config.json`. The backend reads the same
+file.
+
+## The backend
+
+`backend/` is one server: the data merchant (`/catalog`, `/dataset/:id`) and the read-only
+API the website uses (`/api/stats`, `/api/jobs`, `/api/jobs/:id`, `/api/credit/:address`,
+`/api/pool`, `/api/gate`). It holds no private key. The routes and response shapes are in
+[backend/README.md](backend/README.md).
+
+```
+cd backend
+npm install
+npm start         # http://localhost:8787
+npm test          # needs `forge build` in contracts/, `npm install` in skills/floatline, and anvil
+npm run gate      # distinct Agent ID holders that have interacted, for the 30-holder gate
+```
+
+Many public BSC nodes keep event logs for only a few hours. The backend refuses to index a
+range it cannot verify instead of silently missing events, so for anything but a continuously
+running server, set `logsRpcUrls` to a node with full log history. See the backend README.
+
+## Who controls what
+
+[PERMISSIONS.md](PERMISSIONS.md) lists every power the team's Safe has and what nobody can
+do. [DISPUTE-POLICY.md](DISPUTE-POLICY.md) is how a disputed delivery is decided. During the
+pilot the team supplies the only advance-eligible customers and also controls the Safe that
+resolves disputes; that is not independent arbitration.
+
+## Mainnet runbook
+
+1. Create the Safe on BSC.
+2. `forge script script/Deploy.s.sol` with `FLOATLINE_SAFE` set. Both contracts deploy paused
+   with the Safe as admin.
+3. Verify both on BscScan.
+4. Safe: `vault.wireFloatPool(pool)`, `pool.wireJobVault(vault)`.
+5. Safe: `pool.setCaps(100e18, 2e18)`, `vault.setMaxJobPayment(5e18)`.
+6. Safe: `pool.grantAdvanceEligibleCustomer(wallet)` for each pilot customer.
+7. Safe: `pool.setPaused(false)`. The pool's pause blocks deposits, so it is lifted before
+   seeding. Nothing can be borrowed yet: the vault is still paused, so no job can be funded.
+8. Safe: approve the exact seed amount, then `pool.deposit(seed, safe)`.
+9. Safe: `vault.setPaused(false)`.
+10. Smoke job, then publish the deployment manifest here.
+
+`test/DeployScript.t.sol` runs steps 2 to 10 in this order.
+
+## What this does not claim
+
+Agent ID is not collateral. Repayment is not guaranteed: an operator can refund a job and keep
+the advance, and the pool takes that loss. There are no returns or yield for anyone; the pool
+is funded only by the team. The contracts cannot force an operator to spend an advance on the
+job.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
