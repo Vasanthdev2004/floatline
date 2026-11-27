@@ -1,0 +1,40 @@
+{
+  "id": "agent-id-claims",
+  "title": "Agent ID claims per hour, 2026-11-27T08:00:00.000Z to 2026-11-27T12:00:00.000Z (UTC)",
+  "chain": "BNB Smart Chain (56)",
+  "generatedAt": "2026-11-27T12:26:13.884Z",
+  "source": "Read directly from a BSC RPC node.",
+  "window": {
+    "fromUTC": "2026-11-27T08:00:00.000Z",
+    "toUTC": "2026-11-27T12:00:00.000Z",
+    "fromBlock": 136002835,
+    "toBlock": 136034830
+  },
+  "contract": "0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F",
+  "method": "Counted ERC-721 Transfer logs from the zero address (mints) emitted by the Agent ID registry, grouped by the UTC hour of the block. Before counting, the node was checked to really serve logs for the whole window.",
+  "granularity": "hour",
+  "totalClaims": 132,
+  "claims": [
+    {
+      "hour": "2026-11-27T08:00Z",
+      "claims": 37
+    },
+    {
+      "hour": "2026-11-27T09:00Z",
+      "claims": 32
+    },
+    {
+      "hour": "2026-11-27T10:00Z",
+      "claims": 28
+    },
+    {
+      "hour": "2026-11-27T11:00Z",
+      "claims": 35
+    }
+  ],
+  "notes": [
+    "One Agent ID per Binance user, so each claim is one user.",
+    "Counts are mints only; the registry is non-transferable.",
+    "This file covers only 4 whole hours: the node it was built from keeps event logs for a few hours. It is not a daily or weekly figure."
+  ]
+}

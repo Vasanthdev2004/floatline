@@ -1,0 +1,30 @@
+[
+  {
+    "id": "agent-id-claims",
+    "title": "Agent ID claims per hour (4 hours)",
+    "description": "How many Agent IDs were claimed in each hour from 2026-11-27T08:00:00.000Z to 2026-11-27T12:00:00.000Z UTC, counted from the registry's mint logs.",
+    "priceUSDT": "0.25",
+    "file": "agent-id-claims.json"
+  },
+  {
+    "id": "agent-id-handle-lengths",
+    "title": "Agent ID handle lengths (132 handles)",
+    "description": "Distribution of handle lengths among Agent IDs claimed from 2026-11-27T08:00:00.000Z to 2026-11-27T12:00:00.000Z UTC. Aggregate counts only, no handles.",
+    "priceUSDT": "0.15",
+    "file": "agent-id-handle-lengths.json"
+  },
+  {
+    "id": "bsc-network-activity-7d",
+    "title": "BSC network activity per day (2026-11-20 to 2026-11-26)",
+    "description": "Blocks per day, average block time, and sampled transactions per block and gas usage for the last 7 full UTC days.",
+    "priceUSDT": "0.20",
+    "file": "bsc-network-activity-7d.json"
+  },
+  {
+    "id": "bsc-stablecoin-supply",
+    "title": "Stablecoin supply on BSC (snapshot)",
+    "description": "Total supply of USDT, USDC, USD1, U on BSC at block 136038527 (2026-11-27T12:27:44.000Z).",
+    "priceUSDT": "0.10",
+    "file": "bsc-stablecoin-supply.json"
+  }
+]

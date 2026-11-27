@@ -1,0 +1,19 @@
+{
+  "name": "floatline-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Floatline data merchant and read-only API. Holds no private key: it only receives payments and reads the chain.",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node test/e2e.mjs",
+    "gate": "node scripts/gate-tracker.mjs",
+    "datasets": "node scripts/build-datasets.mjs"
+  },
+  "engines": { "node": ">=22.5" },
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "hono": "4.13.23",
+    "viem": "2.55.11"
+  }
+}

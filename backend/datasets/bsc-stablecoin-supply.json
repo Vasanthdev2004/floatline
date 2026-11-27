@@ -1,0 +1,48 @@
+{
+  "id": "bsc-stablecoin-supply",
+  "title": "Stablecoin supply on BSC at block 136038527",
+  "chain": "BNB Smart Chain (56)",
+  "generatedAt": "2026-11-27T12:26:13.884Z",
+  "source": "Read directly from a BSC RPC node.",
+  "block": 136038527,
+  "blockTimeUTC": "2026-11-27T12:27:44.000Z",
+  "method": "Called totalSupply(), decimals() and symbol() on each token contract at the one block above.",
+  "tokens": [
+    {
+      "token": "USDT",
+      "onChainSymbol": "USDT",
+      "address": "0x55d398326f99059fF775485246999027B3197955",
+      "decimals": 18,
+      "totalSupply": "9184991536.506259764116723649",
+      "totalSupplyRaw": "9184991536506259764116723649"
+    },
+    {
+      "token": "USDC",
+      "onChainSymbol": "USDC",
+      "address": "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d",
+      "decimals": 18,
+      "totalSupply": "1488999877.439803986446539541",
+      "totalSupplyRaw": "1488999877439803986446539541"
+    },
+    {
+      "token": "USD1",
+      "onChainSymbol": "USD1",
+      "address": "0x8d0D000Ee44948FC98c9B98A4FA4921476f08B0d",
+      "decimals": 18,
+      "totalSupply": "1097008575.210143120519285126",
+      "totalSupplyRaw": "1097008575210143120519285126"
+    },
+    {
+      "token": "U",
+      "onChainSymbol": "U",
+      "address": "0xcE24439F2D9C6a2289F741120FE202248B666666",
+      "decimals": 18,
+      "totalSupply": "1002493234.73846715",
+      "totalSupplyRaw": "1002493234738467150000000000"
+    }
+  ],
+  "notes": [
+    "Supply on BSC only; these tokens also exist on other chains.",
+    "totalSupply is as the contract reports it and can include tokens held by the issuer."
+  ]
+}

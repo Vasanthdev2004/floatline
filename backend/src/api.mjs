@@ -1,0 +1,389 @@
+// Read-only API for the website. Everything comes from the event index plus a few live
+// contract reads, cached briefly. Nothing here takes a name: lookups are by address or job ID,
+// and a .ai handle is only ever shown next to an address that is already on-chain in Floatline.
+
+import { parseEventLogs, getAddress, isAddress, isHex, toHex } from 'viem';
+import { VAULT_ABI, POOL_ABI, ERC20_ABI, REGISTRY_ABI } from './abi.mjs';
+import { lower, money, iso, ttlCache, mapLimit } from './chain.mjs';
+import { HttpError } from './merchant.mjs';
+
+const STATUSES = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled'];
+const HOLDER_TTL_S = 600;
+
+export function createApi({ cfg, db, client, indexer }) {
+  const cache = ttlCache(cfg.cacheMs);
+  const receipts = new Map();
+  const vault = lower(cfg.jobVault);
+  const pool = lower(cfg.floatPool);
+  const explorerTx = (h) => (cfg.explorer && h ? `${cfg.explorer}/tx/${h}` : null);
+  const explorerAddr = (a) => (cfg.explorer && a ? `${cfg.explorer}/address/${a}` : null);
+  const readVault = (functionName, args = []) => client.readContract({ address: cfg.jobVault, abi: VAULT_ABI, functionName, args });
+  const readPool = (functionName, args = []) => client.readContract({ address: cfg.floatPool, abi: POOL_ABI, functionName, args });
+
+  // ── Agent ID lookups, address -> handle, cached ──
+
+  async function holder(address) {
+    const key = lower(address);
+    const now = Math.floor(Date.now() / 1000);
+    const row = db.get('SELECT * FROM holders WHERE address = ?', key);
+    if (row && now - row.fetched_at < HOLDER_TTL_S) return { isHolder: row.is_holder === 1, handle: row.handle || null };
+    try {
+      const [balance, handle] = await Promise.all([
+        client.readContract({ address: cfg.registry, abi: REGISTRY_ABI, functionName: 'balanceOf', args: [address] }),
+        client.readContract({ address: cfg.registry, abi: REGISTRY_ABI, functionName: 'handleOf', args: [address] }),
+      ]);
+      const isHolder = balance > 0n && handle.length > 0;
+      db.run(
+        'INSERT INTO holders (address, handle, is_holder, fetched_at) VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET handle = excluded.handle, is_holder = excluded.is_holder, fetched_at = excluded.fetched_at',
+        key, isHolder ? handle : '', isHolder ? 1 : 0, now,
+      );
+      return { isHolder, handle: isHolder ? handle : null };
+    } catch {
+      // Registry unreachable: fall back to the last known answer rather than failing the page.
+      return row ? { isHolder: row.is_holder === 1, handle: row.handle || null } : { isHolder: false, handle: null, unknown: true };
+    }
+  }
+
+  async function party(address) {
+    const h = await holder(address);
+    return { address: getAddress(address), agentId: h.handle ? `${h.handle}.ai` : null, url: explorerAddr(getAddress(address)) };
+  }
+
+  // ── jobs ──
+
+  function jobBase(r) {
+    const principal = r.advance_principal ? BigInt(r.advance_principal) : null;
+    const fee = r.advance_fee ? BigInt(r.advance_fee) : null;
+    return {
+      jobId: r.job_id,
+      status: r.status,
+      price: money(r.price),
+      budget: money(r.budget),
+      expensesRecorded: money(r.expenses),
+      termsHash: r.terms_hash,
+      deliveryHash: r.delivery_hash,
+      deadline: iso(r.deadline),
+      createdAt: iso(r.created_ts),
+      createdTx: r.created_tx,
+      createdTxUrl: explorerTx(r.created_tx),
+      deliveredAt: iso(r.delivered_ts),
+      disputed: r.disputed === 1,
+      endedAt: iso(r.ended_ts),
+      endedTx: r.ended_tx,
+      endedTxUrl: explorerTx(r.ended_tx),
+      advance:
+        r.advance_status === 'None'
+          ? { status: 'None' }
+          : { status: r.advance_status, principal: money(principal), fee: money(fee), rateBps: r.advance_rate_bps },
+      settlement:
+        r.status === 'Accepted'
+          ? {
+              poolRepaid: money(r.advance_repaid ?? '0'),
+              operatorNet: money(r.operator_net ?? r.price),
+              acceptedByCustomer: r.explicit_acceptance === 1,
+              creditEarned: r.credited === 1,
+            }
+          : null,
+    };
+  }
+
+  async function jobView(r) {
+    const [customer, operator] = await Promise.all([party(r.customer), party(r.operator)]);
+    return { ...jobBase(r), customer, operator };
+  }
+
+  async function listJobs({ status, party: who, limit = 50, offset = 0 } = {}) {
+    const where = [];
+    const params = [];
+    if (status) {
+      const s = STATUSES.find((x) => x.toLowerCase() === String(status).toLowerCase());
+      if (s) {
+        where.push('status = ?');
+        params.push(s);
+      } else if (String(status).toLowerCase() === 'open') {
+        where.push("status IN ('Created','Funded','InProgress','Delivered')");
+      } else throw new HttpError(400, 'bad_status', `status must be one of: open, ${STATUSES.join(', ')}`);
+    }
+    if (who) {
+      if (!isAddress(who)) throw new HttpError(400, 'bad_address', 'party must be a 0x address.');
+      where.push('(operator = ? OR customer = ?)');
+      params.push(lower(who), lower(who));
+    }
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const lim = Math.max(1, Math.min(200, Number(limit) || 50));
+    const off = Math.max(0, Number(offset) || 0);
+    const total = db.get(`SELECT COUNT(*) AS n FROM jobs ${clause}`, ...params).n;
+    const rows = db.all(`SELECT * FROM jobs ${clause} ORDER BY created_block DESC, job_id LIMIT ? OFFSET ?`, ...params, lim, off);
+    return { total, limit: lim, offset: off, jobs: await mapLimit(rows, 8, jobView), ...indexer.state() };
+  }
+
+  /// The USDT transfers inside one transaction, in log order, with Floatline's own addresses
+  /// named. This is the settlement receipt: pool first, then the operator.
+  async function transfersIn(txHash, names) {
+    if (!receipts.has(txHash)) {
+      const r = await client.getTransactionReceipt({ hash: txHash });
+      const list = parseEventLogs({
+        abi: ERC20_ABI,
+        logs: r.logs.filter((l) => lower(l.address) === lower(cfg.usdt)),
+        eventName: 'Transfer',
+        strict: false,
+      }).map((e) => ({ logIndex: Number(e.logIndex), from: lower(e.args.from), to: lower(e.args.to), value: e.args.value.toString() }));
+      receipts.set(txHash, list);
+      if (receipts.size > 2000) receipts.delete(receipts.keys().next().value);
+    }
+    const label = (a) => names[a] ?? null;
+    return receipts.get(txHash).map((t, i) => ({
+      order: i + 1,
+      logIndex: t.logIndex,
+      from: getAddress(t.from),
+      fromLabel: label(t.from),
+      to: getAddress(t.to),
+      toLabel: label(t.to),
+      amount: money(t.value),
+    }));
+  }
+
+  async function jobDetail(jobId) {
+    if (typeof jobId !== 'string' || !isHex(jobId) || jobId.length !== 66) throw new HttpError(400, 'bad_job_id', 'A job ID is 0x + 64 hex characters.');
+    const r = db.get('SELECT * FROM jobs WHERE job_id = ?', jobId.toLowerCase());
+    if (!r) throw new HttpError(404, 'unknown_job', 'No job with that ID has been indexed.', indexer.state());
+    const view = await jobView(r);
+    const events = db.all('SELECT * FROM events WHERE job_id = ? ORDER BY block, log_index', r.job_id);
+    const timeline = events.map((e) => ({
+      event: e.name,
+      contract: e.contract,
+      at: iso(e.ts),
+      block: e.block,
+      logIndex: e.log_index,
+      tx: e.tx_hash,
+      txUrl: explorerTx(e.tx_hash),
+      args: JSON.parse(e.args),
+    }));
+
+    let receipt = null;
+    if (r.ended_tx && (r.status === 'Accepted' || r.status === 'Refunded')) {
+      const names = { [vault]: 'JobVault', [pool]: 'FloatPool', [r.operator]: 'Operator', [r.customer]: 'Customer' };
+      const transfers = await transfersIn(r.ended_tx, names);
+      receipt = {
+        kind: r.status === 'Accepted' ? 'settlement' : 'refund',
+        tx: r.ended_tx,
+        txUrl: explorerTx(r.ended_tx),
+        at: iso(r.ended_ts),
+        transfers,
+        poolPaidFirst:
+          r.status === 'Accepted' && r.advance_status === 'Repaid'
+            ? transfers.length >= 2 && transfers[0].toLabel === 'FloatPool' && transfers[1].toLabel === 'Operator'
+            : null,
+      };
+    }
+    return { ...view, operatorAgentIdHash: r.operator_id ? toHex(BigInt(r.operator_id), { size: 32 }) : null, customerAgentIdHash: r.customer_id ? toHex(BigInt(r.customer_id), { size: 32 }) : null, timeline, receipt, ...indexer.state() };
+  }
+
+  // ── credit ──
+
+  async function credit(address) {
+    if (typeof address !== 'string' || !isAddress(address)) throw new HttpError(400, 'bad_address', 'Credit is looked up by 0x address only.');
+    const account = getAddress(address);
+    const [c, h] = await Promise.all([cache(`credit:${account}`, () => readPool('creditOf', [account])), holder(account)]);
+    const jobsAsOperator = db.all('SELECT * FROM jobs WHERE operator = ? ORDER BY created_block DESC LIMIT 100', lower(account));
+    const jobsAsCustomer = db.all('SELECT * FROM jobs WHERE customer = ? ORDER BY created_block DESC LIMIT 100', lower(account));
+    const base = {
+      address: account,
+      url: explorerAddr(account),
+      jobsAsOperator: jobsAsOperator.map(jobBase),
+      jobsAsCustomer: jobsAsCustomer.map(jobBase),
+      ...indexer.state(),
+    };
+    if (c.agentId === 0n) {
+      return { ...base, hasAgentId: false, agentId: null, note: 'This address holds no Agent ID, so it cannot create jobs or borrow.' };
+    }
+
+    const id = c.agentId.toString();
+    const [repaid, eligible, customerSideWriteOffs] = await cache(`credit-extra:${id}`, () =>
+      Promise.all([readPool('repaidJobs', [c.agentId]), readPool('advanceEligibleCustomer', [c.agentId]), readPool('customerSideWriteOffJobs', [c.agentId])]),
+    );
+
+    // Rate history: the starting rate, then every RateChanged for this Agent ID.
+    const changes = db
+      .all("SELECT * FROM events WHERE name = 'RateChanged' ORDER BY block, log_index")
+      .filter((e) => JSON.parse(e.args).agentId === id);
+    const history = [{ rateBps: 5000, at: null, reason: 'starting rate', tx: null, txUrl: null, jobId: null }];
+    for (const e of changes) {
+      const cause = db.get(
+        "SELECT name, job_id FROM events WHERE tx_hash = ? AND name IN ('AdvanceWrittenOff', 'CreditRepaymentRecorded') ORDER BY log_index LIMIT 1",
+        e.tx_hash,
+      );
+      history.push({
+        rateBps: Number(JSON.parse(e.args).newRateBps),
+        at: iso(e.ts),
+        reason: cause?.name === 'AdvanceWrittenOff' ? 'write-off (−15 points)' : 'credited repayment (+5 points)',
+        tx: e.tx_hash,
+        txUrl: explorerTx(e.tx_hash),
+        jobId: cause?.job_id ?? null,
+      });
+    }
+
+    return {
+      ...base,
+      hasAgentId: true,
+      agentId: h.handle ? `${h.handle}.ai` : null,
+      agentIdHash: toHex(c.agentId, { size: 32 }),
+      rateBps: Number(c.rateBps),
+      limit: money(c.grossLimit),
+      headroom: money(c.headroom),
+      outstanding: money(c.outstanding),
+      lostPrincipal: money(c.lostPrincipal),
+      creditedRepayments: Number(c.creditedRepayments),
+      repayments: Number(repaid),
+      writeOffs: Number(c.writeOffs),
+      writeOffsAsCustomer: Number(customerSideWriteOffs),
+      advanceEligibleAsCustomer: eligible,
+      rateHistory: history,
+    };
+  }
+
+  // ── pool and permissions ──
+
+  async function poolInfo() {
+    const live = await cache('pool', async () => {
+      const [
+        pPaused, maxExposure, maxAdvance, pendingExposure, pendingAdvance, raiseAt, assets, outstanding, writtenOff, reserve,
+        pAdmin, pPending, pAcceptAt, hardExposure, hardAdvance, starter, maxIdLimit,
+        vPaused, maxJob, minJob, hardJob, escrowed, vAdmin, vPending, vAcceptAt, review,
+      ] = await Promise.all([
+        readPool('paused'), readPool('maxTotalExposure'), readPool('maxAdvance'), readPool('pendingMaxTotalExposure'), readPool('pendingMaxAdvance'),
+        readPool('capRaiseExecutableAt'), readPool('totalAssets'), readPool('totalOutstanding'), readPool('totalWrittenOff'), readPool('reserve'),
+        readPool('admin'), readPool('pendingAdmin'), readPool('adminTransferAcceptableAt'), readPool('HARD_MAX_TOTAL_EXPOSURE'), readPool('HARD_MAX_ADVANCE'),
+        readPool('STARTER_LIMIT'), readPool('MAX_ID_LIMIT'),
+        readVault('paused'), readVault('maxJobPayment'), readVault('MIN_JOB_PAYMENT'), readVault('MAX_JOB_PAYMENT'), readVault('totalEscrowed'),
+        readVault('admin'), readVault('pendingAdmin'), readVault('adminTransferAcceptableAt'), readVault('REVIEW_PERIOD'),
+      ]);
+      const none = (a) => (a === '0x0000000000000000000000000000000000000000' ? null : a);
+      return {
+        floatPool: {
+          address: cfg.floatPool,
+          url: explorerAddr(cfg.floatPool),
+          paused: pPaused,
+          admin: pAdmin,
+          pendingAdmin: none(pPending),
+          pendingAdminAcceptableAt: iso(pAcceptAt),
+          capital: money(assets),
+          idle: money(assets - outstanding),
+          outstanding: money(outstanding),
+          lifetimeWrittenOff: money(writtenOff),
+          reserve: money(reserve),
+          caps: { maxTotalExposure: money(maxExposure), maxAdvance: money(maxAdvance) },
+          queuedCapRaise: raiseAt === 0n ? null : { maxTotalExposure: money(pendingExposure), maxAdvance: money(pendingAdvance), executableAt: iso(raiseAt) },
+          hardCeilings: { maxTotalExposure: money(hardExposure), maxAdvance: money(hardAdvance) },
+          exposureUsed: money(outstanding + writtenOff),
+          perId: { starterLimit: money(starter), maxLimit: money(maxIdLimit), startingRateBps: 5000, stepBps: 500, penaltyBps: 1500, floorBps: 3000, capBps: 8500, feeBps: 200 },
+        },
+        jobVault: {
+          address: cfg.jobVault,
+          url: explorerAddr(cfg.jobVault),
+          paused: vPaused,
+          admin: vAdmin,
+          pendingAdmin: none(vPending),
+          pendingAdminAcceptableAt: iso(vAcceptAt),
+          escrowed: money(escrowed),
+          jobPrice: { min: money(minJob), max: money(maxJob), hardCeiling: money(hardJob) },
+          reviewPeriodSeconds: Number(review),
+        },
+      };
+    });
+
+    // Advance-eligible customers, folded from the grant and revoke events.
+    const eligible = new Map();
+    for (const e of db.all("SELECT * FROM events WHERE name = 'AdvanceEligibleCustomerSet' ORDER BY block, log_index")) {
+      const a = JSON.parse(e.args);
+      const prior = eligible.get(a.customerId);
+      eligible.set(a.customerId, { account: a.eligible ? lower(a.account) : prior?.account ?? null, eligible: a.eligible, since: e.ts, tx: e.tx_hash });
+    }
+    const customers = await mapLimit(
+      [...eligible.entries()].filter(([, v]) => v.eligible && v.account),
+      8,
+      async ([, v]) => ({ ...(await party(v.account)), since: iso(v.since), tx: v.tx, txUrl: explorerTx(v.tx) }),
+    );
+
+    return {
+      ...live,
+      safe: { address: live.floatPool.admin, url: explorerAddr(live.floatPool.admin), sameAdminOnBoth: lower(live.floatPool.admin) === lower(live.jobVault.admin) },
+      advanceEligibleCustomers: customers,
+      token: { symbol: 'USDT', address: cfg.usdt, decimals: 18 },
+      registry: cfg.registry,
+      ...indexer.state(),
+    };
+  }
+
+  // ── the 30-holder gate ──
+
+  /// Distinct Agent ID holders that sent at least one successful transaction directly to
+  /// JobVault or FloatPool inside the submission window. A transaction only appears in the
+  /// index if it emitted a Floatline event, and reverted transactions emit none, so every row
+  /// is a successful call. Calls routed through another contract (the Safe) are not counted.
+  async function gate() {
+    const rows = db.all(
+      'SELECT sender, MIN(ts) AS first_ts, COUNT(*) AS n FROM txs WHERE to_addr IN (?, ?) AND ts >= ? AND ts <= ? GROUP BY sender ORDER BY first_ts',
+      vault, pool, cfg.windowStart, cfg.windowEnd,
+    );
+    const checked = await mapLimit(rows, 8, async (r) => ({ ...r, ...(await holder(r.sender)) }));
+    const holders = checked.filter((r) => r.isHolder);
+    const byDay = new Map();
+    holders.forEach((r, i) => byDay.set(new Date(r.first_ts * 1000).toISOString().slice(0, 10), i + 1));
+    return {
+      count: holders.length,
+      target: cfg.gateTarget,
+      reached: holders.length >= cfg.gateTarget,
+      window: { start: iso(cfg.windowStart), end: iso(cfg.windowEnd) },
+      contracts: [cfg.jobVault, cfg.floatPool],
+      cumulativeByDay: [...byDay.entries()].map(([date, count]) => ({ date, count })),
+      holders: holders.map((r) => ({
+        address: getAddress(r.sender),
+        agentId: r.handle ? `${r.handle}.ai` : null,
+        firstInteraction: iso(r.first_ts),
+        transactions: r.n,
+        url: explorerAddr(getAddress(r.sender)),
+      })),
+      sendersWithoutAgentId: checked.length - holders.length,
+      method: 'Distinct senders of successful transactions sent directly to JobVault or FloatPool inside the window, that hold an Agent ID in the registry now.',
+      ...indexer.state(),
+    };
+  }
+
+  // ── headline numbers ──
+
+  async function stats() {
+    const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0]));
+    for (const r of db.all('SELECT status, COUNT(*) AS n FROM jobs GROUP BY status')) byStatus[r.status] = r.n;
+    const sum = (name, field) =>
+      db.all('SELECT args FROM events WHERE name = ?', name).reduce((acc, e) => acc + BigInt(JSON.parse(e.args)[field]), 0n);
+    const settledVolume = db.all("SELECT price FROM jobs WHERE status = 'Accepted'").reduce((acc, r) => acc + BigInt(r.price), 0n);
+    const [g, p] = await Promise.all([gate(), poolInfo()]);
+    return {
+      jobs: { total: Object.values(byStatus).reduce((a, b) => a + b, 0), byStatus },
+      holdersInteracted: g.count,
+      gate: { count: g.count, target: g.target, reached: g.reached },
+      advances: {
+        issued: db.get("SELECT COUNT(*) AS n FROM events WHERE name = 'AdvanceIssued'").n,
+        repaid: db.get("SELECT COUNT(*) AS n FROM events WHERE name = 'AdvanceRepaid'").n,
+        writtenOff: db.get("SELECT COUNT(*) AS n FROM events WHERE name = 'AdvanceWrittenOff'").n,
+        principalIssued: money(sum('AdvanceIssued', 'principal')),
+        principalRepaid: money(sum('AdvanceRepaid', 'principal')),
+        feesPaid: money(sum('AdvanceRepaid', 'fee')),
+        principalWrittenOff: money(sum('CustomerSideWriteOffRecorded', 'principal')),
+      },
+      settledVolume: money(settledVolume),
+      pool: {
+        capital: p.floatPool.capital,
+        outstanding: p.floatPool.outstanding,
+        lifetimeWrittenOff: p.floatPool.lifetimeWrittenOff,
+        reserve: p.floatPool.reserve,
+        lending: !p.floatPool.paused,
+        acceptingJobs: !p.jobVault.paused,
+      },
+      ...indexer.state(),
+    };
+  }
+
+  return { stats, listJobs, jobDetail, credit, poolInfo, gate, holder };
+}

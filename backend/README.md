@@ -1,0 +1,232 @@
+# Floatline backend
+
+One small server with two jobs:
+
+- **Data merchant**: sells datasets for USDT paid by a plain transfer.
+- **Read-only API**: everything the website shows, built from an index of the contracts'
+  events plus a few live reads.
+
+It holds no private key. It receives payments at a team wallet and reads the chain. Every
+route is a `GET`.
+
+## Run
+
+Needs Node 22.5 or newer (it uses Node's built-in SQLite).
+
+```
+npm install
+npm start            # http://localhost:8787
+npm test             # needs `forge build` in ../contracts, `npm install` in ../skills/floatline, and anvil
+npm run gate         # the 30-holder count, from the same index the API uses
+npm run datasets     # rebuild datasets/ from live BSC data
+```
+
+Chain and contract addresses come from `../skills/floatline/config.json`, the same file the
+skill uses, so there is one place to set them after deployment. Server settings come from the
+environment; see [.env.example](.env.example).
+
+Before the contracts are deployed the server still runs: the merchant routes work once a
+merchant address is set, and the `/api/*` routes answer `503 not_deployed`.
+
+## The RPC needs log history
+
+**Read this before deploying.** Many public BSC nodes keep event logs for only a few hours and
+answer older queries with an empty list, not an error. Measured on 27 Nov 2026:
+`bsc-rpc.publicnode.com` served logs for roughly the last 3 to 5 hours.
+
+What that means here:
+
+- While the server runs continuously it stays seconds behind the chain, so a public node is
+  enough.
+- If the server is down for longer than the node's log window, or starts for the first time
+  long after deployment, a public node cannot fill the gap.
+- The indexer never skips a range it cannot verify. Before reading an old range it checks that
+  the node really has logs there (USDT has transfers in every block). If not, it stops, the
+  API answers `503 index_unavailable` with the reason, and `/health` shows `index.indexError`.
+  Nothing is silently missed.
+
+To be safe, set `logsRpcUrls` in the config (or `FLOATLINE_LOGS_RPC_URL`) to a provider
+endpoint with full log history, and keep `data/floatline.sqlite` on a persistent disk.
+
+## Merchant
+
+| Route | Returns |
+| --- | --- |
+| `GET /catalog` | `{ chainId, token, payTo, minConfirmations, datasets: [{ id, title, description, priceUSDT, payTo }] }` |
+| `GET /dataset/:id?tx=<hash>&payer=<address>` | `{ ok, id, title, priceUSDT, paidUSDT, payer, tx, logIndex, confirmations, receiptHash, repeat, dataset }` |
+
+To buy: send the price in USDT to `payTo`, wait for 3 confirmations, then call `/dataset`.
+The server reads the transaction's receipt and checks that it succeeded, that it contains a
+USDT `Transfer` from `payer` to the merchant for at least the price, and that it is 3 blocks
+deep. Each payment releases one dataset. Asking again for the same dataset with the same
+payment returns it again (`repeat: true`), so a dropped response costs nothing; using it for
+a different dataset is refused.
+
+`receiptHash` is `keccak256(abi.encode(chainId, USDT, txHash, logIndex))`. The operator
+records it with `JobVault.recordExpense`, and the skill's `receipt` command computes the same
+value.
+
+Errors are `{ ok: false, error, message }`:
+
+| Status | `error` | Meaning |
+| --- | --- | --- |
+| 400 | `bad_tx`, `bad_payer` | Malformed input. A name is never accepted where an address is needed. |
+| 402 | `no_payment`, `underpaid`, `tx_failed` | The transaction does not pay for this dataset. |
+| 404 | `unknown_dataset` | No such dataset. |
+| 409 | `tx_not_found`, `not_enough_confirmations` | Too early; try again shortly. |
+| 409 | `already_redeemed` | That payment was used for a different dataset. |
+| 503 | `merchant_not_configured` | No merchant address set. |
+
+Honest limits: a transaction hash is public, so anyone who knows it can fetch the dataset it
+paid for. The check proves a payment happened; it is not access control. And nothing on-chain
+makes an operator spend an advance here.
+
+### Datasets
+
+`npm run datasets` builds them from live chain data and writes `datasets/catalog.json`. Each
+file states its window, its source blocks and its method.
+
+| id | What | Needs |
+| --- | --- | --- |
+| `agent-id-claims` | Agent ID claims per day (or per hour) | log history |
+| `agent-id-handle-lengths` | Distribution of handle lengths, counts only | log history |
+| `bsc-network-activity-7d` | Blocks, block time, sampled transactions and gas use per day | block headers |
+| `bsc-stablecoin-supply` | Supply of USDT, USDC, USD1 and U at one block | current state |
+
+The two Agent ID datasets cover 7 full days only when built against a node with full log
+history (`DATASET_RPC_URL`). Against a public node they cover the few whole hours the node can
+prove, and their titles and notes say so. The files committed here were built that way.
+
+## API for the website
+
+All amounts are objects: `{ usdt: "1.50", exact: "1.5", wei: "1500000000000000000" }`. Use
+`usdt` for display. Addresses come as `{ address, agentId, url }`, where `agentId` is the
+`.ai` name or `null`. Times are ISO strings. Every response also carries `indexedThrough`
+(block), `lastSyncAt` and `indexError`. Responses are cacheable for 15 seconds.
+
+No route takes a name. Lookups are by address or job ID only.
+
+### `GET /api/stats`
+
+Headline numbers for the home page.
+
+```
+jobs: { total, byStatus: { Created, Funded, InProgress, Delivered, Accepted, Refunded, Cancelled } }
+holdersInteracted: number
+gate: { count, target, reached }
+advances: { issued, repaid, writtenOff, principalIssued, principalRepaid, feesPaid, principalWrittenOff }
+settledVolume: amount
+pool: { capital, outstanding, lifetimeWrittenOff, reserve, lending, acceptingJobs }
+```
+
+### `GET /api/jobs?status=&party=&limit=&offset=`
+
+`status`: `open` or any job status. `party`: a 0x address (matches operator or customer).
+Newest first; `limit` up to 200.
+
+```
+total, limit, offset
+jobs: [{
+  jobId, status, customer, operator,
+  price, budget, expensesRecorded,
+  termsHash, deliveryHash, deadline,
+  createdAt, createdTx, createdTxUrl, deliveredAt, disputed, endedAt, endedTx, endedTxUrl,
+  advance: { status: "None" } | { status, principal, fee, rateBps },
+  settlement: null | { poolRepaid, operatorNet, acceptedByCustomer, creditEarned }
+}]
+```
+
+### `GET /api/jobs/:jobId`
+
+Everything above for one job, plus:
+
+```
+operatorAgentIdHash, customerAgentIdHash
+timeline: [{ event, contract, at, block, logIndex, tx, txUrl, args }]
+receipt: null | {
+  kind: "settlement" | "refund", tx, txUrl, at,
+  transfers: [{ order, logIndex, from, fromLabel, to, toLabel, amount }],
+  poolPaidFirst: true | false | null
+}
+```
+
+`receipt.transfers` are the USDT transfers inside the settlement transaction, in order, with
+`JobVault`, `FloatPool`, `Operator` and `Customer` labelled. For a settled job with an advance
+the first goes to the pool and the second to the operator; `poolPaidFirst` states that check.
+
+### `GET /api/credit/:address`
+
+```
+address, url, hasAgentId
+agentId, agentIdHash
+rateBps, limit, headroom, outstanding, lostPrincipal
+creditedRepayments, repayments, writeOffs, writeOffsAsCustomer, advanceEligibleAsCustomer
+rateHistory: [{ rateBps, at, reason, tx, txUrl, jobId }]     // starts at 5000 "starting rate"
+jobsAsOperator: [job], jobsAsCustomer: [job]
+```
+
+For an address with no Agent ID: `hasAgentId: false` and a `note`.
+
+### `GET /api/pool`
+
+```
+floatPool: {
+  address, url, paused, admin, pendingAdmin, pendingAdminAcceptableAt,
+  capital, idle, outstanding, lifetimeWrittenOff, reserve, exposureUsed,
+  caps: { maxTotalExposure, maxAdvance },
+  queuedCapRaise: null | { maxTotalExposure, maxAdvance, executableAt },
+  hardCeilings: { maxTotalExposure, maxAdvance },
+  perId: { starterLimit, maxLimit, startingRateBps, stepBps, penaltyBps, floorBps, capBps, feeBps }
+}
+jobVault: { address, url, paused, admin, pendingAdmin, pendingAdminAcceptableAt, escrowed, jobPrice: { min, max, hardCeiling }, reviewPeriodSeconds }
+safe: { address, url, sameAdminOnBoth }
+advanceEligibleCustomers: [{ address, agentId, url, since, tx, txUrl }]
+token, registry
+```
+
+The written permissions and dispute policy are in `../PERMISSIONS.md` and
+`../DISPUTE-POLICY.md`.
+
+### `GET /api/gate`
+
+The 30-holder gate: distinct Agent ID holders that sent at least one successful transaction
+directly to JobVault or FloatPool inside the submission window.
+
+```
+count, target, reached
+window: { start, end }, contracts
+cumulativeByDay: [{ date, count }]
+holders: [{ address, agentId, firstInteraction, transactions, url }]
+sendersWithoutAgentId, method
+```
+
+A transaction is only in the index if it emitted a Floatline event, and a reverted transaction
+emits none, so every counted transaction succeeded. Calls routed through another contract
+(the Safe) are not counted. A failed call from a wallet with no Agent ID, like the one in the
+demo, is not counted.
+
+### `GET /health`
+
+`{ ok, chainId, contractsDeployed, merchantConfigured, datasets, index: { indexedThrough, lastSyncAt, indexError } }`
+
+### Errors
+
+`{ ok: false, error, message }` with `400` for malformed input, `404` for an unknown job,
+`429` when rate limited, `503` with `not_deployed` or `index_unavailable`, and `500` with
+`internal` if a chain read fails.
+
+## Layout
+
+```
+src/server.mjs     routes
+src/merchant.mjs   payment check and dataset release
+src/indexer.mjs    event index: events, jobs, senders
+src/api.mjs        the read API
+src/chain.mjs      RPC clients, the log-history check, formatting
+src/db.mjs         SQLite schema
+src/config.mjs     config.json + environment
+src/abi.mjs        the events and views the backend reads
+scripts/           gate-tracker.mjs, build-datasets.mjs
+datasets/          catalog.json and the dataset files
+test/e2e.mjs       the whole thing against a local chain
+```

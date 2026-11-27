@@ -1,0 +1,79 @@
+{
+  "id": "bsc-network-activity-7d",
+  "title": "BSC network activity per day, 2026-11-20 to 2026-11-26",
+  "chain": "BNB Smart Chain (56)",
+  "generatedAt": "2026-11-27T12:26:13.884Z",
+  "source": "Read directly from a BSC RPC node.",
+  "window": {
+    "fromUTC": "2026-11-20T00:00:00Z",
+    "toUTC": "2026-11-27T00:00:00Z",
+    "fromBlock": 134595494,
+    "toBlock": 135938854
+  },
+  "method": "Block counts are exact (the first block of each UTC day was found by bisection on block timestamps). The per-block averages come from 48 evenly spaced blocks per day, so transaction totals are estimates: average transactions per sampled block times the exact block count.",
+  "days": [
+    {
+      "date": "2026-11-20",
+      "blocks": 191935,
+      "avgBlockTimeSeconds": 0.45,
+      "sampledBlocks": 48,
+      "avgTransactionsPerBlock": 126.3,
+      "estimatedTransactions": 24243790,
+      "avgGasUsedRatio": 0.4091
+    },
+    {
+      "date": "2026-11-21",
+      "blocks": 191925,
+      "avgBlockTimeSeconds": 0.45,
+      "sampledBlocks": 48,
+      "avgTransactionsPerBlock": 89.6,
+      "estimatedTransactions": 17197280,
+      "avgGasUsedRatio": 0.2135
+    },
+    {
+      "date": "2026-11-22",
+      "blocks": 191941,
+      "avgBlockTimeSeconds": 0.45,
+      "sampledBlocks": 48,
+      "avgTransactionsPerBlock": 112.2,
+      "estimatedTransactions": 21529382,
+      "avgGasUsedRatio": 0.2692
+    },
+    {
+      "date": "2026-11-23",
+      "blocks": 191863,
+      "avgBlockTimeSeconds": 0.45,
+      "sampledBlocks": 48,
+      "avgTransactionsPerBlock": 108.9,
+      "estimatedTransactions": 20885087,
+      "avgGasUsedRatio": 0.3079
+    },
+    {
+      "date": "2026-11-24",
+      "blocks": 191931,
+      "avgBlockTimeSeconds": 0.45,
+      "sampledBlocks": 48,
+      "avgTransactionsPerBlock": 111.7,
+      "estimatedTransactions": 21444291,
+      "avgGasUsedRatio": 0.2809
+    },
+    {
+      "date": "2026-11-25",
+      "blocks": 191922,
+      "avgBlockTimeSeconds": 0.45,
+      "sampledBlocks": 48,
+      "avgTransactionsPerBlock": 94.4,
+      "estimatedTransactions": 18120636,
+      "avgGasUsedRatio": 0.2642
+    },
+    {
+      "date": "2026-11-26",
+      "blocks": 191844,
+      "avgBlockTimeSeconds": 0.45,
+      "sampledBlocks": 48,
+      "avgTransactionsPerBlock": 112.2,
+      "estimatedTransactions": 21530492,
+      "avgGasUsedRatio": 0.2775
+    }
+  ]
+}
