@@ -17,13 +17,14 @@ export const DISCLOSURES = [
   "An Agent ID is an identity check, not collateral.",
 ];
 
-const linkCls = "inline-flex items-center gap-1 text-[14px] text-muted transition-colors duration-150 hover:text-ink";
+// On a touch screen each link is a 44px row and the list drops its gaps, so two links never share a thumb.
+const linkCls = "inline-flex items-center gap-1 text-[14px] text-muted transition-colors duration-150 hover:text-ink pointer-coarse:min-h-11";
 
 function Column({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div>
       <Micro as="h2">{title}</Micro>
-      <ul className="mt-4 space-y-2.5">{children}</ul>
+      <ul className="mt-4 space-y-2.5 pointer-coarse:mt-2 pointer-coarse:space-y-0">{children}</ul>
     </div>
   );
 }

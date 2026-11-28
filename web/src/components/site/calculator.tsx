@@ -505,7 +505,7 @@ export function Calculator() {
               ) : null}
               , a <Term>job budget</Term> that covers the advance and <Term>room in the pool</Term>.
               <sup className="ml-0.5 leading-none">
-                <a href="#note-2" aria-label="Note 2: rates and limits come from a formula in the FloatPool contract" className="t-mono text-[11px] text-muted underline decoration-line-strong underline-offset-2 transition-colors duration-150 hover:text-ink">
+                <a href="#note-2" aria-label="Note 2: rates and limits come from a formula in the FloatPool contract" className="t-mono relative text-[11px] text-muted underline decoration-line-strong underline-offset-2 transition-colors duration-150 hover:text-ink after:absolute after:-inset-x-2.5 after:-inset-y-1.5 after:content-[''] pointer-coarse:after:-inset-x-5 pointer-coarse:after:-inset-y-4">
                   2
                 </a>
               </sup>

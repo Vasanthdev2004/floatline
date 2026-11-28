@@ -38,7 +38,7 @@ export function Hero() {
             aria-pressed={paused}
             aria-label={paused ? "Play the background animation" : "Pause the background animation"}
             title={paused ? "Play the background" : "Pause the background"}
-            className="absolute right-1.5 top-0 grid h-9 w-11 place-items-center text-muted transition-colors duration-150 hover:text-ink sm:right-3 sm:top-3 sm:size-8 sm:rounded-full sm:border sm:border-line sm:bg-bg/70 sm:backdrop-blur motion-reduce:hidden"
+            className="absolute right-1.5 top-0 grid h-9 w-11 place-items-center pointer-coarse:max-sm:h-11 text-muted transition-colors duration-150 hover:text-ink sm:right-3 sm:top-3 sm:size-8 sm:rounded-full sm:border sm:border-line sm:bg-bg/70 sm:backdrop-blur motion-reduce:hidden"
           >
             {paused ? <Play aria-hidden strokeWidth={1.5} className="size-3.5" /> : <Pause aria-hidden strokeWidth={1.5} className="size-3.5" />}
           </button>
@@ -63,7 +63,7 @@ export function Hero() {
               <a
                 href="#note-1"
                 aria-label="Note 1"
-                className="t-mono relative text-[11px] text-muted underline decoration-line-strong underline-offset-2 transition-colors hover:text-ink after:absolute after:-inset-x-2.5 after:-inset-y-1.5 after:content-['']"
+                className="t-mono relative text-[11px] text-muted underline decoration-line-strong underline-offset-2 transition-colors hover:text-ink after:absolute after:-inset-x-2.5 after:-inset-y-1.5 after:content-[''] pointer-coarse:after:-inset-x-5 pointer-coarse:after:-inset-y-4"
               >
                 1
               </a>

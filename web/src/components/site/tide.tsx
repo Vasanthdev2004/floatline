@@ -1,15 +1,33 @@
 "use client";
 
 import { Dithering } from "@paper-design/shaders-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { cn } from "@/lib/utils";
 
 // The brand ground: a one-colour dithered field in the accent yellow. As a wave it is the "float
 // line", the level of the pool; as a sphere it is the dot of the mark. It is drawn by one WebGL
 // shader (Paper Shaders) and only moves while it is on screen, the visitor has not paused it and
-// reduced motion is not asked for. Without WebGL the CSS fallback behind it shows instead.
+// reduced motion is not asked for. In a browser without WebGL a still of the same dots, drawn in
+// CSS (.tide-still), stands in for it.
 
 type Shape = "wave" | "sphere" | "warp" | "ripple" | "simplex" | "swirl";
+
+// Whether this browser can draw the shader. Asked once: a throwaway canvas is given a WebGL 2
+// context, and the context is released straight away so it does not count against the page's few.
+let webgl: boolean | undefined;
+function hasWebgl() {
+  if (webgl === undefined) {
+    try {
+      const gl = document.createElement("canvas").getContext("webgl2");
+      webgl = !!gl;
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    } catch {
+      webgl = false;
+    }
+  }
+  return webgl;
+}
+const never = () => () => {};
 
 export function Tide({
   shape = "wave",
@@ -34,6 +52,8 @@ export function Tide({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [live, setLive] = useState(false);
+  // the server and the first client render assume WebGL, so the markup matches; the answer follows
+  const canDraw = useSyncExternalStore(never, hasWebgl, () => true);
 
   useEffect(() => {
     const el = ref.current;
@@ -58,20 +78,24 @@ export function Tide({
 
   return (
     <div ref={ref} aria-hidden className={cn("pointer-events-none absolute inset-0", className)}>
-      <Dithering
-        style={{ width: "100%", height: "100%" }}
-        colorBack="#00000000"
-        colorFront={color}
-        shape={shape}
-        type="4x4"
-        size={px}
-        scale={scale}
-        offsetX={offsetX}
-        offsetY={offsetY}
-        speed={live && !paused ? speed : 0}
-        frame={42000}
-        maxPixelCount={1920 * 1080}
-      />
+      {canDraw ? (
+        <Dithering
+          style={{ width: "100%", height: "100%" }}
+          colorBack="#00000000"
+          colorFront={color}
+          shape={shape}
+          type="4x4"
+          size={px}
+          scale={scale}
+          offsetX={offsetX}
+          offsetY={offsetY}
+          speed={live && !paused ? speed : 0}
+          frame={42000}
+          maxPixelCount={1920 * 1080}
+        />
+      ) : (
+        <div className="tide-still" data-shape={shape === "sphere" ? "sphere" : "wave"} />
+      )}
     </div>
   );
 }

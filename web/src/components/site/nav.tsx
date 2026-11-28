@@ -30,7 +30,7 @@ const LINKS: { key: NavKey; href: string; label: string }[] = [
 export function Logo({ className }: { className?: string }) {
   return (
     // eslint-disable-next-line @next/next/no-html-link-for-pages
-    <a href="/" className={cn("logo inline-flex items-center gap-2 text-[15px] font-medium tracking-[-0.01em] text-ink", className)} aria-label="Floatline home">
+    <a href="/" className={cn("logo inline-flex items-center gap-2 text-[15px] font-medium tracking-[-0.01em] text-ink pointer-coarse:min-h-11", className)} aria-label="Floatline home">
       <svg aria-hidden viewBox="0 0 20 20" className="size-5 shrink-0 overflow-visible">
         <circle cx="10" cy="9" r="4" className="logo-dot fill-accent" />
         <path d="M2.5 15.25h15" strokeWidth="1.5" strokeLinecap="round" className="stroke-ink" />
