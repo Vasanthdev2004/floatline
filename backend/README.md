@@ -19,6 +19,7 @@ npm start            # http://localhost:8787
 npm test             # needs `forge build` in ../contracts, `npm install` in ../skills/floatline, and anvil
 npm run gate         # the 30-holder count, from the same index the API uses
 npm run datasets     # rebuild datasets/ from live BSC data
+npm run demo         # local chain + contracts + jobs in every state, API on :8787 (needs anvil)
 ```
 
 Chain and contract addresses come from `../skills/floatline/config.json`, the same file the
@@ -136,12 +137,20 @@ jobs: [{
 }]
 ```
 
+### `GET /api/jobs/featured`
+
+Returns `{ job, indexedThrough, lastSyncAt, indexError }`. The job has the same shape as a
+job detail. The index selects the latest credited settlement, falling back to the latest
+settlement with a repaid advance and then the latest settlement of any kind. An empty
+settlement history returns `job: null`.
+
 ### `GET /api/jobs/:jobId`
 
 Everything above for one job, plus:
 
 ```
 operatorAgentIdHash, customerAgentIdHash
+creditChange: null | { beforeBps, afterBps }
 timeline: [{ event, contract, at, block, logIndex, tx, txUrl, args }]
 receipt: null | {
   kind: "settlement" | "refund", tx, txUrl, at,
@@ -153,6 +162,10 @@ receipt: null | {
 `receipt.transfers` are the USDT transfers inside the settlement transaction, in order, with
 `JobVault`, `FloatPool`, `Operator` and `Customer` labelled. For a settled job with an advance
 the first goes to the pool and the second to the operator; `poolPaidFirst` states that check.
+
+`creditChange` comes from the credited settlement's rate event and the preceding rate for
+the job's operator Agent ID. A first rate change uses the contract's starting rate. Equal
+values mean the credited repayment left the rate unchanged at a bound.
 
 ### `GET /api/credit/:address`
 
@@ -176,7 +189,8 @@ floatPool: {
   caps: { maxTotalExposure, maxAdvance },
   queuedCapRaise: null | { maxTotalExposure, maxAdvance, executableAt },
   hardCeilings: { maxTotalExposure, maxAdvance },
-  perId: { starterLimit, maxLimit, startingRateBps, stepBps, penaltyBps, floorBps, capBps, feeBps }
+  perId: { starterLimit, limitStep, maxLimit, minAdvance, minCreditPrincipal, pairCreditCap,
+           startingRateBps, stepBps, penaltyBps, floorBps, capBps, feeBps }
 }
 jobVault: { address, url, paused, admin, pendingAdmin, pendingAdminAcceptableAt, escrowed, jobPrice: { min, max, hardCeiling }, reviewPeriodSeconds }
 safe: { address, url, sameAdminOnBoth }
@@ -184,8 +198,28 @@ advanceEligibleCustomers: [{ address, agentId, url, since, tx, txUrl }]
 token, registry
 ```
 
+`perId` is the credit rule for one Agent ID, read from the FloatPool constants: the limit
+starts at `starterLimit` and grows by `limitStep` per credited repayment up to `maxLimit`;
+the rate starts at `startingRateBps`, gains `stepBps` per credited repayment and loses
+`penaltyBps` per write-off, between `floorBps` and `capBps`. A repayment is credited only
+when the advance was at least `minCreditPrincipal`, at most `pairCreditCap` times per
+operator and customer pair. No advance is made under `minAdvance`.
+
 The written permissions and dispute policy are in `../PERMISSIONS.md` and
 `../DISPUTE-POLICY.md`.
+
+### `GET /api/pool/history`
+
+Every FloatPool event that moves money (`Deposited`, `Withdrawn`, `AdvanceIssued`,
+`AdvanceRepaid`, `AdvanceWrittenOff`), oldest first, each with the pool's running totals
+after it.
+
+```
+points: [{ at, block, event, jobId, tx, txUrl, amount, capital, outstanding, writtenOff }]
+```
+
+`amount` is the deposit, the withdrawal or the advance principal. The running totals are
+replayed from the events alone, and the last point agrees with `/api/pool`.
 
 ### `GET /api/gate`
 
@@ -193,7 +227,7 @@ The 30-holder gate: distinct Agent ID holders that sent at least one successful 
 directly to JobVault or FloatPool inside the submission window.
 
 ```
-count, target, reached
+chainId, count, target, reached
 window: { start, end }, contracts
 cumulativeByDay: [{ date, count }]
 holders: [{ address, agentId, firstInteraction, transactions, url }]
@@ -226,7 +260,7 @@ src/chain.mjs      RPC clients, the log-history check, formatting
 src/db.mjs         SQLite schema
 src/config.mjs     config.json + environment
 src/abi.mjs        the events and views the backend reads
-scripts/           gate-tracker.mjs, build-datasets.mjs
+scripts/           gate-tracker.mjs, build-datasets.mjs, dev-chain.mjs (the local demo)
 datasets/          catalog.json and the dataset files
 test/e2e.mjs       the whole thing against a local chain
 ```

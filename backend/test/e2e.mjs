@@ -172,6 +172,7 @@ async function main() {
     });
     const built = createApp(cfg);
     server = serve({ fetch: built.app.fetch, port: API_PORT });
+    assert.equal((await get('/api/jobs/featured')).body.job, null);
 
     // ── merchant ──
     const catalog = await get('/catalog');
@@ -259,6 +260,7 @@ async function main() {
     await assert.rejects(write(vault, 'createJob', [salt(9), customer, stranger, u('3'), u('3'), terms, deadline], stranger));
 
     // ── API ──
+    await built.indexer.sync();
     const stats = await get('/api/stats');
     assert.equal(stats.status, 200);
     assert.equal(stats.body.jobs.total, 2);
@@ -294,6 +296,11 @@ async function main() {
     assert.equal(d1.advance.status, 'Repaid');
     assert.equal(d1.settlement.acceptedByCustomer, true);
     assert.equal(d1.settlement.creditEarned, true);
+    assert.deepEqual(d1.creditChange, { beforeBps: 5000, afterBps: 5500 });
+    const firstFeatured = await get('/api/jobs/featured');
+    assert.equal(firstFeatured.status, 200);
+    assert.equal(firstFeatured.body.job.jobId, job1);
+    assert.deepEqual(firstFeatured.body.job.receipt, d1.receipt);
     assert.deepEqual(
       d1.timeline.map((e) => e.event),
       ['JobCreated', 'JobIdentityBound', 'JobFunded', 'AdvanceIssued', 'WorkStarted', 'ExpenseRecorded', 'DeliverySubmitted',
@@ -312,6 +319,7 @@ async function main() {
     const d2 = (await get(`/api/jobs/${job2}`)).body;
     assert.equal(d2.status, 'Refunded');
     assert.equal(d2.advance.status, 'WrittenOff');
+    assert.equal(d2.creditChange, null);
     assert.equal(d2.receipt.kind, 'refund');
     assert.equal(d2.receipt.tx, refund.transactionHash);
     assert.deepEqual(d2.receipt.transfers.map((t) => [t.fromLabel, t.toLabel, t.amount.usdt]), [['JobVault', 'Customer', '3.00']]);
@@ -347,11 +355,39 @@ async function main() {
     assert.equal(p.floatPool.lifetimeWrittenOff.usdt, '1.65');
     assert.equal(p.floatPool.outstanding.usdt, '0.00');
     assert.equal(p.jobVault.jobPrice.max.usdt, '5.00');
+    assert.deepEqual(
+      [p.floatPool.perId.starterLimit.usdt, p.floatPool.perId.limitStep.usdt, p.floatPool.perId.maxLimit.usdt],
+      ['1.80', '0.50', '10.00'],
+    );
+    assert.deepEqual(
+      [p.floatPool.perId.minAdvance.usdt, p.floatPool.perId.minCreditPrincipal.usdt, p.floatPool.perId.pairCreditCap],
+      ['0.10', '1.00', 1],
+    );
+    const { startingRateBps, stepBps, penaltyBps, floorBps, capBps, feeBps } = p.floatPool.perId;
+    assert.deepEqual([startingRateBps, stepBps, penaltyBps, floorBps, capBps, feeBps], [5000, 500, 1500, 3000, 8500, 200]);
     assert.equal(p.jobVault.paused, false);
     assert.deepEqual(p.advanceEligibleCustomers.map((c) => [c.address, c.agentId]), [[customer, 'carol.ai']]);
-    ok('pool: caps, hard ceilings, losses, admin and eligible customers');
+    ok('pool: caps, hard ceilings, credit rules, losses, admin and eligible customers');
+
+    // The history replays the pool's events; its last point must agree with what the contract reports now.
+    const history = (await get('/api/pool/history')).body;
+    const count = (name) => history.points.filter((point) => point.event === name).length;
+    assert.ok(count('Deposited') >= 1);
+    assert.equal(count('AdvanceIssued'), 2);
+    assert.equal(count('AdvanceRepaid'), 1);
+    assert.equal(count('AdvanceWrittenOff'), 1);
+    assert.ok(history.points.every((point, i, all) => i === 0 || point.block >= all[i - 1].block));
+    const writeOff = history.points.find((point) => point.event === 'AdvanceWrittenOff');
+    assert.equal(writeOff.jobId, job2);
+    assert.equal(writeOff.amount.usdt, '1.65');
+    const latest = history.points.at(-1);
+    assert.equal(latest.outstanding.usdt, p.floatPool.outstanding.usdt);
+    assert.equal(latest.writtenOff.usdt, p.floatPool.lifetimeWrittenOff.usdt);
+    assert.equal(latest.capital.usdt, p.floatPool.capital.usdt);
+    ok('pool history: every money event in order, ending on the totals the contract reports');
 
     const gate = (await get('/api/gate')).body;
+    assert.equal(gate.chainId, 31337);
     assert.equal(gate.count, 2);
     assert.deepEqual(gate.holders.map((h) => h.address).sort(), [operator, customer].sort());
     assert.equal(gate.sendersWithoutAgentId, 1); // the admin's own configuration calls
@@ -371,6 +407,38 @@ async function main() {
     assert.equal((await viaApi('jobs', '--customer', customer, '--status', 'accepted')).total, 1);
     assert.equal((await viaApi('jobs', '--operator', customer)).total, 0);
     ok('skill CLI: jobs come from the API when apiUrl is configured');
+
+    // A new operator draws two advances at 50%. Its second job is written off before the first
+    // settles, so the first settlement takes the rate from 35% to 40%, even though it drew at 50%.
+    await write(registry, 'setHandle', [stranger, 'bob'], admin);
+    async function fundedAdvance(seq, budget) {
+      const id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'deriveJobId', args: [stranger, salt(seq)] });
+      await write(vault, 'createJob', [salt(seq), customer, stranger, u('2'), u(budget), terms, deadline], stranger);
+      await write(usdt, 'approve', [vault.address, u('2')], customer);
+      await write(vault, 'fund', [id], customer);
+      await write(pool, 'requestAdvance', [id], stranger);
+      return id;
+    }
+    async function accept(id) {
+      await write(vault, 'startWork', [id], stranger);
+      await write(vault, 'submitDelivery', [id, terms], stranger);
+      await write(vault, 'acceptDelivery', [id], customer);
+    }
+    const concurrent = await fundedAdvance(3, '1');
+    const lost = await fundedAdvance(4, '0.5');
+    await write(vault, 'refund', [lost], stranger);
+    await accept(concurrent);
+    const repeat = await fundedAdvance(5, '1');
+    await accept(repeat);
+    await built.indexer.sync();
+    const latestCredited = (await get('/api/jobs/featured')).body.job;
+    assert.equal(latestCredited.jobId, concurrent);
+    assert.equal(latestCredited.advance.rateBps, 5000);
+    assert.deepEqual(latestCredited.creditChange, { beforeBps: 3500, afterBps: 4000 });
+    const lastRepaid = (await get(`/api/jobs/${repeat}`)).body;
+    assert.equal(lastRepaid.settlement.creditEarned, false);
+    assert.equal(lastRepaid.creditChange, null);
+    ok('featured receipt prefers a credited settlement and shows the rate change at acceptance');
 
     // ── before deployment: merchant works, API says so ──
     const bareConfig = join(dir, 'bare.json');

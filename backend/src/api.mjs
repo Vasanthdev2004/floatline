@@ -9,6 +9,7 @@ import { HttpError } from './merchant.mjs';
 
 const STATUSES = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled'];
 const HOLDER_TTL_S = 600;
+const STARTING_RATE_BPS = 5000; // FloatPool.BASE_BPS
 
 export function createApi({ cfg, db, client, indexer }) {
   const cache = ttlCache(cfg.cacheMs);
@@ -143,6 +144,30 @@ export function createApi({ cfg, db, client, indexer }) {
     }));
   }
 
+  function settlementCreditChange(row, events) {
+    if (row.credited !== 1 || !row.operator_id) return null;
+    const recorded = events.find((e) => e.name === 'CreditRepaymentRecorded' && e.tx_hash === row.ended_tx);
+    if (!recorded) return null;
+    // FloatPool emits RateChanged immediately after this job's credited repayment. Use that
+    // exact log, even when a transaction settles multiple jobs or the operator changed wallets.
+    const after = db.get(
+      `SELECT json_extract(args, '$.newRateBps') AS rate FROM events
+       WHERE block = ? AND log_index = ? AND tx_hash = ? AND name = 'RateChanged'
+         AND json_extract(args, '$.agentId') = ?`,
+      recorded.block, recorded.log_index + 1, recorded.tx_hash, row.operator_id,
+    );
+    if (!after) return null;
+    // Other jobs can settle after the advance was drawn, so the draw's rate is not the prior rate.
+    const before = db.get(
+      `SELECT json_extract(args, '$.newRateBps') AS rate FROM events
+       WHERE name = 'RateChanged' AND json_extract(args, '$.agentId') = ?
+         AND (block, log_index) < (?, ?)
+       ORDER BY block DESC, log_index DESC LIMIT 1`,
+      row.operator_id, recorded.block, recorded.log_index,
+    );
+    return { beforeBps: before ? Number(before.rate) : STARTING_RATE_BPS, afterBps: Number(after.rate) };
+  }
+
   async function jobDetail(jobId) {
     if (typeof jobId !== 'string' || !isHex(jobId) || jobId.length !== 66) throw new HttpError(400, 'bad_job_id', 'A job ID is 0x + 64 hex characters.');
     const r = db.get('SELECT * FROM jobs WHERE job_id = ?', jobId.toLowerCase());
@@ -176,7 +201,17 @@ export function createApi({ cfg, db, client, indexer }) {
             : null,
       };
     }
-    return { ...view, operatorAgentIdHash: r.operator_id ? toHex(BigInt(r.operator_id), { size: 32 }) : null, customerAgentIdHash: r.customer_id ? toHex(BigInt(r.customer_id), { size: 32 }) : null, timeline, receipt, ...indexer.state() };
+    return { ...view, operatorAgentIdHash: r.operator_id ? toHex(BigInt(r.operator_id), { size: 32 }) : null, customerAgentIdHash: r.customer_id ? toHex(BigInt(r.customer_id), { size: 32 }) : null, timeline, receipt, creditChange: settlementCreditChange(r, events), ...indexer.state() };
+  }
+
+  async function featuredSettlement() {
+    const row = db.get(
+      `SELECT j.job_id FROM events e JOIN jobs j ON j.job_id = e.job_id
+       WHERE e.name = 'JobSettled' AND j.status = 'Accepted'
+       ORDER BY COALESCE(j.credited, 0) DESC, (j.advance_status = 'Repaid') DESC,
+                e.block DESC, e.log_index DESC LIMIT 1`,
+    );
+    return { job: row ? await jobDetail(row.job_id) : null, ...indexer.state() };
   }
 
   // ── credit ──
@@ -190,8 +225,8 @@ export function createApi({ cfg, db, client, indexer }) {
     const base = {
       address: account,
       url: explorerAddr(account),
-      jobsAsOperator: jobsAsOperator.map(jobBase),
-      jobsAsCustomer: jobsAsCustomer.map(jobBase),
+      jobsAsOperator: await mapLimit(jobsAsOperator, 8, jobView),
+      jobsAsCustomer: await mapLimit(jobsAsCustomer, 8, jobView),
       ...indexer.state(),
     };
     if (c.agentId === 0n) {
@@ -207,16 +242,21 @@ export function createApi({ cfg, db, client, indexer }) {
     const changes = db
       .all("SELECT * FROM events WHERE name = 'RateChanged' ORDER BY block, log_index")
       .filter((e) => JSON.parse(e.args).agentId === id);
-    const history = [{ rateBps: 5000, at: null, reason: 'starting rate', tx: null, txUrl: null, jobId: null }];
+    const history = [{ rateBps: STARTING_RATE_BPS, at: null, reason: 'starting rate', tx: null, txUrl: null, jobId: null }];
     for (const e of changes) {
       const cause = db.get(
         "SELECT name, job_id FROM events WHERE tx_hash = ? AND name IN ('AdvanceWrittenOff', 'CreditRepaymentRecorded') ORDER BY log_index LIMIT 1",
         e.tx_hash,
       );
+      const rateBps = Number(JSON.parse(e.args).newRateBps);
+      // The real change: a write-off at or near the 30% floor moves the rate by less than 15.
+      const points = (rateBps - history[history.length - 1].rateBps) / 100;
+      const change = `${points > 0 ? '+' : points < 0 ? '−' : ''}${Math.abs(points)} ${Math.abs(points) === 1 ? 'point' : 'points'}`;
       history.push({
-        rateBps: Number(JSON.parse(e.args).newRateBps),
+        rateBps,
+        changePoints: points,
         at: iso(e.ts),
-        reason: cause?.name === 'AdvanceWrittenOff' ? 'write-off (−15 points)' : 'credited repayment (+5 points)',
+        reason: cause?.name === 'AdvanceWrittenOff' ? `write-off (${change})` : `credited repayment (${change})`,
         tx: e.tx_hash,
         txUrl: explorerTx(e.tx_hash),
         jobId: cause?.job_id ?? null,
@@ -244,17 +284,47 @@ export function createApi({ cfg, db, client, indexer }) {
 
   // ── pool and permissions ──
 
+  /// The per-Agent-ID credit rules. They are constants in the FloatPool bytecode, so one read serves
+  /// the whole process; a failed read is not kept, and the next request asks again.
+  let rulesOnce = null;
+  function poolRules() {
+    const names = [
+      'STARTER_LIMIT', 'LIMIT_STEP', 'MAX_ID_LIMIT', 'MIN_ADVANCE', 'MIN_CREDIT_PRINCIPAL', 'PAIR_CREDIT_CAP',
+      'BASE_BPS', 'GROWTH_BPS', 'PENALTY_BPS', 'FLOOR_BPS', 'CAP_BPS', 'FEE_BPS',
+    ];
+    rulesOnce ??= Promise.all(names.map((name) => readPool(name)))
+      .then(([starter, step, maxLimit, minAdvance, minCredit, pairCap, base, growth, penalty, floor, cap, fee]) => ({
+        starterLimit: money(starter),
+        limitStep: money(step),
+        maxLimit: money(maxLimit),
+        minAdvance: money(minAdvance),
+        minCreditPrincipal: money(minCredit),
+        pairCreditCap: Number(pairCap),
+        startingRateBps: Number(base),
+        stepBps: Number(growth),
+        penaltyBps: Number(penalty),
+        floorBps: Number(floor),
+        capBps: Number(cap),
+        feeBps: Number(fee),
+      }))
+      .catch((err) => {
+        rulesOnce = null;
+        throw err;
+      });
+    return rulesOnce;
+  }
+
   async function poolInfo() {
     const live = await cache('pool', async () => {
       const [
         pPaused, maxExposure, maxAdvance, pendingExposure, pendingAdvance, raiseAt, assets, outstanding, writtenOff, reserve,
-        pAdmin, pPending, pAcceptAt, hardExposure, hardAdvance, starter, maxIdLimit,
+        pAdmin, pPending, pAcceptAt, hardExposure, hardAdvance, perId,
         vPaused, maxJob, minJob, hardJob, escrowed, vAdmin, vPending, vAcceptAt, review,
       ] = await Promise.all([
         readPool('paused'), readPool('maxTotalExposure'), readPool('maxAdvance'), readPool('pendingMaxTotalExposure'), readPool('pendingMaxAdvance'),
         readPool('capRaiseExecutableAt'), readPool('totalAssets'), readPool('totalOutstanding'), readPool('totalWrittenOff'), readPool('reserve'),
         readPool('admin'), readPool('pendingAdmin'), readPool('adminTransferAcceptableAt'), readPool('HARD_MAX_TOTAL_EXPOSURE'), readPool('HARD_MAX_ADVANCE'),
-        readPool('STARTER_LIMIT'), readPool('MAX_ID_LIMIT'),
+        poolRules(),
         readVault('paused'), readVault('maxJobPayment'), readVault('MIN_JOB_PAYMENT'), readVault('MAX_JOB_PAYMENT'), readVault('totalEscrowed'),
         readVault('admin'), readVault('pendingAdmin'), readVault('adminTransferAcceptableAt'), readVault('REVIEW_PERIOD'),
       ]);
@@ -276,7 +346,7 @@ export function createApi({ cfg, db, client, indexer }) {
           queuedCapRaise: raiseAt === 0n ? null : { maxTotalExposure: money(pendingExposure), maxAdvance: money(pendingAdvance), executableAt: iso(raiseAt) },
           hardCeilings: { maxTotalExposure: money(hardExposure), maxAdvance: money(hardAdvance) },
           exposureUsed: money(outstanding + writtenOff),
-          perId: { starterLimit: money(starter), maxLimit: money(maxIdLimit), startingRateBps: 5000, stepBps: 500, penaltyBps: 1500, floorBps: 3000, capBps: 8500, feeBps: 200 },
+          perId,
         },
         jobVault: {
           address: cfg.jobVault,
@@ -331,6 +401,7 @@ export function createApi({ cfg, db, client, indexer }) {
     const byDay = new Map();
     holders.forEach((r, i) => byDay.set(new Date(r.first_ts * 1000).toISOString().slice(0, 10), i + 1));
     return {
+      chainId: cfg.chainId,
       count: holders.length,
       target: cfg.gateTarget,
       reached: holders.length >= cfg.gateTarget,
@@ -385,5 +456,58 @@ export function createApi({ cfg, db, client, indexer }) {
     };
   }
 
-  return { stats, listJobs, jobDetail, credit, poolInfo, gate, holder };
+  // ── the pool over time ──
+
+  /// Every FloatPool event that moves money, oldest first, with the pool's running totals after it:
+  /// what is out on advances, what has been written off for good, and the pool's capital as far as
+  /// the events alone give it (deposits and withdrawals, fees kept, losses taken by the pool).
+  function poolHistory() {
+    const rows = db.all(
+      "SELECT * FROM events WHERE name IN ('Deposited', 'Withdrawn', 'AdvanceIssued', 'AdvanceRepaid', 'AdvanceWrittenOff') ORDER BY block, log_index",
+    );
+    let capital = 0n;
+    let outstanding = 0n;
+    let writtenOff = 0n;
+    const principalOf = new Map();
+    const points = [];
+    for (const r of rows) {
+      const a = JSON.parse(r.args);
+      let amount = 0n;
+      if (r.name === 'Deposited') {
+        amount = BigInt(a.assets);
+        capital += amount;
+      } else if (r.name === 'Withdrawn') {
+        amount = BigInt(a.assets);
+        capital -= amount;
+      } else if (r.name === 'AdvanceIssued') {
+        amount = BigInt(a.principal);
+        principalOf.set(r.job_id, amount);
+        outstanding += amount;
+      } else if (r.name === 'AdvanceRepaid') {
+        amount = BigInt(a.principal);
+        outstanding -= amount;
+        capital += BigInt(a.fee) - BigInt(a.toReserve);
+      } else {
+        amount = principalOf.get(r.job_id) ?? BigInt(a.bondSlashed) + BigInt(a.reserveUsed) + BigInt(a.socialized);
+        outstanding -= amount;
+        writtenOff += amount;
+        capital -= BigInt(a.socialized);
+      }
+      points.push({
+        at: iso(r.ts),
+        block: r.block,
+        event: r.name,
+        jobId: r.job_id,
+        tx: r.tx_hash,
+        txUrl: explorerTx(r.tx_hash),
+        amount: money(amount),
+        capital: money(capital),
+        outstanding: money(outstanding),
+        writtenOff: money(writtenOff),
+      });
+    }
+    return { points, ...indexer.state() };
+  }
+
+  return { stats, listJobs, jobDetail, featuredSettlement, credit, poolInfo, poolHistory, gate, holder };
 }

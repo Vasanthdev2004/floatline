@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_job ON events (job_id, block, log_index);
 CREATE INDEX IF NOT EXISTS events_name ON events (name, block, log_index);
 CREATE INDEX IF NOT EXISTS events_tx ON events (tx_hash);
+CREATE INDEX IF NOT EXISTS events_operator_rates ON events (json_extract(args, '$.agentId'), block, log_index)
+  WHERE name = 'RateChanged';
 
 -- Current state of each job, folded from its events.
 CREATE TABLE IF NOT EXISTS jobs (

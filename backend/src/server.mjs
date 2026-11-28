@@ -5,9 +5,11 @@
 //   GET /dataset/:id?tx=&payer=          check a payment and release the dataset
 //   GET /api/stats                       headline numbers
 //   GET /api/jobs?status=&party=&limit=&offset=
+//   GET /api/jobs/featured               latest credited settlement, or the best available receipt
 //   GET /api/jobs/:jobId                 one job, its timeline and settlement receipt
 //   GET /api/credit/:address             credit for an address, with rate history
 //   GET /api/pool                        pool numbers, caps, admin, eligible customers
+//   GET /api/pool/history                every pool event that moves money, with running totals
 //   GET /api/gate                        distinct Agent ID holders that have interacted
 //
 // Every route is a GET and nothing here writes to the chain or holds a key.
@@ -95,9 +97,11 @@ export function createApp(cfg, { log = () => {} } = {}) {
   app.get('/api/jobs', async (c) =>
     c.json(await api.listJobs({ status: c.req.query('status'), party: c.req.query('party'), limit: c.req.query('limit'), offset: c.req.query('offset') })),
   );
+  app.get('/api/jobs/featured', async (c) => c.json(await api.featuredSettlement()));
   app.get('/api/jobs/:jobId', async (c) => c.json(await api.jobDetail(c.req.param('jobId'))));
   app.get('/api/credit/:address', async (c) => c.json(await api.credit(c.req.param('address'))));
   app.get('/api/pool', async (c) => c.json(await api.poolInfo()));
+  app.get('/api/pool/history', (c) => c.json(api.poolHistory()));
   app.get('/api/gate', async (c) => c.json(await api.gate()));
 
   return { app, db, indexer, api, merchant, client };

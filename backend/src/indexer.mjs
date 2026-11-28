@@ -146,7 +146,11 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
     const target = head - cfg.indexConfirmations;
     const last = db.meta.get('lastBlock');
     let from = last === null ? cfg.deploymentBlock : BigInt(last) + 1n;
-    if (target < from) return { indexedThrough: last === null ? null : Number(last), head: Number(head), added: 0 };
+    if (target < from) {
+      // Nothing new to read, but the index did check the chain just now.
+      db.meta.set('lastSyncAt', Math.floor(Date.now() / 1000));
+      return { indexedThrough: last === null ? null : Number(last), head: Number(head), added: 0 };
+    }
 
     let added = 0;
     const size = cfg.logChunkSize;
