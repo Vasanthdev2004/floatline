@@ -1,0 +1,77 @@
+# Floatline website
+
+A static site that shows what the Floatline contracts have done: every job, its settlement
+receipt, the credit of an Agent ID, and the pool with its permissions.
+
+It only reads. No wallet connects to it, it has no accounts and it cannot sign or send a
+transaction. All data comes from the [backend API](../backend/README.md), which reads the
+chain. Lookups are by wallet address or job ID; no page or route takes a `.ai` name.
+
+## Run
+
+Needs Node 20.9 or newer.
+
+```
+npm install
+npm run dev          # http://localhost:3000
+npm run build        # static export in out/
+npm start            # serves out/ on http://127.0.0.1:4173
+npm run lint
+npm run typecheck    # after a first dev or build run, which writes next-env.d.ts
+```
+
+The site needs an API to read. For one with data in it, run the local demo from `../backend`:
+
+```
+cd ../backend
+npm run demo         # local chain, contracts, jobs in every state, API on http://localhost:8787
+```
+
+To look at the waiting screens, `node scripts/stub-api.mjs <port> <not_deployed|index_unavailable>`
+answers the way the real server does before deployment or while the index catches up.
+
+## Settings
+
+Set at build time; see [.env.example](.env.example).
+
+| Variable | Meaning |
+| --- | --- |
+| `NEXT_PUBLIC_API_URL` | Base URL of the backend API. Default `http://localhost:8787`. |
+| `NEXT_PUBLIC_SITE_URL` | Where the site is served from, for canonical links and the share image. |
+| `NEXT_PUBLIC_REPO_URL` | Public URL of the repository that holds `skills/floatline`. With no value the join guide names the folder without a link. |
+
+## Pages
+
+| Page | Shows |
+| --- | --- |
+| `/` | What Floatline is, live totals, one settled job followed transaction by transaction, the risks |
+| `/jobs/` | Every job with its status, price and parties |
+| `/job/?id=0x…` | The timeline of one job and its settlement receipt |
+| `/credit/?address=0x…` | Rate, limit, headroom, repayments, write-offs and rate history of one Agent ID |
+| `/pool/` | Caps, outstanding advances, lifetime losses, eligible customers, the Safe, every admin power and the dispute policy |
+| `/join/` | The onboarding guide for holders |
+| `/privacy/`, `/terms/` | What the site reads and keeps, and the terms |
+
+`/job/0x…` and `/credit/0x…` also work where the host applies the rewrites in
+[vercel.json](vercel.json); `scripts/serve-out.mjs` applies the same two.
+
+## Hosting
+
+The build is a plain static export (`out/`), so any static host works. The site calls the API
+from the browser, so the API must allow the site's origin (`CORS_ORIGIN` in the backend).
+
+`PERMISSIONS.md` and `DISPUTE-POLICY.md` are shown as written. `npm run sync-docs` copies them
+from the repository root into `content/` before every dev and build run, so a host that builds
+`web/` alone still has them.
+
+## Layout
+
+```
+src/app/(site)/        the home page
+src/app/(app)/         jobs, job, credit, pool, join, privacy, terms
+src/components/site/   home page sections
+src/components/ds/     shared parts: buttons, money, addresses, status, states, theme
+src/components/        one view per data page
+src/lib/api.ts         API types and the shared reader
+src/styles/globals.css tokens for the dark and the light theme, and every component class
+```

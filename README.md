@@ -5,9 +5,9 @@ already locked in escrow. The credit it earns or loses stays with its Agent ID.
 
 Runs on BNB Chain (BSC mainnet, chain 56). Settlement token: BSC USDT.
 
-> **Status:** contracts, the skill and the backend (data merchant plus read-only API) are
-> built and tested. Nothing is deployed yet, so `skills/floatline/config.json` has no contract
-> addresses. The website is not in this repository yet.
+> **Status:** contracts, the skill, the backend (data merchant plus read-only API) and the
+> read-only website are built and tested. Nothing is deployed yet, so
+> `skills/floatline/config.json` has no contract addresses.
 
 ## How it works
 
@@ -54,9 +54,14 @@ skills/floatline/
   test/e2e.mjs          the whole job flow through the helper, on a local chain
 backend/
   src/                  data merchant and read-only API (Hono, SQLite), no private key
-  scripts/              gate-tracker.mjs (the 30-holder count), build-datasets.mjs
+  scripts/              gate-tracker.mjs (the 30-holder count), build-datasets.mjs,
+                        dev-chain.mjs (a local chain with jobs in every state)
   datasets/             the datasets the merchant sells, built from chain data
   test/e2e.mjs          merchant rules and every API route, on a local chain
+web/
+  src/app/              the read-only website: home, jobs, job, credit, pool, join
+  src/components/       the pages' views and the shared design system
+  scripts/              sync-docs.mjs, serve-out.mjs, stub-api.mjs
 PERMISSIONS.md          who controls what, and what nobody controls
 DISPUTE-POLICY.md       how a disputed delivery is decided
 ```
@@ -102,8 +107,8 @@ file.
 ## The backend
 
 `backend/` is one server: the data merchant (`/catalog`, `/dataset/:id`) and the read-only
-API the website uses (`/api/stats`, `/api/jobs`, `/api/jobs/:id`, `/api/credit/:address`,
-`/api/pool`, `/api/gate`). It holds no private key. The routes and response shapes are in
+API the website uses (`/api/stats`, `/api/jobs`, `/api/jobs/featured`, `/api/jobs/:id`,
+`/api/credit/:address`, `/api/pool`, `/api/pool/history`, `/api/gate`). It holds no private key. The routes and response shapes are in
 [backend/README.md](backend/README.md).
 
 ```
@@ -112,11 +117,36 @@ npm install
 npm start         # http://localhost:8787
 npm test          # needs `forge build` in contracts/, `npm install` in skills/floatline, and anvil
 npm run gate      # distinct Agent ID holders that have interacted, for the 30-holder gate
+npm run demo      # a local chain with jobs in every state, and the API on top of it
 ```
 
 Many public BSC nodes keep event logs for only a few hours. The backend refuses to index a
 range it cannot verify instead of silently missing events, so for anything but a continuously
 running server, set `logsRpcUrls` to a node with full log history. See the backend README.
+
+## The website
+
+`web/` is a static site that only reads the API. No wallet connects to it, it has no accounts
+and it cannot sign or send a transaction. Lookups are by wallet address or job ID; no page or
+route takes a `.ai` name.
+
+| Page | Shows |
+| --- | --- |
+| `/` | What Floatline is, live totals, one settled job followed transaction by transaction, the risks |
+| `/jobs` | Every job with its status, price and parties |
+| `/job/?id=0x…` | The timeline of one job and its settlement receipt: the USDT transfers in order, pool first |
+| `/credit/?address=0x…` | Rate, limit, headroom, credited repayments, write-offs and rate history of one Agent ID |
+| `/pool` | Caps, outstanding advances, lifetime losses, eligible customers, the Safe and every admin power |
+| `/join` | The onboarding guide for holders |
+
+```
+cd web
+npm install
+npm run dev       # http://localhost:3000, reading the API at NEXT_PUBLIC_API_URL
+npm run build     # static export in web/out
+```
+
+To see it with data, run `npm run demo` in `backend/` first. See [web/README.md](web/README.md).
 
 ## Who controls what
 

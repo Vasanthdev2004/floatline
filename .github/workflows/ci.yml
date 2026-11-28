@@ -36,3 +36,11 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm test
+
+      - name: Website
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run lint
+          npm run typecheck

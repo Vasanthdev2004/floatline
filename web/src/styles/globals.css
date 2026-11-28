@@ -1,0 +1,851 @@
+@import "tailwindcss";
+
+/* Floatline design system. One token set for the home page and the data pages.
+
+   Colour discipline: yellow (accent) belongs to the pool. It is the brand ground (the dithered tide
+   in the hero, the dot in the close), the one primary button in view, and the pool's own money: an
+   advance, a repayment to the pool, the pool's series in a chart. Everything else is ink, muted and
+   faint on three surface steps. Status colours (good, info, danger) are a separate system and only
+   ever appear as a dot, a chip tint, or the word next to them. */
+@theme {
+  --color-bg: #0b0e11;
+  --color-surface: #12161b;
+  --color-raised: #1b2027;
+  --color-raised-2: #2b3139;
+  --color-line: rgb(255 255 255 / 0.08);
+  --color-line-strong: rgb(255 255 255 / 0.14);
+  --color-ink: #eaecef;
+  --color-muted: #a3abb6;
+  --color-faint: #7f8894;
+  --color-accent: #f0b90b;
+  --color-accent-hi: #fcd535;
+  --color-accent-ink: #181200;
+  --color-danger: #f6465d;
+  --color-good: #2ebd85;
+  --color-info: #5aa9e6;
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SFMono-Regular", Menlo, monospace;
+
+  /* Four radii and the pill, nothing else. */
+  --radius-tag: 4px;
+  --radius-ctl: 8px;
+  --radius-card: 12px;
+  --radius-frame: 16px;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ---------------------------------------------------------------- themes
+   Dark is the default. Light is the same system on warm paper: the tokens above are swapped under
+   html[data-theme="light"] (set before first paint by the script in the layouts, switched by the
+   toggle in the header), and the few things that are light or shadow rather than colour are named
+   here so both themes share one set of rules. */
+:root {
+  color-scheme: dark;
+  /* the pool's yellow as ink: text and thin lines on the page (the fill stays --color-accent) */
+  --accent-fg: #f0b90b;
+  /* the tile behind a wallet's pixel mark: dark in both themes, so every mark reads the same */
+  --face: #232a33;
+  /* light falling on a surface: white on dark, near-black on paper */
+  --fx: 255 255 255;
+  --dot-a: 0.055;
+  --focus: var(--color-accent);
+  --card-top: rgb(255 255 255 / 0.04);
+  --card-shadow: inset 0 1px 0 rgb(255 255 255 / 0.05), 0 1px 2px rgb(0 0 0 / 0.4), 0 28px 56px -40px rgb(0 0 0 / 0.95);
+  --card-shadow-hover: inset 0 1px 0 rgb(255 255 255 / 0.08), 0 2px 4px rgb(0 0 0 / 0.4), 0 32px 56px -32px rgb(0 0 0 / 1);
+  --edge-light: rgb(255 244 214 / 0.7);
+  --shadow-window: 0 32px 80px -24px rgb(0 0 0 / 0.85);
+  --shadow-frame: 0 24px 60px -24px rgb(0 0 0 / 0.8);
+  --key-bg: var(--color-raised);
+  --key-bg-hover: #262d37;
+  --key-top: rgb(255 255 255 / 0.075);
+  --key-shadow: inset 0 1px 0 rgb(255 255 255 / 0.1), 0 0 0 1px rgb(255 255 255 / 0.1), 0 1px 2px rgb(0 0 0 / 0.5);
+  --key-shadow-hover: inset 0 1px 0 rgb(255 255 255 / 0.16), 0 0 0 1px rgb(255 255 255 / 0.22), 0 10px 22px -10px rgb(0 0 0 / 0.9);
+  --primary-ring: rgb(0 0 0 / 0.55);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --color-bg: #f6f5f1;
+  --color-surface: #ffffff;
+  --color-raised: #f0eee8;
+  --color-raised-2: #e1ded6;
+  --color-line: rgb(24 18 0 / 0.1);
+  --color-line-strong: rgb(24 18 0 / 0.2);
+  --color-ink: #15171a;
+  --color-muted: #4c545e;
+  --color-faint: #68707b;
+  --color-danger: #c9283f;
+  --color-good: #0b7a52;
+  --color-info: #1d6cb5;
+  --accent-fg: #8a5e00;
+  --fx: 24 18 0;
+  --dot-a: 0.13;
+  --focus: #8a5e00;
+  --card-top: rgb(255 255 255 / 0);
+  --card-shadow: 0 1px 2px rgb(24 18 0 / 0.05), 0 18px 40px -26px rgb(24 18 0 / 0.25);
+  --card-shadow-hover: 0 2px 4px rgb(24 18 0 / 0.07), 0 26px 48px -24px rgb(24 18 0 / 0.34);
+  --edge-light: rgb(226 160 0 / 0.95);
+  --shadow-window: 0 30px 70px -30px rgb(24 18 0 / 0.4);
+  --shadow-frame: 0 22px 50px -26px rgb(24 18 0 / 0.35);
+  --key-bg: #ffffff;
+  --key-bg-hover: #ffffff;
+  --key-top: rgb(255 255 255 / 0);
+  --key-shadow: inset 0 -1px 0 rgb(24 18 0 / 0.05), 0 0 0 1px rgb(24 18 0 / 0.14), 0 1px 2px rgb(24 18 0 / 0.08);
+  --key-shadow-hover: inset 0 -1px 0 rgb(24 18 0 / 0.05), 0 0 0 1px rgb(24 18 0 / 0.26), 0 10px 20px -10px rgb(24 18 0 / 0.3);
+  --primary-ring: rgb(138 94 0 / 0.55);
+}
+/* On paper the yellow cannot carry text or a thin line, so there it is set in a dark gold. These
+   rules sit outside the layers on purpose: they must win over the utilities they correct. */
+:root[data-theme="light"] .text-accent {
+  color: var(--accent-fg);
+}
+:root[data-theme="light"] text.fill-accent,
+:root[data-theme="light"] tspan.fill-accent {
+  fill: var(--accent-fg);
+}
+:root[data-theme="light"] [class*="stroke-accent"] {
+  stroke: var(--accent-fg);
+}
+/* A figure set very large can carry a brighter gold than body text can. */
+:root[data-theme="light"] .num-hero {
+  color: #b27d00;
+}
+/* The header's theme switch shows the sun in the dark and the moon in the light; the one that is
+   not showing has turned away and shrunk, so switching reads as one icon becoming the other. */
+.theme-icon {
+  position: absolute;
+  transition:
+    opacity 220ms var(--ease-out),
+    transform 480ms var(--ease-out);
+}
+:root[data-theme="light"] .theme-sun,
+:root:not([data-theme="light"]) .theme-moon {
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.4);
+}
+
+/* ---------------------------------------------------------------- layout */
+
+/* The one container: 1192px of content, 24px gutters (16px on phones). */
+@utility wrap {
+  margin-inline: auto;
+  width: 100%;
+  max-width: 1240px;
+  padding-inline: 16px;
+  @media (width >= 768px) {
+    padding-inline: 24px;
+  }
+}
+
+/* Section rhythm: 80px on phones, 128px on desktop. */
+@utility section-y {
+  padding-block: 80px;
+  @media (width >= 768px) {
+    padding-block: 128px;
+  }
+}
+
+/* ---------------------------------------------------------------- type scale
+   Size, line height, weight and tracking only. Colour is always set with text-ink / text-muted /
+   text-faint next to it. Mono only at 13px or below. */
+
+@utility t-display {
+  font-size: 40px;
+  line-height: 1.08;
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+  @media (width >= 768px) {
+    font-size: 64px;
+    line-height: 1.04;
+    letter-spacing: -0.03em;
+  }
+}
+@utility t-h1 {
+  font-size: 36px;
+  line-height: 1.1;
+  font-weight: 500;
+  letter-spacing: -0.022em;
+  text-wrap: balance;
+  @media (width >= 768px) {
+    font-size: 56px;
+    line-height: 1.04;
+    letter-spacing: -0.028em;
+  }
+}
+/* A question or list title: 17px at every width. */
+@utility t-q {
+  font-size: 17px;
+  line-height: 1.4;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+@utility t-h2 {
+  font-size: 30px;
+  line-height: 1.15;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+  @media (width >= 768px) {
+    font-size: 44px;
+    line-height: 1.1;
+  }
+}
+@utility t-h3 {
+  font-size: 18px;
+  line-height: 1.3;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  @media (width >= 768px) {
+    font-size: 20px;
+  }
+}
+@utility t-lead {
+  font-size: 17px;
+  line-height: 1.55;
+  font-weight: 400;
+  text-wrap: pretty;
+  @media (width >= 768px) {
+    font-size: 18px;
+  }
+}
+@utility t-body {
+  font-size: 15px;
+  line-height: 1.6;
+  font-weight: 400;
+  text-wrap: pretty;
+}
+@utility t-small {
+  font-size: 13px;
+  line-height: 1.5;
+  font-weight: 400;
+}
+@utility t-micro {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+@utility t-mono {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.5;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+/* Money and counts: sans, regular weight, tabular figures. */
+@utility t-num-xl {
+  font-size: 44px;
+  line-height: 1;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  @media (width >= 768px) {
+    font-size: 56px;
+  }
+}
+@utility t-num-lg {
+  font-size: 32px;
+  line-height: 1.1;
+  font-weight: 400;
+  letter-spacing: -0.015em;
+  font-variant-numeric: tabular-nums;
+  @media (width >= 768px) {
+    font-size: 40px;
+  }
+}
+@utility t-num-md {
+  font-size: 22px;
+  line-height: 1.2;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  @media (width >= 768px) {
+    font-size: 24px;
+  }
+}
+@utility tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------- motion
+   Motion follows data. The hero enters once (opacity + a short rise), changed digits roll, and
+   hover changes colour and border only. Nothing loops for decoration. */
+
+/* The radius of the light under the pointer, registered so it can ease in and out. */
+@property --spot-r {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(var(--rise, 8px));
+  }
+}
+/* Entrance: add `enter`, set the stagger with style={delay(60)} (ds/motion.ts). */
+@utility enter {
+  animation: rise 500ms var(--ease-out) both;
+  animation-delay: var(--d, 0ms);
+}
+@utility enter-lg {
+  --rise: 16px;
+  animation: rise 700ms var(--ease-out) both;
+  animation-delay: var(--d, 120ms);
+}
+
+/* A pulse that runs once along a path of a drawing (pathLength 100 on the path). */
+@keyframes flow-run {
+  from {
+    stroke-dashoffset: 9;
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  to {
+    stroke-dashoffset: -100;
+    opacity: 0;
+  }
+}
+
+@keyframes bar-grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes bob {
+  30% {
+    transform: translateY(-3px);
+  }
+  62% {
+    transform: translateY(1px);
+  }
+  100% {
+    transform: translateY(0);
+  }
+}
+
+@keyframes ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.6;
+  }
+  70%,
+  100% {
+    transform: scale(3.2);
+    opacity: 0;
+  }
+}
+
+@keyframes skel {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@layer components {
+  /* ------------------------------------------------------------ the header
+     A plain row at the top of the page; a floating glass capsule once the page scrolls
+     (site/nav.tsx sets data-solid and --p, the scroll progress from 0 to 1). */
+  .nav-bar {
+    max-width: 1192px;
+    padding-inline: 12px 8px;
+    border: 1px solid transparent;
+    transition:
+      max-width 520ms var(--ease-out),
+      padding 520ms var(--ease-out),
+      background-color 300ms var(--ease-out),
+      border-color 300ms var(--ease-out),
+      box-shadow 300ms var(--ease-out);
+  }
+  @media (width >= 768px) {
+    .nav-bar {
+      padding-inline: 0;
+    }
+  }
+  .nav[data-solid] .nav-bar {
+    background-color: color-mix(in srgb, var(--color-surface) 86%, transparent);
+    border-color: var(--color-line-strong);
+    -webkit-backdrop-filter: blur(18px) saturate(1.6);
+    backdrop-filter: blur(18px) saturate(1.6);
+    box-shadow:
+      inset 0 1px 0 rgb(var(--fx) / 0.07),
+      var(--shadow-frame);
+  }
+  @media (width >= 768px) {
+    .nav[data-solid] .nav-bar {
+      max-width: 960px;
+      padding-inline: 20px 10px;
+    }
+  }
+  /* the pill under the link the pointer is on */
+  .nav-pill {
+    background-color: rgb(var(--fx) / 0.075);
+    box-shadow: inset 0 0 0 1px rgb(var(--fx) / 0.06);
+  }
+  /* the float on the line: the mark's dot, riding the capsule's bottom edge with the scroll */
+  .nav-float {
+    left: calc(var(--p, 0) * 100%);
+    translate: -50% 0;
+    opacity: 0;
+    box-shadow: 0 0 10px rgb(240 185 11 / 0.75);
+    transition: opacity 300ms var(--ease-out);
+  }
+  .nav[data-solid] .nav-float {
+    opacity: 1;
+  }
+  .nav-sheet {
+    box-shadow: var(--shadow-frame);
+  }
+  /* inside the capsule every key is round */
+  .nav .btn > span[aria-hidden] {
+    border-radius: 9999px;
+  }
+  /* the mark's float bobs once when the logo is pointed at */
+  .logo-dot {
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+  @media (hover: hover) {
+    .logo:hover .logo-dot {
+      animation: bob 720ms var(--ease-out);
+    }
+  }
+  /* the status dot's ping: a ring that widens and fades */
+  .live-ping {
+    animation: ping 2.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+
+  /* ------------------------------------------------------------ cards
+     A card is a lit surface: a faint light falling from its top edge, a hairline highlight, and a
+     soft shadow under it. Under the pointer two things come up: a light along the nearest edge and
+     the dot grid the card sits on (ds/pointer-light.tsx sets --mx and --my and marks it data-lit).
+     Cards that are links also lift 2px. */
+  .card {
+    --spot-r: 0px;
+    position: relative;
+    isolation: isolate;
+    background-image: linear-gradient(180deg, var(--card-top) 0%, transparent 160px);
+    box-shadow: var(--card-shadow);
+    transition:
+      --spot-r 500ms var(--ease-out),
+      border-color 200ms var(--ease-out),
+      translate 220ms var(--ease-out),
+      box-shadow 220ms var(--ease-out);
+  }
+  .card[data-lit] {
+    --spot-r: 260px;
+  }
+  /* the light along the edge */
+  .card::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    border-radius: inherit;
+    padding: 1px;
+    pointer-events: none;
+    background: radial-gradient(var(--spot-r) circle at var(--mx, 50%) var(--my, 0%), var(--edge-light), transparent 100%);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box exclude,
+      linear-gradient(#000 0 0);
+  }
+  /* the dot grid, shown only in the light */
+  .card::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background-color: rgb(var(--fx) / 0.03);
+    background-image: radial-gradient(rgb(var(--fx) / 0.34) 1px, transparent 1.4px);
+    background-size: 20px 20px;
+    background-position: -1px -1px;
+    -webkit-mask-image: radial-gradient(var(--spot-r) circle at var(--mx, 50%) var(--my, 50%), #000 0%, transparent 100%);
+    mask-image: radial-gradient(var(--spot-r) circle at var(--mx, 50%) var(--my, 50%), #000 0%, transparent 100%);
+  }
+  /* The main card of a page carries the brand ground in one corner: dither dots in the pool's
+     yellow, fading out from the top right. The fade is a cover in the card's own colour. */
+  .card-dither {
+    background-image:
+      radial-gradient(460px 230px at 100% 0%, transparent 0%, color-mix(in srgb, var(--color-surface) 60%, transparent) 45%, var(--color-surface) 100%),
+      radial-gradient(rgb(240 185 11 / 0.38) 1px, transparent 1.5px);
+    background-size:
+      auto,
+      5px 5px;
+    background-position:
+      0 0,
+      right 2px top 2px;
+  }
+
+  @media (hover: hover) {
+    .card-link:hover {
+      translate: 0 -2px;
+      border-color: var(--color-line-strong);
+      box-shadow: var(--card-shadow-hover);
+    }
+  }
+  .card-link:active {
+    translate: 0 0;
+    transition-duration: 80ms;
+  }
+
+  /* ------------------------------------------------------------ buttons
+     Every button is a key: it lifts 1px under the pointer and presses in on click. */
+  .btn {
+    position: relative;
+    isolation: isolate;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      translate 180ms var(--ease-out),
+      scale 180ms var(--ease-out),
+      box-shadow 240ms var(--ease-out),
+      background-color 180ms var(--ease-out),
+      color 180ms var(--ease-out);
+  }
+
+  /* Primary: a domed yellow key with a soft yellow shadow under it. On hover a band of dither dots
+     (the brand's ground) sweeps across it once. */
+  .btn-primary {
+    color: var(--color-accent-ink);
+    background-color: var(--color-accent);
+    background-image: linear-gradient(180deg, #ffe066 0%, #f3bd10 52%, #e2ab05 100%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.65),
+      inset 0 -1px 0 rgb(0 0 0 / 0.22),
+      0 0 0 1px var(--primary-ring),
+      0 1px 2px rgb(0 0 0 / 0.6),
+      0 12px 28px -12px rgb(240 185 11 / 0.55);
+  }
+  .btn-primary::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background-image: radial-gradient(rgb(24 18 0 / 0.5) 1px, transparent 1.35px);
+    background-size: 4px 4px;
+    -webkit-mask-image: linear-gradient(100deg, transparent 0%, #000 35%, #000 65%, transparent 100%);
+    mask-image: linear-gradient(100deg, transparent 0%, #000 35%, #000 65%, transparent 100%);
+    -webkit-mask-size: 70% 100%;
+    mask-size: 70% 100%;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: -240% 0;
+    mask-position: -240% 0;
+    transition:
+      mask-position 850ms var(--ease-out),
+      -webkit-mask-position 850ms var(--ease-out);
+  }
+  .btn-primary:focus-visible::before {
+    -webkit-mask-position: 340% 0;
+    mask-position: 340% 0;
+  }
+
+  /* Secondary: a dark raised key with a light top edge. */
+  .btn-secondary {
+    color: var(--color-ink);
+    background-color: var(--key-bg);
+    background-image: linear-gradient(180deg, var(--key-top) 0%, transparent 100%);
+    box-shadow: var(--key-shadow);
+  }
+
+  @media (hover: hover) {
+    .btn-primary:hover {
+      translate: 0 -1px;
+      box-shadow:
+        inset 0 1px 0 rgb(255 255 255 / 0.75),
+        inset 0 -1px 0 rgb(0 0 0 / 0.22),
+        0 0 0 1px var(--primary-ring),
+        0 2px 4px rgb(0 0 0 / 0.6),
+        0 16px 36px -12px rgb(240 185 11 / 0.75);
+    }
+    .btn-primary:hover::before {
+      -webkit-mask-position: 340% 0;
+      mask-position: 340% 0;
+    }
+    .btn-secondary:hover {
+      translate: 0 -1px;
+      background-color: var(--key-bg-hover);
+      box-shadow: var(--key-shadow-hover);
+    }
+  }
+  .btn-primary:active,
+  .btn-secondary:active {
+    translate: 0 1px;
+    scale: 0.985;
+    transition-duration: 70ms;
+  }
+  .btn-primary:active {
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.4),
+      inset 0 -1px 0 rgb(0 0 0 / 0.22),
+      0 0 0 1px var(--primary-ring),
+      0 4px 12px -8px rgb(240 185 11 / 0.5);
+  }
+
+  /* Link: a quiet underline; on hover an ink underline draws in from the left. A link built without
+     the label span keeps a plain underline. */
+  .btn-link {
+    text-decoration: underline;
+    text-decoration-color: var(--color-line-strong);
+    text-underline-offset: 4px;
+  }
+  .btn-link:has(.link-draw) {
+    text-decoration: none;
+  }
+  .link-draw {
+    padding-bottom: 3px;
+    background-image: linear-gradient(currentColor, currentColor), linear-gradient(var(--color-line-strong), var(--color-line-strong));
+    background-size:
+      0% 1px,
+      100% 1px;
+    background-position:
+      0 100%,
+      0 100%;
+    background-repeat: no-repeat;
+    transition: background-size 380ms var(--ease-out);
+  }
+  .btn-link:hover .link-draw,
+  .btn-link:focus-visible .link-draw {
+    background-size:
+      100% 1px,
+      100% 1px;
+  }
+
+  /* Icon keys (copy, open): grey until pointed at, then a small raised key; they press in on click. */
+  .btn-icon {
+    transition:
+      color 150ms var(--ease-out),
+      background-color 150ms var(--ease-out),
+      box-shadow 150ms var(--ease-out),
+      scale 120ms var(--ease-out);
+  }
+  @media (hover: hover) {
+    .btn-icon:hover {
+      color: var(--color-ink);
+      background-color: var(--color-raised);
+      box-shadow:
+        inset 0 1px 0 rgb(var(--fx) / 0.1),
+        0 0 0 1px rgb(var(--fx) / 0.08);
+    }
+  }
+  .btn-icon:active {
+    scale: 0.88;
+  }
+  /* On a touch screen the 28px key keeps its look and gets a 44px target: an unseen area reaching
+     8px past each edge. Two keys side by side stand 16px apart there, so their targets never overlap. */
+  @media (pointer: coarse) {
+    .btn-icon::after {
+      content: "";
+      position: absolute;
+      inset: -8px;
+    }
+    .btn-icon + .btn-icon {
+      margin-left: 14px;
+    }
+  }
+
+  /* Digits of a live number (ds/money.tsx Roll). A digit that changes after the first paint is a new
+     element, so it rolls in; digits that stay put do not move. */
+  .roll .dg {
+    display: inline-block;
+    transition:
+      transform 600ms var(--ease-out),
+      opacity 600ms var(--ease-out);
+  }
+  @starting-style {
+    .roll[data-live] .dg {
+      transform: translateY(0.55em);
+      opacity: 0;
+    }
+  }
+
+  .flow-pulse {
+    stroke-dasharray: 9 300;
+    stroke-dashoffset: 9;
+    animation: flow-run 1100ms cubic-bezier(0.45, 0, 0.25, 1) both;
+  }
+  /* The ground of a drawing: a faint dot grid, so boxes and paths sit on something. */
+  .flow-stage {
+    background-image: radial-gradient(rgb(var(--fx) / var(--dot-a)) 1px, transparent 1px);
+    background-size: 20px 20px;
+    background-position: -1px -1px;
+  }
+
+  /* The part of a bar that a cap or a limit held back: hatched, never a solid colour. */
+  .calc-held {
+    background-image: repeating-linear-gradient(135deg, rgb(240 185 11 / 0.55) 0 2px, transparent 2px 6px);
+  }
+
+  /* Past a bytecode ceiling: the zone no transaction can reach. */
+  .calc-ceiling {
+    background-image: repeating-linear-gradient(135deg, rgb(var(--fx) / 0.22) 0 1.5px, transparent 1.5px 6px);
+    box-shadow: inset 0 0 0 1px rgb(var(--fx) / 0.08);
+  }
+  /* A bar that grows to its width once (the width is set inline). */
+  .bar-grow {
+    animation: bar-grow 700ms var(--ease-out) both;
+    transform-origin: left center;
+  }
+
+  /* The FAQ answers open and close smoothly where the browser can animate to an auto height. */
+  .faq details::details-content {
+    block-size: 0;
+    overflow: clip;
+    transition:
+      block-size 280ms var(--ease-out),
+      content-visibility 280ms allow-discrete;
+  }
+  .faq details[open]::details-content {
+    block-size: auto;
+  }
+
+  .skel {
+    border-radius: var(--radius-ctl);
+    background: var(--color-raised);
+    animation: skel 1.6s ease-in-out infinite;
+  }
+
+  /* Long policy text (PERMISSIONS.md, DISPUTE-POLICY.md, privacy, terms): a 760px column. */
+  .doc-prose {
+    max-width: 760px;
+    color: var(--color-muted);
+    font-size: 15px;
+    line-height: 1.7;
+  }
+  .doc-prose > * + * {
+    margin-top: 16px;
+  }
+  .doc-prose h2,
+  .doc-prose h3,
+  .doc-prose h4 {
+    color: var(--color-ink);
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    line-height: 1.3;
+  }
+  .doc-prose h2 {
+    font-size: 24px;
+    margin-top: 56px;
+  }
+  .doc-prose h3 {
+    font-size: 19px;
+    margin-top: 40px;
+  }
+  .doc-prose h4 {
+    font-size: 16px;
+    margin-top: 28px;
+  }
+  .doc-prose strong {
+    color: var(--color-ink);
+    font-weight: 500;
+  }
+  .doc-prose a {
+    color: var(--color-ink);
+    text-decoration: underline;
+    text-decoration-color: var(--color-line-strong);
+    text-underline-offset: 4px;
+    transition: text-decoration-color 150ms;
+  }
+  .doc-prose a:hover {
+    text-decoration-color: var(--color-ink);
+  }
+  .doc-prose ul {
+    list-style: disc;
+    padding-left: 20px;
+  }
+  .doc-prose ol {
+    list-style: decimal;
+    padding-left: 22px;
+  }
+  .doc-prose li + li {
+    margin-top: 6px;
+  }
+  .doc-prose li::marker {
+    color: var(--color-faint);
+  }
+  .doc-prose code {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--color-ink);
+    background: var(--color-raised);
+    border-radius: var(--radius-tag);
+    padding: 1px 5px;
+    overflow-wrap: anywhere;
+  }
+  .doc-prose table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    display: block;
+    overflow-x: auto;
+  }
+  .doc-prose th {
+    text-align: left;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--color-faint);
+    padding: 10px 16px 10px 0;
+    border-bottom: 1px solid var(--color-line);
+  }
+  .doc-prose td {
+    padding: 12px 16px 12px 0;
+    border-bottom: 1px solid var(--color-line);
+    vertical-align: top;
+  }
+}
+
+/* ---------------------------------------------------------------- base */
+
+@layer base {
+  html {
+    interpolate-size: allow-keywords;
+    background: var(--color-bg);
+    color: var(--color-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    scroll-padding-top: 84px;
+  }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.6;
+    background: var(--color-bg);
+  }
+  ::selection {
+    background: rgb(240 185 11 / 0.3);
+    color: var(--color-ink);
+  }
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}

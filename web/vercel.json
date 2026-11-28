@@ -1,0 +1,10 @@
+{
+  "cleanUrls": false,
+  "trailingSlash": true,
+  "rewrites": [
+    { "source": "/job/:id(0x[0-9a-fA-F]+)", "destination": "/job/index.html" },
+    { "source": "/job/:id(0x[0-9a-fA-F]+)/", "destination": "/job/index.html" },
+    { "source": "/credit/:address(0x[0-9a-fA-F]+)", "destination": "/credit/index.html" },
+    { "source": "/credit/:address(0x[0-9a-fA-F]+)/", "destination": "/credit/index.html" }
+  ]
+}

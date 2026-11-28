@@ -1,0 +1,193 @@
+"use client";
+
+import { ChevronRight } from "lucide-react";
+import type { Job } from "@/lib/api";
+import { ago, pct, share, short, useNow, when } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import { Identicon } from "./identicon";
+import { Money } from "./money";
+import { advanceState, StatusDot } from "./status";
+
+// Jobs as a table: one row per job, the row is the only link (to the job page). Each party has its
+// wallet's pixel mark, the state has its own dot, and an advance shows how much of the price it is
+// as a small bar. Addresses are shortened, the price is right-aligned with tabular figures, the time
+// is relative. Below 1024px every row becomes a compact card. `side` hides the party a list belongs
+// to (the credit page).
+
+/** A party: the wallet's mark, the Agent ID name the chain gives, and the shortened address. */
+function Who({ p }: { p: Job["operator"] }) {
+  if (!p) return <span className="t-small text-faint">Not given</span>;
+  return (
+    <span className="flex min-w-0 items-center gap-2.5">
+      <Identicon address={p.address} size={24} />
+      <span className="flex min-w-0 flex-col">
+        <span className={cn("truncate text-[14px] leading-5", p.agentId ? "text-ink" : "text-faint")}>{p.agentId || "No Agent ID name"}</span>
+        <span className="t-mono text-[12px] leading-4 text-faint">{short(p.address)}</span>
+      </span>
+    </span>
+  );
+}
+
+/** The mark and the name on one line, for the phone card. */
+function WhoLine({ p }: { p: Job["operator"] }) {
+  if (!p) return <span className="t-small text-faint">Not given</span>;
+  return (
+    <span className="flex min-w-0 items-center gap-2">
+      <Identicon address={p.address} size={24} />
+      <span className={cn("truncate text-[14px] leading-6", p.agentId ? "text-ink" : "t-mono text-muted")}>{p.agentId || short(p.address)}</span>
+    </span>
+  );
+}
+
+type Adv = Extract<Job["advance"], { principal: unknown }>;
+const advanceOf = (job: Job): Adv | null => ("principal" in job.advance ? job.advance : null);
+
+// The bar is the advance as a share of the job's price. Yellow is the pool's money while it is out;
+// once it is repaid the bar goes quiet, and a write-off is red.
+const FILL: Record<string, string> = { Issued: "bg-accent", Repaid: "bg-faint", WrittenOff: "bg-danger" };
+
+function ShareBar({ a, price, className }: { a: Adv; price: Job["price"]; className?: string }) {
+  const part = share(a.principal, price);
+  return (
+    <span aria-hidden className={cn("block h-1 w-14 shrink-0 overflow-hidden rounded-full bg-raised-2", className)}>
+      <span className={cn("block h-full rounded-full", FILL[a.status] || "bg-faint")} style={{ width: `${Math.max(4, part * 100).toFixed(1)}%` }} />
+    </span>
+  );
+}
+
+const sharePct = (a: Adv, price: Job["price"]) => `${Math.round(share(a.principal, price) * 100)}%`;
+
+function AdvanceCell({ job }: { job: Job }) {
+  const a = advanceOf(job);
+  if (!a) return <span className="t-small text-faint">None</span>;
+  const [word, tone] = advanceState(a.status);
+  return (
+    <span className="flex flex-col" title={`Drawn at a ${pct(a.rateBps)} advance rate`}>
+      <span className="flex items-center gap-2.5">
+        <Money a={a.principal} className="text-[14px] leading-5" />
+        <ShareBar a={a} price={job.price} />
+      </span>
+      <span className={cn("text-[12px] leading-4", tone === "danger" ? "text-danger" : "text-faint")}>
+        {word} <span aria-hidden>·</span> <span className="tnum">{sharePct(a, job.price)}</span> of the price
+      </span>
+    </span>
+  );
+}
+
+export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?: "operator" | "customer"; label: string; className?: string }) {
+  const now = useNow(15000);
+  const showOperator = side !== "operator";
+  const showCustomer = side !== "customer";
+  const th = "t-micro h-9 px-4 font-medium text-faint first:pl-5 last:pr-5";
+  const td = "px-4 py-3 align-middle first:pl-5 last:pr-5";
+  return (
+    <div className={cn("overflow-hidden card rounded-card border border-line", className)}>
+      {/* Desktop: a table. */}
+      <table className="hidden w-full border-collapse text-left lg:table">
+        <caption className="sr-only">{label}</caption>
+        <thead className="bg-surface">
+          <tr>
+            <th scope="col" className={th}>Job</th>
+            {showOperator ? <th scope="col" className={th}>Operator</th> : null}
+            {showCustomer ? <th scope="col" className={th}>Customer</th> : null}
+            <th scope="col" className={th}>State</th>
+            <th scope="col" className={th}>Advance</th>
+            <th scope="col" className={cn(th, "text-right")}>Price</th>
+            <th scope="col" className={cn(th, "text-right")}>Created</th>
+            <th scope="col" className="w-11 pr-3">
+              <span className="sr-only">Open</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {jobs.map((job) => (
+            <tr key={job.jobId} className="group relative border-t border-line transition-colors duration-150 hover:bg-surface">
+              <td className={td}>
+                <a
+                  href={`/job/?id=${job.jobId}`}
+                  className="t-mono text-ink after:absolute after:inset-0 after:content-[''] focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-accent"
+                  aria-label={`Open job ${short(job.jobId)}, ${job.price.usdt} USDT, created ${when(job.createdAt)}`}
+                >
+                  {short(job.jobId)}
+                </a>
+              </td>
+              {showOperator ? (
+                <td className={cn(td, "max-w-[220px]")}>
+                  <Who p={job.operator} />
+                </td>
+              ) : null}
+              {showCustomer ? (
+                <td className={cn(td, "max-w-[220px]")}>
+                  <Who p={job.customer} />
+                </td>
+              ) : null}
+              <td className={td}>
+                <StatusDot status={job.status} disputed={job.disputed} />
+              </td>
+              <td className={td}>
+                <AdvanceCell job={job} />
+              </td>
+              <td className={cn(td, "text-right")}>
+                <Money a={job.price} className="text-[14px]" />
+              </td>
+              <td className={cn(td, "t-small whitespace-nowrap text-right text-faint")} title={when(job.createdAt)}>
+                {ago(job.createdAt, now) || " "}
+              </td>
+              <td className="w-11 pr-3 align-middle">
+                <ChevronRight
+                  aria-hidden
+                  strokeWidth={1.5}
+                  className="ml-auto size-4 text-faint transition-[color,transform] duration-150 group-hover:translate-x-0.5 group-hover:text-ink"
+                />
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      {/* Phones and tablets: one card per job. */}
+      <ul className="divide-y divide-line lg:hidden" aria-label={label}>
+        {jobs.map((job) => {
+          const a = advanceOf(job);
+          const written = a?.status === "WrittenOff";
+          return (
+            <li key={job.jobId}>
+              <a
+                href={`/job/?id=${job.jobId}`}
+                aria-label={`Open job ${short(job.jobId)}, ${job.price.usdt} USDT, created ${when(job.createdAt)}`}
+                className="group block px-4 py-4 transition-colors duration-150 hover:bg-surface focus-visible:-outline-offset-2 sm:px-5"
+              >
+                <span className="flex items-center justify-between gap-3">
+                  <StatusDot status={job.status} disputed={job.disputed} />
+                  <span className="flex items-center gap-1.5">
+                    <Money a={job.price} className="text-[15px]" />
+                    <ChevronRight aria-hidden strokeWidth={1.5} className="-mr-1 size-4 text-faint transition-colors duration-150 group-hover:text-ink" />
+                  </span>
+                </span>
+                <span className="mt-2.5 flex min-w-0 items-center gap-2">
+                  {showOperator ? <WhoLine p={job.operator} /> : null}
+                  {showOperator && showCustomer ? <span className="t-small shrink-0 text-faint">for</span> : null}
+                  {showCustomer ? <WhoLine p={job.customer} /> : null}
+                </span>
+                <span className="mt-2 flex items-center justify-between gap-3">
+                  <span className="flex min-w-0 items-center gap-1.5 text-[12px] leading-5 text-faint">
+                    <span className="t-mono text-[12px] whitespace-nowrap">{short(job.jobId)}</span>
+                    <span aria-hidden>·</span>
+                    <span className="truncate">{ago(job.createdAt, now)}</span>
+                  </span>
+                  {a ? (
+                    <span className="flex shrink-0 items-center gap-2 text-[12px] leading-5 text-faint">
+                      <span className={written ? "text-danger" : undefined}>{written ? "Written off" : "Advance"}</span>
+                      <span className="tnum text-muted">{a.principal.usdt}</span>
+                      <ShareBar a={a} price={job.price} className="w-10 max-[359px]:hidden" />
+                    </span>
+                  ) : null}
+                </span>
+              </a>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}

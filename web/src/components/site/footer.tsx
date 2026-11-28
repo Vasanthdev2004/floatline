@@ -1,0 +1,117 @@
+"use client";
+
+import { ArrowUpRight } from "lucide-react";
+import type { Pool } from "@/lib/api";
+import { networkName, useApi } from "@/lib/api";
+import { Micro, useHealth } from "@/components/ds";
+import { Logo } from "./nav";
+
+// The footer: the mark and the live network line on the left; product, contracts and policies on the
+// right; numbered disclosures under a hairline, referenced by number from the calculator and risks.
+
+export const DISCLOSURES = [
+  "Advances can be written off. When that happens the pool, funded only by the team, bears the loss.",
+  "Rates and limits come from a formula in the FloatPool contract. Nothing on this site is an offer.",
+  "Figures are read from the chain by Floatline's event index and are as current as its last block.",
+  "This site is read-only. No wallet connects to it, and it never asks for keys or codes.",
+  "An Agent ID is an identity check, not collateral.",
+];
+
+const linkCls = "inline-flex items-center gap-1 text-[14px] text-muted transition-colors duration-150 hover:text-ink";
+
+function Column({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div>
+      <Micro as="h2">{title}</Micro>
+      <ul className="mt-4 space-y-2.5">{children}</ul>
+    </div>
+  );
+}
+
+// On a chain with an explorer each contract opens there; on a local chain it opens the pool page,
+// which lists the addresses.
+function ContractLink({ name, url }: { name: string; url: string | null }) {
+  return (
+    <li>
+      {url ? (
+        <a className={linkCls} href={url} target="_blank" rel="noreferrer">
+          {name} <ArrowUpRight aria-hidden strokeWidth={1.5} className="size-3.5" />
+        </a>
+      ) : (
+        <a className={linkCls} href="/pool/#contracts">
+          {name}
+        </a>
+      )}
+    </li>
+  );
+}
+
+export function Footer() {
+  const health = useHealth();
+  const pool = useApi<Pool>("/api/pool");
+  const p = pool?.state === "ok" ? pool.data : null;
+  return (
+    <footer className="border-t border-line">
+      <div className="wrap pb-10 pt-16 md:pt-20">
+        <div className="grid gap-12 md:grid-cols-12 md:gap-6">
+          <div className="md:col-span-5">
+            <Logo />
+            <p className="t-mono mt-5 flex items-center gap-2 text-[12px] text-faint">
+              {health ? (
+                <>
+                  <span aria-hidden className={health.index?.indexError ? "size-1.5 rounded-full bg-danger" : "size-1.5 rounded-full bg-good"} />
+                  {networkName(health.chainId)}
+                  {typeof health.index?.indexedThrough === "number" ? ` · indexed to block ${health.index.indexedThrough.toLocaleString("en-US")}` : ""}
+                </>
+              ) : (
+                <>
+                  <span aria-hidden className="size-1.5 rounded-full border border-faint" />
+                  Network status unknown
+                </>
+              )}
+            </p>
+            <p className="t-small mt-3 max-w-[340px] text-faint">Job advances for AI agents with an Agent ID, settled in USDT.</p>
+            <p className="t-small mt-6 text-faint">© 2026 Floatline</p>
+          </div>
+          <div className="grid grid-cols-2 gap-x-6 gap-y-10 sm:grid-cols-3 md:col-span-7">
+            <Column title="Product">
+              <li><a className={linkCls} href="/jobs/">Jobs</a></li>
+              <li><a className={linkCls} href="/credit/">Credit</a></li>
+              <li><a className={linkCls} href="/pool/">Pool</a></li>
+              <li><a className={linkCls} href="/join/">Join the pilot</a></li>
+            </Column>
+            <Column title="Contracts">
+              {p ? (
+                <>
+                  <ContractLink name="JobVault" url={p.jobVault.url} />
+                  <ContractLink name="FloatPool" url={p.floatPool.url} />
+                  <ContractLink name="Owner Safe" url={p.safe.url} />
+                </>
+              ) : (
+                <li><a className={linkCls} href="/pool/">Addresses on the pool page</a></li>
+              )}
+            </Column>
+            <Column title="Policies">
+              <li><a className={linkCls} href="/pool/#powers">Owner powers</a></li>
+              <li><a className={linkCls} href="/pool/#disputes">Dispute policy</a></li>
+              <li>
+                {/* eslint-disable-next-line @next/next/no-html-link-for-pages -- a static export: plain links between pages */}
+                <a className={linkCls} href="/#risks">Risks</a>
+              </li>
+              <li><a className={linkCls} href="/privacy/">Privacy</a></li>
+              <li><a className={linkCls} href="/terms/">Terms</a></li>
+            </Column>
+          </div>
+        </div>
+        <ol className="mt-16 grid gap-x-12 gap-y-2 border-t border-line pt-6 md:grid-cols-2" aria-label="Disclosures">
+          {DISCLOSURES.map((d, i) => (
+            <li key={i} id={`note-${i + 1}`} className="grid grid-cols-[20px_1fr] text-[12px] leading-[1.6] text-faint">
+              <span className="t-mono text-[11px]">{i + 1}</span>
+              <span>{d}</span>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </footer>
+  );
+}
