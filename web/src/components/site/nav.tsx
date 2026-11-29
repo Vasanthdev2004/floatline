@@ -45,16 +45,15 @@ function Network({ className }: { className?: string }) {
   const h = useHealth();
   if (!h) return null;
   const bad = Boolean(h.index?.indexError);
-  const ready = h.contractsDeployed && !bad;
   const block = h.index?.indexedThrough;
   return (
     <span
       className={cn("t-micro inline-flex h-8 items-center gap-2 whitespace-nowrap rounded-full px-2.5 text-faint", className)}
-      title={`Chain ${h.chainId}${typeof block === "number" ? `, indexed to block ${block.toLocaleString("en-US")}` : ""}${bad ? ", the last sync failed" : !h.contractsDeployed ? ", awaiting contract deployment" : ""}`}
+      title={`Chain ${h.chainId}${typeof block === "number" ? `, indexed to block ${block.toLocaleString("en-US")}` : ""}${bad ? ", the last sync failed" : ""}`}
     >
       <span aria-hidden className="relative grid size-2 place-items-center">
-        {ready ? <span className="live-ping absolute size-1.5 rounded-full bg-good" /> : null}
-        <span className={cn("relative size-1.5 rounded-full", bad ? "bg-danger" : ready ? "bg-good" : "bg-faint")} />
+        {bad ? null : <span className="live-ping absolute size-1.5 rounded-full bg-good" />}
+        <span className={cn("relative size-1.5 rounded-full", bad ? "bg-danger" : "bg-good")} />
       </span>
       {networkName(h.chainId)}
       {typeof block === "number" ? (

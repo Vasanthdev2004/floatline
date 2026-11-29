@@ -7,7 +7,7 @@ import type { Amount, Problem, Stats } from "@/lib/api";
 import { ago, networkName, useApi, useNow } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-// Live totals under the job explorer: four cells framed by hairlines on the page background.
+// Live totals: one strip under the hero, framed by hairlines on the page background. Four cells on the
 // 12-column grid (two by two below lg). Every figure is read from /api/stats; nothing is typed in.
 // The values render final on first paint and only digits that change on a later refresh roll.
 // Loading, waiting and loaded all keep the same four labelled cells and the same source line slot, so
@@ -110,9 +110,9 @@ function Num({ n }: { n: number | null | undefined }) {
 // The compact form of the design system's Waiting copy: one line under the strip, so the strip keeps
 // its shape. The API's own message is on the line's title.
 const WAIT: Record<Problem, string> = {
-  not_deployed: "Pool totals will appear after deployment.",
-  index_unavailable: "Pool totals are waiting for the event index.",
-  unreachable: "Pool totals are temporarily unavailable.",
+  not_deployed: "Waiting for the contracts to be deployed. These totals fill in from their events once they are.",
+  index_unavailable: "Waiting for the event index. It stopped at blocks it could not verify and resumes by itself.",
+  unreachable: "Waiting for the Floatline API. These totals are read from it and nothing is kept on this page.",
   not_found: "The API has no totals to give yet.",
   bad_request: "The API refused the totals request.",
   error: "The API answered with an error, so no totals are shown. Try again in a minute.",
@@ -242,11 +242,13 @@ export function Totals() {
   }
 
   return (
-    <section aria-labelledby="totals-title" aria-busy={loading || undefined} className="mt-8 md:mt-10">
-      <h3 id="totals-title" className="sr-only">
-        Live totals
-      </h3>
-      {body}
+    <section aria-labelledby="totals-title" aria-busy={loading || undefined} className="pb-0">
+      <div className="wrap">
+        <h2 id="totals-title" className="sr-only">
+          Live totals
+        </h2>
+        {body}
+      </div>
     </section>
   );
 }

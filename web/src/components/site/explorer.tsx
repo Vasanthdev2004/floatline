@@ -1,15 +1,18 @@
 "use client";
 
-import { ArrowRight, Check, ChevronDown, FileText, Radio, ScrollText } from "lucide-react";
-import { useId, useRef, useState, type ReactNode } from "react";
-import { Button, Chip, Dot, Micro, Money, Pct, Section, StatusChip, jobState, useHealth } from "@/components/ds";
+import { Check, ChevronDown } from "lucide-react";
+import { useRef, useState, type ReactNode } from "react";
+import { Chip, Micro, Money, NetworkChip, Pct, StatusChip, jobState } from "@/components/ds";
 import type { StatusTone } from "@/components/ds";
 import { Identicon } from "@/components/ds/identicon";
-import type { Job, JobDetail, JobsList, Meta, Problem } from "@/lib/api";
-import { ago, networkName, short, useApi, useNow, when } from "@/lib/api";
+import type { FeaturedSettlement, Job, JobDetail, JobsList, Loaded, Meta, Problem } from "@/lib/api";
+import { ago, short, useApi, useNow, when } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import styles from "./explorer.module.css";
-import { Totals } from "./totals";
+
+// The product, in the hero: a small live explorer. The list on the left is the newest jobs read from
+// the API; choosing one shows, on the right, where it stands and how its money moved, with the pool's
+// share in yellow. Nothing in it is a screenshot. When the API has nothing to give, the same window
+// shows rows that are labelled as an example, never as live data.
 
 /* ------------------------------------------------------------------ view model */
 
@@ -81,7 +84,7 @@ function fromJob(job: Job, detail: JobDetail | null): View {
           to: t.toLabel || short(t.to),
           amount: t.amount.usdt,
           pool: t.toLabel === "FloatPool",
-          note: t.toLabel === "FloatPool" && adv ? `${adv.principal.usdt} advance + ${adv.fee.usdt} fee` : undefined,
+          note: t.toLabel === "FloatPool" ? "advance and fee" : undefined,
         }))
       : [
           ...(job.settlement && num(job.settlement.poolRepaid.usdt) > 0
@@ -128,43 +131,55 @@ function fromJob(job: Job, detail: JobDetail | null): View {
   };
 }
 
-const ACTIVITY_STATE: Record<Problem | "empty", { label: string; title: string; body: string }> = {
-  not_deployed: {
-    label: "Prelaunch",
-    title: "Awaiting contract deployment",
-    body: "Jobs will appear here once the contracts are deployed and the first job is posted.",
-  },
-  index_unavailable: {
-    label: "Index catching up",
-    title: "Job activity is syncing",
-    body: "The index is catching up with the chain. Verified jobs will appear when it finishes.",
-  },
-  unreachable: {
-    label: "Feed offline",
-    title: "Job activity is unavailable",
-    body: "Floatline can’t reach its activity feed right now. This view checks for new data automatically.",
-  },
-  not_found: {
-    label: "Feed unavailable",
-    title: "Job activity is unavailable",
-    body: "The activity feed did not return a job list. This view checks for new data automatically.",
-  },
-  bad_request: {
-    label: "Feed unavailable",
-    title: "Job activity is unavailable",
-    body: "The activity feed did not return a job list. This view checks for new data automatically.",
-  },
-  error: {
-    label: "Feed unavailable",
-    title: "Job activity is unavailable",
-    body: "The activity feed did not return a job list. This view checks for new data automatically.",
-  },
-  empty: {
-    label: "No jobs",
-    title: "No jobs on this network yet",
-    body: "The first posted job will appear here with its status, price, and on-chain record.",
-  },
+/* ------------------------------------------------------------------ example (no live data) */
+
+const EXAMPLE_WHY: Record<Problem | "empty", string> = {
+  not_deployed: "Contracts not deployed yet",
+  index_unavailable: "Index unavailable",
+  unreachable: "API not reachable",
+  not_found: "No jobs yet",
+  bad_request: "API refused the request",
+  error: "API error",
+  empty: "No jobs yet",
 };
+
+// Shown only when there is no live data, under the label "Example · not on chain". Each row is a new
+// Agent ID, so its advance is the smallest of 50% of the price, the 1.80 USDT starting limit and the
+// 2.00 USDT cap per advance in the pilot. The fee is 2% of the advance.
+type ExampleRow = { key: string; status: string; name: string; address: string; price: string; advance?: string; time: string; view: View };
+function example(i: number, status: string, price: string, advance: string | undefined, time: string): ExampleRow {
+  const name = `operator-${"abcde"[i]}.ai`;
+  const address = `0x${String(i + 1).repeat(40)}`;
+  const customer = { name: "customer.ai", address: `0x${"c".repeat(40)}` };
+  const job = {
+    jobId: `0x${String(i + 1).repeat(64)}`,
+    status,
+    disputed: false,
+    price: { usdt: price },
+    deliveredAt: status === "Delivered" || status === "Accepted" ? "x" : null,
+    operator: { agentId: name, address },
+    customer: { agentId: customer.name, address: customer.address },
+    advance: advance ? { status: status === "Accepted" ? "Repaid" : "Issued", principal: { usdt: advance }, fee: { usdt: "0.00" }, rateBps: 5000 } : { status: "None" },
+    settlement:
+      status === "Accepted" && advance
+        ? {
+            poolRepaid: { usdt: (Number(advance) * 1.02).toFixed(2) },
+            operatorNet: { usdt: (Number(price) - Number(advance) * 1.02).toFixed(2) },
+            creditEarned: true,
+          }
+        : null,
+  } as unknown as Job;
+  const view = { ...fromJob(job, null), id: `0x0000…000${5 - i}`, href: undefined };
+  if (view.creditEarned) view.creditChange = { beforeBps: 5000, afterBps: 5500 };
+  return { key: address, status, name, address, price, advance, time, view };
+}
+const EXAMPLE: ExampleRow[] = [
+  example(0, "Accepted", "3.00", "1.50", "3m ago"),
+  example(1, "Funded", "2.00", "1.00", "11m ago"),
+  example(2, "Delivered", "2.50", "1.25", "26m ago"),
+  example(3, "InProgress", "5.00", "1.80", "48m ago"),
+  example(4, "Created", "2.00", undefined, "1h ago"),
+];
 
 /* ------------------------------------------------------------------ pieces */
 
@@ -195,9 +210,10 @@ function Row({
   disputed,
   time,
   timeTitle,
+  dim,
 }: {
   selected: boolean;
-  onSelect: (withMotion: boolean) => void;
+  onSelect: () => void;
   address: string | null;
   name: string | null;
   id: string;
@@ -208,24 +224,31 @@ function Row({
   disputed?: boolean;
   time: string;
   timeTitle?: string;
+  dim?: boolean;
 }) {
-  const [state, tone] = jobState(status, disputed);
-  const word = status === "Accepted" ? "Settled" : state;
+  const [word, tone] = jobState(status, disputed);
   return (
     <li>
       <button
         type="button"
         aria-pressed={selected}
-        onClick={(event) => onSelect(event.detail > 0)}
-        className={styles.jobRow}
+        onClick={onSelect}
+        className={cn(
+          "relative grid h-[60px] w-full grid-cols-[28px_minmax(0,1fr)_auto] items-center gap-x-3 px-4 text-left transition-colors duration-150 focus-visible:-outline-offset-2 sm:px-5",
+          selected ? "bg-raised" : "hover:bg-ink/[0.03]",
+          dim && "opacity-70",
+        )}
       >
+        {selected ? <span aria-hidden className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-accent" /> : null}
         <Identicon address={address} size={28} />
         <span className="flex min-w-0 flex-col">
-          <span className="truncate text-[14px] leading-5 text-ink">{name || short(address) || id}</span>
+          <span className={cn("truncate text-[14px] leading-5", name ? "text-ink" : "text-faint")}>{name || "No Agent ID name"}</span>
           <span className="flex items-center gap-1.5 text-[12px] leading-4 text-faint">
-            <Dot tone={tone} />
             <span className={cn("whitespace-nowrap", TONE_TEXT[tone])}>{word}</span>
-            {time ? <span className="truncate" title={timeTitle}>{time}</span> : null}
+            <span aria-hidden>·</span>
+            <span className="truncate" title={timeTitle}>
+              {time}
+            </span>
           </span>
         </span>
         <span className="flex flex-col items-end">
@@ -262,7 +285,7 @@ function Who({ role, p }: { role: string; p: View["operator"] }) {
       <Identicon address={p?.address} size={32} />
       <div className="min-w-0">
         <p className="t-micro text-faint">{role}</p>
-        <p className={cn("truncate text-[14px] leading-5", p ? "text-ink" : "text-faint")}>{p ? p.name || short(p.address) : "Not set yet"}</p>
+        <p className={cn("truncate text-[14px] leading-5", p?.name ? "text-ink" : "text-faint")}>{p ? p.name || "No Agent ID name" : "Not set yet"}</p>
       </div>
     </div>
   );
@@ -304,7 +327,7 @@ function Track({ steps }: { steps: Step[] }) {
   );
 }
 
-function Detail({ v }: { v: View }) {
+function Detail({ v, live }: { v: View; live: boolean }) {
   const settled = v.status === "Accepted";
   return (
     <div className="flex h-full min-w-0 flex-col p-4 sm:p-7">
@@ -312,16 +335,21 @@ function Detail({ v }: { v: View }) {
         <Micro>
           Job <span className="text-muted">{v.id}</span>
         </Micro>
-        {settled ? <Chip tone="good">Settled</Chip> : <StatusChip status={v.status} disputed={v.disputed} />}
+        <StatusChip status={v.status} disputed={v.disputed} />
       </div>
       <div className="mt-3 flex flex-wrap items-end justify-between gap-2">
         <p className="flex flex-col items-start gap-1">
-          <span className="t-small text-muted">Job price</span>
+          {settled ? <span className="t-small text-muted lg:hidden">Job price</span> : null}
           <Money value={v.price} size="lg" />
         </p>
+        {settled && v.operator ? (
+          <div className="min-w-0 lg:hidden">
+            <Who role="Operator" p={v.operator} />
+          </div>
+        ) : null}
       </div>
 
-      <div className="mt-5 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3">
+      <div className={cn("mt-5 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3", settled && "max-lg:hidden")}>
         <Who role="Customer" p={v.customer} />
         <span aria-hidden className="text-faint">
           →
@@ -329,30 +357,30 @@ function Detail({ v }: { v: View }) {
         <Who role="Operator" p={v.operator} />
       </div>
 
-      <div className="mt-6 border-t border-line pt-5">
+      <div className={cn("mt-6 border-t border-line pt-5", settled && "max-lg:hidden")}>
         <Track steps={v.steps} />
       </div>
 
-      <div className="mt-5 rounded-ctl border border-line bg-bg/60">
+      <div className="mt-4 flex-1 rounded-ctl border border-line bg-bg/60 lg:mt-6">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3">
           <p className="text-[13px] leading-5 text-muted">{v.title}</p>
           {v.chip ? <Chip tone={v.chip.tone}>{v.chip.text}</Chip> : null}
         </div>
         {v.lines.map((l, i) => (
           <div key={i} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-line px-4 py-3">
-            <div className="flex min-w-0 items-baseline gap-2.5">
+            <div className="flex min-w-0 items-baseline gap-3">
               {l.n ? <span className="t-mono text-[12px] text-faint">{l.n}</span> : null}
               <p className="min-w-0 text-[14px] leading-5 text-ink">
-                <span className="hidden sm:inline">{l.from} <span aria-hidden className="text-faint">→ </span></span>
+                <span className={cn(settled && "max-lg:hidden")}>{l.from} <span className="text-faint">→ </span></span>
                 <span className={l.danger ? "text-danger" : undefined}>{l.to}</span>
-                {l.note ? <span className="block text-[12px] leading-4 text-faint">{l.note}</span> : null}
+                {l.note ? <span className="ml-2 text-[12px] text-faint max-sm:hidden">{l.note}</span> : null}
               </p>
             </div>
             <Money value={l.amount} tone={l.pool ? "accent" : l.danger ? "danger" : "ink"} className="text-[14px]" />
           </div>
         ))}
         {v.split ? (
-          <div className="border-t border-line px-4 py-3">
+          <div className={cn("border-t border-line px-4 py-3", settled && "max-lg:hidden")}>
             <div className="flex h-1.5 overflow-hidden rounded-full bg-raised-2" aria-hidden>
               <span className="rounded-full bg-accent" style={{ width: `${Math.min(100, Math.max(0, v.split.pool * 100)).toFixed(1)}%` }} />
             </div>
@@ -377,161 +405,155 @@ function Detail({ v }: { v: View }) {
         </div>
       ) : null}
 
-      <div className="mt-auto flex min-h-11 flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-3">
-        {v.foot ? <p className="text-[12px] leading-5 text-faint">{v.foot}</p> : null}
+      <div className="mt-2 flex min-h-5 flex-wrap items-center justify-between gap-x-3 gap-y-1 lg:mt-4">
+        <p className="text-[12px] leading-5 text-faint">{v.foot || (live ? "From contract events" : "Illustrative job")}</p>
         {v.href ? (
-          <Button href={v.href} variant="link" arrow className="min-h-11 text-ink">
-            {settled || v.status === "Refunded" ? "View receipt" : "Open job"}
-          </Button>
+          <a href={v.href} className="t-small inline-flex min-h-11 items-center gap-1.5 text-ink transition-colors duration-150 hover:underline lg:min-h-5">
+            {settled ? "View receipt" : "Open the job"} <span aria-hidden>→</span>
+          </a>
         ) : null}
       </div>
     </div>
   );
 }
 
-function Unavailable({ state }: { state: (typeof ACTIVITY_STATE)[keyof typeof ACTIVITY_STATE] }) {
-  return (
-    <div className={styles.unavailable} role="status">
-      <div className={styles.ledgerArt} aria-hidden>
-        <div className={styles.ledgerSheet}>
-          <ScrollText strokeWidth={1.35} />
-        </div>
-      </div>
-      <div className={styles.unavailableCopy}>
-        <h3 className="t-h3 text-ink">{state.title}</h3>
-        <p className="t-body mt-2 max-w-[31rem] text-muted">{state.body}</p>
-      </div>
-    </div>
-  );
-}
+/* ------------------------------------------------------------------ the window */
 
-function Explorer() {
-  const got = useApi<JobsList>("/api/jobs?limit=6", 15000);
-  const health = useHealth();
+export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | null }) {
+  const got = useApi<JobsList>("/api/jobs?limit=8", 15000);
   const now = useNow(1000);
   const data = got?.state === "ok" ? got.data : null;
-  const jobs = data?.jobs ?? [];
-  const loading = !got || got.state === "loading";
-  const [picked, setPicked] = useState<{ id: string; withMotion: boolean } | null>(null);
-  const job = jobs.find((item) => item.jobId === picked?.id) ?? jobs[0];
-  const detail = useApi<JobDetail>(job?.status === "Accepted" ? `/api/jobs/${job.jobId}` : null);
-  const selectedDetail = detail?.state === "ok" ? detail.data : null;
-  const view = job ? fromJob(job, selectedDetail) : null;
+  const newest = data?.jobs ?? [];
+  const featuredJob = featured?.state === "ok" ? featured.data.job : null;
+  const loading = !featuredJob && (!got || got.state === "loading" || !featured || featured.state === "loading");
+  const [picked, setPicked] = useState<string | null>(null);
+  const jobs = featuredJob && !newest.some((j) => j.jobId === featuredJob.jobId)
+    ? [...newest.slice(0, 7), featuredJob]
+    : newest;
+  const fallback = newest.find((j) => j.settlement?.creditEarned) || newest.find((j) => j.status === "Accepted") || newest[0];
+  const job = jobs.find((j) => j.jobId === picked) || featuredJob || fallback;
+  const needDetail = job?.status === "Accepted" && job.jobId !== featuredJob?.jobId;
+  const detail = useApi<JobDetail>(needDetail ? `/api/jobs/${job.jobId}` : null);
+  const fetchedDetail = detail?.state === "ok" ? detail.data : null;
+  const selectedDetail = job?.jobId === featuredJob?.jobId ? featuredJob : fetchedDetail;
+  const isExample = !loading && jobs.length === 0;
+  const why = got?.state === "problem" ? EXAMPLE_WHY[got.problem] : EXAMPLE_WHY.empty;
+  const [exPick, setExPick] = useState(EXAMPLE[0].key);
   const [browsing, setBrowsing] = useState(false);
-  const listId = useId();
   const detailPanel = useRef<HTMLDivElement>(null);
-  function selectJob(id: string, withMotion: boolean) {
-    setPicked({ id, withMotion });
+  function selectJob(id: string) {
+    if (isExample) setExPick(id);
+    else setPicked(id);
     if (browsing) {
       setBrowsing(false);
-      requestAnimationFrame(() => detailPanel.current?.focus());
+      detailPanel.current?.focus();
     }
   }
+  const view = isExample ? (EXAMPLE.find((e) => e.key === exPick) || EXAMPLE[0]).view : job ? fromJob(job, selectedDetail) : null;
 
-  const lastSync = syncedIso(data);
-  const synced = ago(lastSync, now);
-  const lagging = Boolean(data?.indexError || health?.index?.indexError || (lastSync && now - Date.parse(lastSync) > 90_000));
-  let problem: Problem | "empty" = lagging ? "index_unavailable" : "empty";
-  if (got?.state === "problem") problem = got.problem;
-  if (health && !health.contractsDeployed) problem = "not_deployed";
-  const waiting = ACTIVITY_STATE[problem];
-  const stateLabel = loading ? "Loading" : !view ? waiting.label : lagging ? "Index catching up" : synced ? `Indexed ${synced}` : "Indexed";
-  const network = networkName(health?.chainId);
+  const synced = ago(syncedIso(data), now);
+  let right: ReactNode = null;
+  if (loading) right = <span className="t-small text-faint">Loading</span>;
+  else if (isExample) right = <span className="t-small text-faint">{why}</span>;
+  else if (synced) right = <span className="t-small whitespace-nowrap text-faint">Synced {synced}</span>;
 
   return (
-    <div className={cn("app-frame", styles.window)} aria-busy={loading || undefined}>
-      <header className={styles.toolbar}>
-        <div className="flex min-w-0 items-center gap-2">
-          <FileText aria-hidden className="size-4 shrink-0 text-muted" strokeWidth={1.6} />
-          <span className="text-[14px] font-medium text-ink">Recent jobs</span>
+    <div className="overflow-hidden card rounded-card border border-line-strong bg-surface shadow-[var(--shadow-window)]">
+      <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-line px-4 py-2 sm:px-5">
+        <div className="flex min-w-0 items-center gap-3">
+          <Micro as="h2" className={isExample ? "text-muted" : undefined}>
+            <span id="hero-jobs">{isExample ? "Example · not on chain" : (
+              <><span className="lg:hidden">{view?.status === "Accepted" ? "Settled job" : "Job details"}</span><span className="hidden lg:inline">Live jobs</span></>
+            )}</span>
+          </Micro>
+          {isExample ? null : <NetworkChip />}
         </div>
-        <div className={styles.source}>
-          {network ? <span className="text-muted">{network}</span> : null}
-          <span className={styles.sync}>
-            <Dot tone={view && !lagging ? "good" : "open"} />
-            {stateLabel}
-          </span>
-        </div>
-      </header>
+        <span className={isExample ? "t-small text-faint" : "hidden lg:inline"}>{right}</span>
+      </div>
 
-      {loading ? (
-        <div className={styles.board}>
-          <ul aria-hidden className={cn(styles.list, "divide-y divide-line")}>
-            {[0, 1, 2].map((i) => <SkeletonRow key={i} />)}
-          </ul>
-          <div className="hidden min-w-0 flex-col justify-center gap-4 p-7 lg:flex" aria-hidden>
-            <span className="skel block h-3 w-32 rounded-tag" />
-            <span className="skel block h-9 w-44 rounded-tag" />
-            <span className="skel block h-20 w-full rounded-ctl" />
-          </div>
-          <span className="sr-only" role="status">Loading recent jobs</span>
+      <div className="grid lg:grid-cols-[minmax(0,372px)_minmax(0,1fr)]">
+        <div ref={detailPanel} tabIndex={-1} className="min-w-0 focus-visible:-outline-offset-2 lg:col-start-2 lg:row-start-1" aria-live="polite">
+          {view && !loading ? (
+            <Detail v={view} live={!isExample} />
+          ) : (
+            <div className="flex h-full flex-col gap-4 p-7" aria-busy="true" aria-label="Loading the job">
+              <span className="skel block h-3 w-32 rounded-tag" />
+              <span className="skel block h-9 w-44 rounded-tag" />
+              <span className="skel block h-10 w-full rounded-tag" />
+              <span className="skel block h-40 w-full rounded-ctl" />
+            </div>
+          )}
         </div>
-      ) : view ? (
-        <div className={styles.board}>
-          <div className={styles.list}>
-            <button
-              type="button"
-              aria-controls={listId}
-              aria-expanded={browsing}
-              onClick={() => setBrowsing(!browsing)}
-              className={styles.browse}
-            >
-              Choose a job
-              <ChevronDown aria-hidden className="size-4" />
-            </button>
-            <div id={listId} className={cn(!browsing && "max-lg:hidden")}>
+        <div className="flex min-w-0 flex-col border-line max-lg:border-t lg:col-start-1 lg:row-start-1 lg:border-r">
+          <button
+            type="button"
+            aria-controls="hero-job-list"
+            aria-expanded={browsing}
+            onClick={() => setBrowsing(!browsing)}
+            className="t-small flex min-h-12 items-center justify-between px-4 text-ink hover:bg-raised focus-visible:-outline-offset-2 lg:hidden"
+          >
+            {isExample ? "Browse example jobs" : "Browse recent jobs"}
+            <ChevronDown aria-hidden className={cn("size-4 text-faint", browsing && "rotate-180")} />
+          </button>
+          <div id="hero-job-list" className={cn("flex flex-1 flex-col", !browsing && "max-lg:hidden")}>
+            {loading ? (
+              <ul aria-busy="true" aria-label="Loading the newest jobs from the Floatline API" className="divide-y divide-line">
+                {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+                  <SkeletonRow key={i} />
+                ))}
+              </ul>
+            ) : isExample ? (
+              <ul aria-labelledby="hero-jobs" className="divide-y divide-line">
+                {EXAMPLE.map((r) => (
+                  <Row
+                    key={r.key}
+                    selected={r.key === exPick}
+                    onSelect={() => selectJob(r.key)}
+                    address={r.address}
+                    name={r.name}
+                    id={r.view.id}
+                    price={<Money value={r.price} />}
+                    advance={r.advance ? <Money value={r.advance} unit={null} tone="muted" /> : null}
+                    status={r.status}
+                    time={r.time}
+                    dim
+                  />
+                ))}
+              </ul>
+            ) : (
               <ul aria-label="Recent jobs" className="divide-y divide-line">
-                {jobs.map((item) => {
-                  const advance = "principal" in item.advance ? item.advance : null;
+                {jobs.map((j) => {
+                  const adv = "principal" in j.advance ? j.advance : null;
                   return (
                     <Row
-                      key={item.jobId}
-                      selected={item.jobId === job?.jobId}
-                      onSelect={(withMotion) => selectJob(item.jobId, withMotion)}
-                      address={item.operator?.address ?? null}
-                      name={item.operator?.agentId ?? null}
-                      id={short(item.jobId)}
-                      price={<Money a={item.price} />}
-                      advance={advance ? <Money a={advance.principal} unit={null} tone="muted" /> : null}
-                      writtenOff={advance?.status === "WrittenOff"}
-                      status={item.status}
-                      disputed={item.disputed}
-                      time={age(item.createdAt, now)}
-                      timeTitle={when(item.createdAt)}
+                      key={j.jobId}
+                      selected={j.jobId === job?.jobId}
+                      onSelect={() => selectJob(j.jobId)}
+                      address={j.operator?.address ?? null}
+                      name={j.operator?.agentId ?? null}
+                      id={short(j.jobId)}
+                      price={<Money a={j.price} />}
+                      advance={adv ? <Money a={adv.principal} unit={null} tone="muted" /> : null}
+                      writtenOff={adv?.status === "WrittenOff"}
+                      status={j.status}
+                      disputed={j.disputed}
+                      time={age(j.createdAt, now)}
+                      timeTitle={when(j.createdAt)}
                     />
                   );
                 })}
               </ul>
-            </div>
-          </div>
-          <div ref={detailPanel} tabIndex={-1} className={styles.inspector} role="region" aria-live="polite" aria-label="Selected job">
-            <div key={job?.jobId} data-animate={picked?.withMotion && job?.jobId === picked.id ? "" : undefined}>
-              <Detail v={view} />
-            </div>
+            )}
+            <a
+              href="/jobs/"
+              className="t-small mt-auto flex h-12 items-center gap-1.5 border-t border-line px-4 text-muted transition-colors duration-150 hover:text-ink focus-visible:-outline-offset-2 sm:px-5"
+            >
+              {data && data.total > newest.length ? `All ${data.total.toLocaleString("en-US")} jobs` : "All jobs"}
+              <span aria-hidden>→</span>
+            </a>
           </div>
         </div>
-      ) : <Unavailable state={waiting} />}
+      </div>
     </div>
-  );
-}
-
-export function Activity() {
-  return (
-    <Section id="activity" label="activity-title" className={styles.section}>
-      <header className={styles.sectionHeader}>
-        <div>
-          <Micro className={styles.eyebrow}><Radio aria-hidden size={14} strokeWidth={1.65} /> From JobVault</Micro>
-          <h2 id="activity-title" className="t-h2 text-ink">Job activity</h2>
-        </div>
-        <div className={styles.sectionAside}>
-          <p className="t-body text-muted">Inspect a job’s progress, transfers and repayment.</p>
-          <Button href="/jobs/" variant="secondary" className="min-h-11">
-            Browse all jobs <ArrowRight aria-hidden size={15} strokeWidth={1.7} />
-          </Button>
-        </div>
-      </header>
-      <Explorer />
-      <Totals />
-    </Section>
   );
 }
