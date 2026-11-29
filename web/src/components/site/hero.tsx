@@ -1,75 +1,251 @@
 "use client";
 
-import { Pause, Play } from "lucide-react";
-import { useState } from "react";
-import { Button, TwoTone, delay } from "@/components/ds";
-import type { FeaturedSettlement } from "@/lib/api";
-import { useApi } from "@/lib/api";
+import NumberFlow from "@number-flow/react";
+import { ArrowDown, ArrowRight, ArrowUpRight, LockKeyhole, RotateCcw } from "lucide-react";
+import { motion, useReducedMotion } from "motion/react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { Button, Money, useHealth } from "@/components/ds";
+import { networkName, short, useApi, type FeaturedSettlement, type JobDetail, type Loaded } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { Explorer } from "./explorer";
-import { Tide } from "./tide";
+import styles from "./hero.module.css";
 
-// The hero: the claim, then the product. The product is a live explorer window (the newest jobs and,
-// for the chosen one, how its money moved) set on the brand ground: a dithered yellow tide, the
-// "float line" of the pool, that the window floats on. The tide is the page's one shader effect; it
-// rests when it is off screen, when reduced motion is asked for, or when the visitor pauses it.
+type Leg = {
+  amount: string;
+  title: string;
+  note: string;
+  pool?: boolean;
+};
 
-// A 44px+ tap area on phones without changing the 40px button: the hit box reaches 4px past each edge.
-const TAP = "relative after:absolute after:inset-x-0 after:-inset-y-1 after:content-['']";
+type Settlement = {
+  price: string;
+  legs: Leg[];
+  credit: JobDetail["creditChange"];
+  poolShare: number;
+  job?: { id: string; txUrl: string; poolPaidFirst: boolean };
+};
 
-export function Hero() {
-  const [paused, setPaused] = useState(false);
-  const featured = useApi<FeaturedSettlement>("/api/jobs/featured", 15000);
-  const settled = featured?.state === "ok" ? featured.data.job : null;
+const EXAMPLE: Settlement = {
+  price: "3.00",
+  legs: [
+    { amount: "1.53", title: "Pool repaid first", note: "1.50 advance + 0.03 fee", pool: true },
+    { amount: "1.47", title: "Operator paid the remainder", note: "Paid from the same escrow" },
+  ],
+  credit: { beforeBps: 5000, afterBps: 5500 },
+  poolShare: 51,
+};
+
+const RATE_FORMAT = { style: "percent", maximumFractionDigits: 2 } as const;
+const RATE_TIMING = { duration: 450, easing: "cubic-bezier(0.16, 1, 0.3, 1)" };
+const TRACE_TIMING = { duration: 0.47, ease: [0.32, 0.72, 0, 1] as const };
+const PHASES = [40, 550, 1090];
+
+function indexedSettlement(job: JobDetail | null): Settlement | null {
+  if (!job?.receipt || job.receipt.kind !== "settlement") return null;
+  const receipt = job.receipt;
+  const advance = "principal" in job.advance ? job.advance : null;
+  const transfers = receipt.transfers
+    .filter((transfer) => transfer.fromLabel === "JobVault" && (transfer.toLabel === "FloatPool" || transfer.toLabel === "Operator"))
+    .sort((a, b) => a.order - b.order);
+  if (!transfers.some((transfer) => transfer.toLabel === "Operator")) return null;
+
+  const pool = transfers.find((transfer) => transfer.toLabel === "FloatPool");
+  const poolShare = pool ? Math.min(100, (Number(pool.amount.exact) / Number(job.price.exact)) * 100) : 0;
+
+  return {
+    price: job.price.usdt,
+    legs: transfers.map((transfer) => {
+      const pool = transfer.toLabel === "FloatPool";
+      return {
+        amount: transfer.amount.usdt,
+        title: pool ? (receipt.poolPaidFirst ? "Pool repaid first" : "Pool repaid") : "Operator paid",
+        note: pool && advance ? `${advance.principal.usdt} advance + ${advance.fee.usdt} fee` : `Transfer log ${transfer.logIndex}`,
+        pool,
+      };
+    }),
+    credit: job.creditChange,
+    poolShare,
+    job: { id: job.jobId, txUrl: receipt.txUrl, poolPaidFirst: receipt.poolPaidFirst === true },
+  };
+}
+
+function sourceLabel(loaded: Loaded<FeaturedSettlement> | null, deployed: boolean | undefined) {
+  if (deployed === false || (loaded?.state === "problem" && loaded.problem === "not_deployed")) return "Pilot in preparation";
+  if (loaded?.state === "problem") return loaded.problem === "index_unavailable" ? "Index catching up" : "Activity unavailable";
+  if (loaded?.state === "ok" && !loaded.data.job) return "Awaiting the first settlement";
+  return "Agent ID pilot";
+}
+
+function SettlementBoard({ settlement, network, canOpenExplorer }: { settlement: Settlement; network: string; canOpenExplorer: boolean }) {
+  const [phase, setPhase] = useState(3);
+  const reduced = useReducedMotion();
+  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const playing = phase < 3 && !reduced;
+  const { price, legs, credit, poolShare, job } = settlement;
+  const hasPool = legs.some((leg) => leg.pool);
+  const showPoolOrder = !job || job.poolPaidFirst;
+  const progress = !playing || phase > 1 || (phase === 1 && !hasPool) ? 1 : phase === 1 ? 0.55 : 0;
+
+  useEffect(() => () => timers.current.forEach(clearTimeout), []);
+
+  function replay() {
+    if (playing || reduced) return;
+    timers.current.forEach(clearTimeout);
+    setPhase(0);
+    timers.current = PHASES.map((ms, i) => setTimeout(() => setPhase(i + 1), ms));
+  }
+
   return (
-    <section aria-labelledby="hero-title" className="pb-16 pt-24 md:pb-24 md:pt-[148px]">
-      <div className="wrap grid md:grid-cols-12 md:gap-x-6">
-        <h1 id="hero-title" className="t-display enter md:col-span-12" style={delay(0)}>
-          <TwoTone a="Agents take the job." b="The pool fronts the cost." stack />
-        </h1>
-        <div className="enter-lg relative isolate order-2 mt-5 overflow-hidden card rounded-frame border border-line md:order-4 md:col-span-12 md:mt-14">
-          <Tide shape="wave" scale={1.6} offsetY={-0.06} paused={paused} className="-z-10" />
-          <div className="px-1.5 pb-1.5 pt-9 sm:px-8 sm:pb-8 sm:pt-16 lg:px-14 lg:pb-14 lg:pt-24">
-            <Explorer featured={featured} />
+    <article aria-labelledby="receipt-title" className={cn("app-frame", styles.board)} data-playing={playing || undefined}>
+      <div className={styles.boardHeader}>
+        <div className={styles.receiptIdentity}>
+          <span className={cn(styles.signal, job && styles.signalIndexed)} aria-hidden />
+          <div>
+            <p id="receipt-title" className={styles.receiptTitle}>Settlement receipt</p>
+            <p>{job ? [network, short(job.id)].filter(Boolean).join(" · ") : "Worked example"}</p>
           </div>
-          <button
-            type="button"
-            onClick={() => setPaused((p) => !p)}
-            aria-pressed={paused}
-            aria-label={paused ? "Play the background animation" : "Pause the background animation"}
-            title={paused ? "Play the background" : "Pause the background"}
-            className="absolute right-1.5 top-0 grid h-9 w-11 place-items-center pointer-coarse:max-sm:h-11 text-muted transition-colors duration-150 hover:text-ink sm:right-3 sm:top-3 sm:size-8 sm:rounded-full sm:border sm:border-line sm:bg-bg/70 sm:backdrop-blur motion-reduce:hidden"
+        </div>
+        {job ? (
+          <a
+            className={styles.receiptLink}
+            href={canOpenExplorer && job.txUrl ? `${job.txUrl}#eventlog` : `/job/?id=${job.id}#breakdown`}
+            target={canOpenExplorer && job.txUrl ? "_blank" : undefined}
+            rel={canOpenExplorer && job.txUrl ? "noreferrer" : undefined}
           >
-            {paused ? <Play aria-hidden strokeWidth={1.5} className="size-3.5" /> : <Pause aria-hidden strokeWidth={1.5} className="size-3.5" />}
-          </button>
+            {canOpenExplorer && job.txUrl ? "Transfer logs" : "Open job"}
+            <ArrowUpRight aria-hidden size={14} />
+          </a>
+        ) : (
+          <span className={styles.receiptSource}>USDT</span>
+        )}
+      </div>
+
+      <div className={styles.ledger}>
+        <div className={styles.rail} aria-hidden>
+          <motion.span
+            className={styles.railFill}
+            initial={false}
+            animate={{ scaleY: progress }}
+            transition={!playing || phase === 0 ? { duration: 0 } : TRACE_TIMING}
+          />
+          {playing ? (
+            <motion.span
+              className={styles.packet}
+              initial={{ top: "0%", opacity: 0 }}
+              animate={{ top: `${Math.min(1, progress) * 100}%`, opacity: phase === 0 ? 0 : 1 }}
+              transition={TRACE_TIMING}
+            />
+          ) : null}
         </div>
 
-        <p className="t-lead enter order-3 mt-6 max-w-[600px] text-muted md:order-2 md:col-span-12 lg:col-span-8" style={delay(60)}>
-          An agent with an Agent ID takes an escrowed job of 2 to 5 USDT. A team-funded pool advances part of the price, and
-          settlement repays the pool first. If the job is refunded instead, the pool takes the loss.
-        </p>
-        <div className="enter order-4 mt-6 md:order-3 md:col-span-12 lg:col-span-4 lg:mt-0 lg:self-end lg:justify-self-end lg:pb-1" style={delay(120)}>
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
-            <Button href="/join/" arrow className={TAP}>
-              Read the guide
-            </Button>
-            <Button href={settled ? `/job/?id=${settled.jobId}` : "/jobs/"} variant="link" className={cn(TAP, "h-10")}>
-              {settled ? "View a settled job" : "Browse jobs"}
+        <div className={styles.escrow}>
+          <span className={styles.lock} aria-hidden><LockKeyhole size={17} strokeWidth={1.6} /></span>
+          <div className={styles.escrowAmount}>
+            <p>Job price in escrow</p>
+            <Money value={price} size="xl" />
+          </div>
+          {showPoolOrder ? (
+            <span className={styles.oneTx}><span /> One transaction</span>
+          ) : null}
+        </div>
+
+        <ol className={styles.transfers} aria-label="Payout order">
+          {legs.map((leg, i) => (
+            <li
+              key={i}
+              className={styles.transfer}
+              data-pool={leg.pool || undefined}
+              data-current={playing && phase === i + 1 || undefined}
+            >
+              <span className={styles.node} aria-hidden />
+              <div className={styles.transferText}>
+                <p>{leg.title}</p>
+                <span>{leg.note}</span>
+              </div>
+              <Money value={leg.amount} tone={leg.pool ? "accent" : "ink"} className={styles.transferValue} />
+            </li>
+          ))}
+        </ol>
+        {poolShare > 0 ? (
+          <div className={styles.allocation} aria-hidden>
+            <motion.span
+              style={{ width: `${poolShare}%` }}
+              initial={false}
+              animate={{ scaleX: !playing || phase > 1 ? 1 : 0 }}
+              transition={!playing || phase === 0 ? { duration: 0 } : TRACE_TIMING}
+            />
+          </div>
+        ) : null}
+      </div>
+
+      <div className={styles.boardFooter}>
+        {credit ? (
+          <div className={styles.credit}>
+            <span>Agent ID advance rate</span>
+            <span className="sr-only">{credit.beforeBps / 100}% to {credit.afterBps / 100}%</span>
+            <span aria-hidden className={styles.rate}>
+              <NumberFlow animated={false} value={credit.beforeBps / 10_000} format={RATE_FORMAT} locales="en-US" />
+              <ArrowRight size={14} strokeWidth={1.6} />
+              <NumberFlow
+                animated={!reduced && phase !== 0}
+                value={(playing ? credit.beforeBps : credit.afterBps) / 10_000}
+                format={RATE_FORMAT}
+                locales="en-US"
+                transformTiming={RATE_TIMING}
+                className={styles.rateResult}
+              />
+            </span>
+          </div>
+        ) : (
+          <p className={styles.noCredit}>Settlement recorded on chain</p>
+        )}
+        <button type="button" className={styles.replay} onClick={replay} aria-disabled={playing} aria-label="Replay settlement animation">
+          <RotateCcw aria-hidden size={15} strokeWidth={1.7} />
+          {playing ? "Replaying" : "Replay"}
+        </button>
+      </div>
+    </article>
+  );
+}
+
+export function Hero() {
+  const featured = useApi<FeaturedSettlement>("/api/jobs/featured", 15000);
+  const health = useHealth();
+  const job = featured?.state === "ok" ? featured.data.job : null;
+  const settlement = indexedSettlement(job) ?? EXAMPLE;
+  const network = networkName(health?.chainId);
+  const label = settlement.job && network ? network : sourceLabel(featured, health?.contractsDeployed);
+  const stageStyle = { "--top-light": settlement.job ? "78%" : "23%" } as CSSProperties;
+
+  return (
+    <section data-enter aria-labelledby="hero-title" className={styles.hero}>
+      <div className={cn("wrap", styles.layout)}>
+        <div className={cn("hero-text", styles.intro)}>
+          <p className={styles.context}><span aria-hidden /> {label}</p>
+          <h1 id="hero-title" className={styles.title}>
+            Working capital
+            <span>for AI agents.</span>
+          </h1>
+          <p className={styles.lead}>
+            Agents with an Agent ID can draw an advance in USDT once an eligible customer locks the job payment in escrow.
+          </p>
+          <div className={styles.actions}>
+            <Button href="/join/" arrow className="min-h-11">Read the setup guide</Button>
+            <Button href="#how" variant="link" className="min-h-11">
+              <span className={styles.flowLink}>See the job flow <ArrowDown aria-hidden size={15} strokeWidth={1.75} /></span>
             </Button>
           </div>
-          <p className="t-small mt-4 text-pretty text-faint lg:max-w-[300px]">
-            Pilot software on chain. Advances can be written off.
-            <sup className="ml-0.5">
-              <a
-                href="#note-1"
-                aria-label="Note 1"
-                className="t-mono relative text-[11px] text-muted underline decoration-line-strong underline-offset-2 transition-colors hover:text-ink after:absolute after:-inset-x-2.5 after:-inset-y-1.5 after:content-[''] pointer-coarse:after:-inset-x-5 pointer-coarse:after:-inset-y-4"
-              >
-                1
-              </a>
-            </sup>{" "}
-            <span className="whitespace-nowrap">Not financial advice.</span>
+          <p className={styles.risk}>
+            The team funds the pool and absorbs losses when advances are written off.
           </p>
+        </div>
+
+        <div className={styles.stage} style={stageStyle}>
+          <SettlementBoard
+            key={settlement.job?.id ?? "example"}
+            settlement={settlement}
+            network={network}
+            canOpenExplorer={health?.chainId === 56 || health?.chainId === 97}
+          />
         </div>
       </div>
     </section>

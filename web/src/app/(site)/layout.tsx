@@ -21,8 +21,10 @@ export const viewport: Viewport = { width: "device-width", initialScale: 1, view
 
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={fontVars} data-theme="dark" suppressHydrationWarning>
+    <html lang="en" className={fontVars} data-theme="dark" data-type="software" suppressHydrationWarning>
       <head>
+        <meta name="page-type" content="software" />
+        <meta name="site-kind" content="software" />
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
       </head>
       <body>

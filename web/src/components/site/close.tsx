@@ -1,12 +1,6 @@
-"use client";
-
 import { Button, TwoTone } from "@/components/ds";
-import { Tide } from "./tide";
 
-// The close: the mark, at full size. Floatline's mark is a dot resting on a line; here the dot is a
-// dithered sphere in the brand yellow and the line is a hairline across the stage, with the last
-// call to action beside it and three plain facts under the line. The sphere is the same one-colour
-// shader as the hero's tide and rests when it is off screen or reduced motion is asked for.
+// The Floatline mark at full size, with the dithered sphere resting on the terms strip.
 
 const FACTS: { k: string; v: string }[] = [
   { k: "Job price", v: "2 to 5 USDT" },
@@ -21,7 +15,7 @@ export function Close() {
         <div className="relative isolate overflow-hidden card rounded-frame border border-line bg-surface/40">
           {/* the dot: a square stage for the sphere, its bottom edge on the line */}
           <div aria-hidden className="pointer-events-none absolute -right-6 bottom-[237px] -z-10 size-[230px] sm:bottom-[86px] sm:size-[300px] md:bottom-[88px] lg:right-12 lg:size-[400px]">
-            <Tide shape="sphere" speed={0.5} scale={1} />
+            <div className="tide-still" data-shape="sphere" />
           </div>
 
           <div className="px-6 pb-10 pt-10 sm:px-10 md:pt-16 lg:px-14 lg:pt-20">
