@@ -3,7 +3,7 @@
 import { ChevronRight } from "lucide-react";
 import type { Job } from "@/lib/api";
 import { ago, pct, share, short, useNow, when } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { cn, jobPriceMorph } from "@/lib/utils";
 import { Identicon } from "./identicon";
 import { Money } from "./money";
 import { advanceState, StatusWord } from "./status";
@@ -128,7 +128,9 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
                 <AdvanceCell job={job} />
               </td>
               <td className={cn(td, "text-right")}>
-                <Money a={job.price} className="text-[14px]" />
+                <span className="inline-block" style={jobPriceMorph(job.jobId)}>
+                  <Money a={job.price} className="text-[14px]" />
+                </span>
               </td>
               <td className={cn(td, "t-small whitespace-nowrap text-right text-faint")} title={when(job.createdAt)}>
                 {ago(job.createdAt, now) || " "}
@@ -160,7 +162,9 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
                 <span className="flex items-center justify-between gap-3">
                   <StatusWord status={job.status} disputed={job.disputed} />
                   <span className="flex items-center gap-1.5">
-                    <Money a={job.price} className="text-[15px]" />
+                    <span className="inline-block" style={jobPriceMorph(job.jobId)}>
+                      <Money a={job.price} className="text-[15px]" />
+                    </span>
                     <ChevronRight aria-hidden strokeWidth={1.5} className="-mr-1 size-4 text-faint transition-colors duration-150 group-hover:text-ink" />
                   </span>
                 </span>

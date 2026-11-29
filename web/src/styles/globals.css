@@ -316,6 +316,92 @@ html[data-reveal] .rv[data-in="go"] {
   animation-delay: var(--rv-d, 0ms);
 }
 
+/* Page to page: a cross-document view transition. The old page fades out quickly, the new one rises
+   in; the header (named site-nav) holds still across the change, and a job's price (named by
+   jobPriceMorph in lib/utils.ts) travels from the list it was clicked in to the job page's title.
+   Off under reduced motion, and browsers without it simply load the page. */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+}
+.nav {
+  view-transition-name: site-nav;
+}
+::view-transition-old(root) {
+  animation: vt-out 160ms ease-in both;
+}
+::view-transition-new(root) {
+  animation: vt-in 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+::view-transition-group(*) {
+  animation-duration: 480ms;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes vt-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes vt-in {
+  from {
+    opacity: 0;
+    translate: 0 12px;
+  }
+}
+
+/* The hero receipt plays its money in order (site/explorer.tsx). Each transfer row rises in a beat
+   after the one before (--i), and a short light runs along its foot from payer to payee: yellow into
+   the pool, red for a write-off. Then the split bar grows and the credit line comes up (--d). It runs
+   once per showing; Replay remounts the receipt. Only transform and opacity move. */
+.flow-row {
+  position: relative;
+  overflow: hidden;
+  animation: rise 520ms var(--ease-out) both;
+  animation-delay: calc(var(--i, 0) * 160ms + 150ms);
+}
+.flow-row::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 45%;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--flow, rgb(var(--fx) / 0.55)), transparent);
+  opacity: 0;
+  animation: flow-sweep 1050ms cubic-bezier(0.45, 0, 0.25, 1) both;
+  animation-delay: calc(var(--i, 0) * 160ms + 280ms);
+}
+.flow-row[data-flow="pool"] {
+  --flow: rgb(240 185 11 / 0.95);
+}
+.flow-row[data-flow="loss"] {
+  --flow: var(--color-danger);
+}
+@keyframes flow-sweep {
+  0% {
+    translate: -100% 0;
+    opacity: 1;
+  }
+  75% {
+    opacity: 1;
+  }
+  100% {
+    translate: 225% 0;
+    opacity: 0;
+  }
+}
+.flow-late {
+  animation: rise 520ms var(--ease-out) both;
+  animation-delay: var(--d, 600ms);
+}
+.flow-bar {
+  transform-origin: left center;
+  animation: bar-grow 800ms var(--ease-out) both;
+  animation-delay: var(--d, 700ms);
+}
+
 /* Smooth scrolling (ds/smooth-scroll.tsx, Lenis): the rules Lenis needs on the page. */
 html.lenis,
 html.lenis body {

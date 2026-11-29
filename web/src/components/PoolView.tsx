@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowDownToLine, ArrowUpFromLine, ArrowUpRight, BadgeCheck, CircleDollarSign, CornerDownLeft, KeyRound, Lock, Waves, X, type LucideIcon } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type Ref } from "react";
 import type { Amount, Loaded, Meta, Pool, PoolHistory, PoolPoint, Problem } from "@/lib/api";
 import { ago, share, short, useApi, useNow, when, whenParts } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -109,9 +109,10 @@ function Tag({ children }: { children: ReactNode }) {
 
 // ---------------------------------------------------------------- history: series and scales
 
-type History = Loaded<PoolHistory> | null;
+type PoolEvent = PoolPoint & { rowId: string };
+type History = Loaded<PoolHistory & { points: PoolEvent[] }> | null;
 type SeriesKey = "capital" | "outstanding" | "writtenOff";
-type Node = { t: number; v: number; p: PoolPoint };
+type Node = { t: number; v: number; p: PoolEvent };
 type Scale = "time" | "event";
 
 const SERIES: Record<Tab, { key: SeriesKey; danger?: boolean; after: string; empty: string }> = {
@@ -129,7 +130,7 @@ const EVENT: Record<PoolPoint["event"], { label: string; Icon: LucideIcon; tint:
 };
 
 /** The events that moved one figure, oldest first. The first event is kept as the starting value. */
-function seriesOf(points: PoolPoint[], k: SeriesKey): Node[] {
+function seriesOf(points: PoolEvent[], k: SeriesKey): Node[] {
   const out: Node[] = [];
   for (const p of points) {
     const v = Number(p[k]?.exact);
@@ -190,6 +191,8 @@ function useWidth<T extends HTMLElement>() {
 
 // ---------------------------------------------------------------- history: the chart
 
+const CHART_ID = "pool-history-chart";
+
 /**
  * One figure over time as a step line: it holds its value until the next event moves it. A dot marks
  * each event, the right edge is now, and the tag in the axis gives the value now. Pointing at the
@@ -202,6 +205,8 @@ function HistoryChart({
   scale,
   active,
   onActive,
+  pinned,
+  onPin,
   label,
   current,
 }: {
@@ -211,6 +216,8 @@ function HistoryChart({
   scale: Scale;
   active: number | null;
   onActive: (i: number | null) => void;
+  pinned: boolean;
+  onPin: (i: number | null) => void;
   label: string;
   current: string;
 }) {
@@ -257,16 +264,17 @@ function HistoryChart({
     return { M, pw, xs, ys, xEnd, base, line, area, dp: y.dp, yTicks: y.ticks.map((v) => ({ v, y: Y(v) })), xTicks };
   }, [nodes, n, w, H, now, scale]);
 
-  const pick = (e: PointerEvent<SVGRectElement>) => {
-    if (!g) return;
+  const pick = (e: ReactPointerEvent<SVGRectElement>) => {
+    if (!g || pinned || e.pointerType === "touch") return;
     const box = e.currentTarget.ownerSVGElement?.getBoundingClientRect();
     if (!box) return;
     const px = e.clientX - box.left;
+    const py = e.clientY - box.top;
     let best = 0;
     let dist = Infinity;
     for (let j = 0; j < n; j++) {
       const dx = Math.abs(g.xs[j] - px);
-      if (dx <= dist) {
+      if (dx < dist || (dx === dist && Math.abs(g.ys[j] - py) <= Math.abs(g.ys[best] - py))) {
         dist = dx;
         best = j;
       }
@@ -274,95 +282,147 @@ function HistoryChart({
     if (best !== active) onActive(best);
   };
 
+  const click = (e: MouseEvent<HTMLDivElement>) => {
+    if (!g) return;
+    const box = e.currentTarget.getBoundingClientRect();
+    const px = e.clientX - box.left;
+    const py = e.clientY - box.top;
+    const touch = "pointerType" in e.nativeEvent && e.nativeEvent.pointerType === "touch";
+    const radius = touch ? 20 : 12;
+    let best: number | null = null;
+    let dist = radius;
+    // Prefer an event marker where the time scale packs several steps together.
+    for (let j = 0; j < n; j++) {
+      const d = Math.hypot(g.xs[j] - px, g.ys[j] - py);
+      if (d <= dist) {
+        dist = d;
+        best = j;
+      }
+    }
+    if (best == null) {
+      for (let j = 0; j < n; j++) {
+        const x = g.xs[j], y = g.ys[j];
+        const prevY = g.ys[j - 1] ?? y;
+        const nextX = g.xs[j + 1] ?? g.xEnd;
+        const horizontal = px >= x && px <= nextX ? Math.abs(y - py) : Infinity;
+        const vertical = py >= Math.min(y, prevY) && py <= Math.max(y, prevY) ? Math.abs(x - px) : Infinity;
+        const d = Math.min(horizontal, vertical);
+        if (d <= dist) {
+          dist = d;
+          best = j;
+        }
+      }
+    }
+    e.currentTarget.focus({ preventScroll: true });
+    onPin(best);
+  };
+
   const key = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onPin(active ?? n - 1);
+      return;
+    }
     const at = active ?? n;
     const to =
-      e.key === "ArrowRight" ? Math.min(n - 1, at + 1) : e.key === "ArrowLeft" ? Math.max(0, at - 1) : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : e.key === "Escape" ? -2 : -1;
+      e.key === "ArrowRight" ? Math.min(n - 1, at + 1) : e.key === "ArrowLeft" ? Math.max(0, at - 1) : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : -1;
     if (to === -1) return;
     e.preventDefault();
-    onActive(to === -2 ? null : to);
+    if (pinned) onPin(to);
+    else onActive(to);
   };
 
   const c = danger ? "var(--color-danger)" : "var(--color-accent)";
   const last = n - 1;
   const tagW = Math.max(40, current.length * 6.6 + 12);
 
+  const plot = useMemo(
+    () => g && (
+      <>
+        <defs>
+          <linearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stopColor={c} stopOpacity="0.3" />
+            <stop offset="1" stopColor={c} stopOpacity="0" />
+          </linearGradient>
+        </defs>
+
+        {g.yTicks.map((t) => (
+          <g key={t.v}>
+            <line x1={g.M.l} x2={g.xEnd} y1={t.y} y2={t.y} className={t.y === g.base ? "stroke-line-strong" : "stroke-line"} strokeDasharray={t.y === g.base ? undefined : "2 4"} />
+            {Math.abs(t.y - g.ys[last]) > 13 ? (
+              <text x={g.xEnd + 10} y={t.y + 4} className="tnum fill-faint text-[11px]">
+                {t.v.toFixed(g.dp)}
+              </text>
+            ) : null}
+          </g>
+        ))}
+        {g.yTicks.some((t) => t.y === g.base) ? null : <line x1={g.M.l} x2={g.xEnd} y1={g.base} y2={g.base} className="stroke-line-strong" />}
+
+        {g.xTicks.map((t) => (
+          <g key={t.x}>
+            <line x1={t.x} x2={t.x} y1={g.base} y2={g.base + 4} className="stroke-line-strong" />
+            <text x={t.x} y={g.base + 19} textAnchor={t.start ? "start" : "middle"} className="tnum fill-faint text-[11px]">
+              {t.label}
+            </text>
+          </g>
+        ))}
+        <text x={g.xEnd} y={g.base + 19} textAnchor="end" className="fill-muted text-[11px]">
+          Now
+        </text>
+
+        <path d={g.area} fill={`url(#${gid})`} />
+        <path d={g.line} fill="none" stroke={c} strokeWidth="1.75" strokeLinejoin="round" />
+
+        {n <= 80 ? g.xs.map((x, j) => (
+          <circle key={j} cx={x} cy={g.ys[j]} r="2.75" fill="var(--color-surface)" stroke={c} strokeWidth="1.5" />
+        )) : null}
+
+        {/* now: the end of the line, and its value as a tag in the axis */}
+        <circle cx={g.xEnd} cy={g.ys[last]} r="6.5" fill={c} opacity="0.18" />
+        <circle cx={g.xEnd} cy={g.ys[last]} r="3.25" fill={c} />
+        <rect x={g.xEnd + 7} y={g.ys[last] - 10} width={tagW} height="20" rx="4" fill={c} />
+        <text x={g.xEnd + 7 + tagW / 2} y={g.ys[last] + 4} textAnchor="middle" className={cn("tnum text-[11px] font-medium", danger ? "fill-ink" : "fill-accent-ink")}>
+          {current}
+        </text>
+      </>
+    ),
+    [g, gid, c, last, n, tagW, current, danger],
+  );
+
   return (
     <div
+      id={CHART_ID}
       ref={ref}
       role="group"
       aria-roledescription="chart"
-      aria-label={`${label} over time, ${plural(n, "change")}. The arrow keys step through them.`}
+      aria-label={`${label} over time, ${plural(n, "change")}. Use the arrow keys to move and Enter or Space to pin. Escape clears the selection. Shift+Tab reaches links for a pinned event.`}
       tabIndex={0}
       onKeyDown={key}
+      onClick={click}
       onBlur={() => onActive(null)}
       className="rounded-ctl outline-offset-4"
       style={{ height: H }}
     >
       {g ? (
-        <svg width={w} height={H} viewBox={`0 0 ${w} ${H}`} className="block select-none overflow-visible" aria-hidden>
-          <defs>
-            <linearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0" stopColor={c} stopOpacity="0.3" />
-              <stop offset="1" stopColor={c} stopOpacity="0" />
-            </linearGradient>
-          </defs>
-
-          {g.yTicks.map((t) => (
-            <g key={t.v}>
-              <line x1={g.M.l} x2={g.xEnd} y1={t.y} y2={t.y} className={t.y === g.base ? "stroke-line-strong" : "stroke-line"} strokeDasharray={t.y === g.base ? undefined : "2 4"} />
-              {Math.abs(t.y - g.ys[last]) > 13 ? (
-                <text x={g.xEnd + 10} y={t.y + 4} className="tnum fill-faint text-[11px]">
-                  {t.v.toFixed(g.dp)}
-                </text>
-              ) : null}
-            </g>
-          ))}
-          {g.yTicks.some((t) => t.y === g.base) ? null : <line x1={g.M.l} x2={g.xEnd} y1={g.base} y2={g.base} className="stroke-line-strong" />}
-
-          {g.xTicks.map((t) => (
-            <g key={t.x}>
-              <line x1={t.x} x2={t.x} y1={g.base} y2={g.base + 4} className="stroke-line-strong" />
-              <text x={t.x} y={g.base + 19} textAnchor={t.start ? "start" : "middle"} className="tnum fill-faint text-[11px]">
-                {t.label}
-              </text>
-            </g>
-          ))}
-          <text x={g.xEnd} y={g.base + 19} textAnchor="end" className="fill-muted text-[11px]">
-            Now
-          </text>
-
-          <path d={g.area} fill={`url(#${gid})`} />
-          <path d={g.line} fill="none" stroke={c} strokeWidth="1.75" strokeLinejoin="round" />
-
-          {active != null ? <line x1={g.xs[active]} x2={g.xs[active]} y1={g.M.t - 8} y2={g.base} className="stroke-line-strong" /> : null}
-
-          {n <= 80 ? (
-            nodes.map((_, j) => (
-              <circle key={j} cx={g.xs[j]} cy={g.ys[j]} r={j === active ? 4.5 : 2.75} fill={j === active ? c : "var(--color-surface)"} stroke={c} strokeWidth="1.5" />
-            ))
-          ) : active != null ? (
-            <circle cx={g.xs[active]} cy={g.ys[active]} r="4.5" fill={c} />
+        <svg width={w} height={H} viewBox={`0 0 ${w} ${H}`} className="block select-none overflow-visible touch-pan-y" aria-hidden>
+          {plot}
+          {active != null ? (
+            <>
+              <line x1={g.xs[active]} x2={g.xs[active]} y1={g.M.t - 8} y2={g.base} className="stroke-line-strong" />
+              <circle cx={g.xs[active]} cy={g.ys[active]} r="4.5" fill={c} />
+            </>
           ) : null}
-
-          {/* now: the end of the line, and its value as a tag in the axis */}
-          <circle cx={g.xEnd} cy={g.ys[last]} r="6.5" fill={c} opacity="0.18" />
-          <circle cx={g.xEnd} cy={g.ys[last]} r="3.25" fill={c} />
-          <rect x={g.xEnd + 7} y={g.ys[last] - 10} width={tagW} height="20" rx="4" fill={c} />
-          <text x={g.xEnd + 7 + tagW / 2} y={g.ys[last] + 4} textAnchor="middle" className={cn("tnum text-[11px] font-medium", danger ? "fill-ink" : "fill-accent-ink")}>
-            {current}
-          </text>
-
           <rect
             x={g.M.l}
             y={0}
             width={g.pw}
             height={g.base}
             fill="transparent"
-            className="cursor-crosshair touch-pan-y"
+            className="cursor-crosshair"
             onPointerMove={pick}
-            onPointerDown={pick}
-            onPointerLeave={() => onActive(null)}
+            onPointerLeave={() => {
+              if (!pinned) onActive(null);
+            }}
           />
         </svg>
       ) : null}
@@ -456,12 +516,14 @@ function toUrl(param: string, value: string, fallback: string) {
 }
 const TAB_KEYS = TABS.map((t) => t.key);
 const SCALES: readonly Scale[] = ["time", "event"];
+const EVIDENCE_LINK = "t-small text-muted underline decoration-line-strong underline-offset-4 transition-colors hover:text-ink hover:decoration-ink";
 
-function Capital({ p, hist }: { p: Pool; hist: History }) {
+function Capital({ p, hist, onShowActivity }: { p: Pool; hist: History; onShowActivity: (id: string) => void }) {
   // This card only mounts once the pool has loaded in the browser, so reading the URL here is safe.
   const [tab, setTab] = useState<Tab>(() => fromUrl("figure", TAB_KEYS, "balance"));
   const [picked, setPicked] = useState<Scale | null>(() => fromUrl<Scale | "">("by", ["time", "event", ""], "") || null);
   const [active, setActive] = useState<number | null>(null);
+  const [pinnedId, setPinnedId] = useState<string | null>(null);
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   const now = useNow(30000);
   const f = p.floatPool;
@@ -479,11 +541,19 @@ function Capital({ p, hist }: { p: Pool; hist: History }) {
   const scale: Scale = picked ?? (bursty ? "event" : "time");
   const series = SERIES[tab];
   const nodes = useMemo(() => (points ? seriesOf(points, series.key) : []), [points, series.key]);
-  const at = active != null && active < nodes.length ? nodes[active] : null;
+  const pinnedIndex = pinnedId == null ? -1 : nodes.findIndex(({ p }) => p.rowId === pinnedId);
+  const pinned = pinnedIndex >= 0;
+  const selected = pinned ? pinnedIndex : active;
+  const at = selected == null ? null : nodes[selected];
+
+  const pin = (index: number | null) => {
+    setActive(null);
+    setPinnedId(index == null ? null : nodes[index]?.p.rowId ?? null);
+  };
 
   const choose = (t: Tab) => {
     setTab(t);
-    setActive(null);
+    pin(null);
     toUrl("figure", t, "balance");
   };
   const space = (sc: Scale) => {
@@ -550,15 +620,62 @@ function Capital({ p, hist }: { p: Pool; hist: History }) {
           </div>
         </div>
 
-        <div role="tabpanel" id="pool-figure" aria-labelledby={`pool-tab-${tab}`} className="mt-8">
+        <div
+          role="tabpanel"
+          id="pool-figure"
+          aria-labelledby={`pool-tab-${tab}`}
+          className="mt-8"
+          onKeyDown={(e) => {
+            if (e.key !== "Escape" || !at) return;
+            e.preventDefault();
+            if (e.target instanceof HTMLAnchorElement) document.getElementById(CHART_ID)?.focus({ preventScroll: true });
+            pin(null);
+          }}
+        >
           <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
+            {nodes.length >= 2 ? (
+              <div role="group" aria-label="Chart spacing" className="order-last flex rounded-ctl border border-line p-0.5">
+                {SCALES.map((sc) => (
+                  <button
+                    key={sc}
+                    type="button"
+                    aria-pressed={scale === sc}
+                    onClick={() => space(sc)}
+                    title={sc === "time" ? "Space the events by when they happened" : "Space the events evenly, to read a busy stretch"}
+                    className={cn(
+                      "t-small relative h-7 rounded-tag px-2.5 transition-colors duration-150 after:absolute after:inset-x-0 after:-inset-y-2 after:content-['']",
+                      scale === sc ? "bg-raised text-ink" : "text-faint hover:text-ink",
+                    )}
+                  >
+                    {sc === "time" ? "By time" : "By event"}
+                  </button>
+                ))}
+              </div>
+            ) : null}
             <div className="min-w-0">
               <p className="t-small flex items-center gap-2 text-muted">
                 {at ? series.after : label}
               </p>
-              <p className="mt-2">
+              <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-2">
                 <Money a={at ? at.p[series.key] : live[tab]} size="lg" tone={tab === "lost" ? "danger" : "ink"} />
-              </p>
+                {pinned && at ? (
+                  <span className="inline-flex flex-wrap items-baseline gap-x-3 gap-y-2">
+                    {at.p.jobId ? <a href={`/job/?id=${encodeURIComponent(at.p.jobId)}`} className={EVIDENCE_LINK}>View receipt</a> : null}
+                    <a
+                      href={`#${at.p.rowId}`}
+                      className={EVIDENCE_LINK}
+                      onClick={(e) => {
+                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onShowActivity(at.p.rowId);
+                      }}
+                    >
+                      Show in activity
+                    </a>
+                  </span>
+                ) : null}
+              </div>
               {/* One line under the figure: the event the pointer is on, or what the figure is now. */}
               <p className="t-small mt-2 flex min-h-5 flex-wrap items-center gap-x-2 text-muted">
                 {at ? (
@@ -578,28 +695,9 @@ function Capital({ p, hist }: { p: Pool; hist: History }) {
                 )}
               </p>
               <p aria-live="polite" className="sr-only">
-                {at ? `${whenParts(at.p.at)?.day}, ${whenParts(at.p.at)?.time}: ${EVENT[at.p.event].label}, ${at.p.amount.usdt} USDT. ${series.after}: ${at.p[series.key].usdt} USDT.` : ""}
+                {at ? `${pinned ? "Pinned. " : ""}${whenParts(at.p.at)?.day}, ${whenParts(at.p.at)?.time}: ${EVENT[at.p.event].label}, ${at.p.amount.usdt} USDT. ${series.after}: ${at.p[series.key].usdt} USDT.` : ""}
               </p>
             </div>
-            {nodes.length >= 2 ? (
-              <div role="group" aria-label="Chart spacing" className="flex rounded-ctl border border-line p-0.5">
-                {SCALES.map((sc) => (
-                  <button
-                    key={sc}
-                    type="button"
-                    aria-pressed={scale === sc}
-                    onClick={() => space(sc)}
-                    title={sc === "time" ? "Space the events by when they happened" : "Space the events evenly, to read a busy stretch"}
-                    className={cn(
-                      "t-small relative h-7 rounded-tag px-2.5 transition-colors duration-150 after:absolute after:inset-x-0 after:-inset-y-2 after:content-['']",
-                      scale === sc ? "bg-raised text-ink" : "text-faint hover:text-ink",
-                    )}
-                  >
-                    {sc === "time" ? "By time" : "By event"}
-                  </button>
-                ))}
-              </div>
-            ) : null}
           </div>
 
           <div className="mt-6">
@@ -610,7 +708,7 @@ function Capital({ p, hist }: { p: Pool; hist: History }) {
             ) : nodes.length < 2 ? (
               <ChartNote>{nodes.length ? series.empty : "No pool events yet. The chart draws itself from the first deposit and the first advance."}</ChartNote>
             ) : (
-              <HistoryChart nodes={nodes} danger={series.danger} now={now} scale={scale} active={at ? active : null} onActive={setActive} label={label} current={live[tab].usdt} />
+              <HistoryChart nodes={nodes} danger={series.danger} now={now} scale={scale} active={at ? selected : null} onActive={setActive} pinned={pinned} onPin={pin} label={label} current={live[tab].usdt} />
             )}
           </div>
         </div>
@@ -744,6 +842,7 @@ function Rail({ p }: { p: Pool }) {
 // ---------------------------------------------------------------- ledger
 
 const SHOWN = 10;
+type ActivityHandle = { reveal: (id: string) => void };
 
 function EventCell({ p }: { p: PoolPoint }) {
   const e = EVENT[p.event];
@@ -778,8 +877,9 @@ function JobLink({ id }: { id: string | null }) {
 }
 
 /** Every pool event that moved money, newest first: what happened, on which job, how much, and what was out after it. */
-function Activity({ hist }: { hist: History }) {
+function Activity({ hist, ref }: { hist: History; ref: Ref<ActivityHandle> }) {
   const [all, setAll] = useState(false);
+  const [target, setTarget] = useState<{ id: string } | null>(null);
   const ex = useExplorer();
   const now = useNow(30000);
   const points = hist?.state === "ok" ? hist.data.points : null;
@@ -788,6 +888,30 @@ function Activity({ hist }: { hist: History }) {
   const th = "t-micro h-9 px-4 font-medium text-faint first:pl-5 last:pr-5";
   const td = "h-14 px-4 align-middle first:pl-5 last:pr-5";
   const txName = (r: PoolPoint) => `the ${EVENT[r.event].label.toLowerCase()} transaction`;
+
+  useImperativeHandle(ref, () => ({
+    reveal(id) {
+      const index = rows.findIndex((row) => row.rowId === id);
+      if (index < 0) return;
+      if (index >= SHOWN) setAll(true);
+      setTarget({ id });
+    },
+  }), [rows]);
+
+  useEffect(() => {
+    if (!target) return;
+    const desktop = document.getElementById(target.id);
+    const row = desktop?.getClientRects().length ? desktop : document.getElementById(`${target.id}-mobile`);
+    if (!row) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ behavior: reduced ? "instant" : "smooth", block: "center" });
+    const tint = row.animate(
+      [{ backgroundColor: "color-mix(in oklab, var(--color-accent) 12%, transparent)" }, { backgroundColor: "transparent" }],
+      { duration: 1200, easing: reduced ? "steps(1, end)" : "ease-out" },
+    );
+    return () => tint.cancel();
+  }, [target]);
 
   let body: ReactNode;
   if (!hist || hist.state === "loading") {
@@ -853,7 +977,7 @@ function Activity({ hist }: { hist: History }) {
             {shown.map((r) => {
               const t = Date.parse(r.at);
               return (
-                <tr key={`${r.tx}-${r.event}`} className="border-t border-line transition-colors duration-150 hover:bg-ink/[0.02]">
+                <tr id={r.rowId} key={r.rowId} tabIndex={-1} className="border-t border-line transition-colors duration-150 hover:bg-ink/[0.02]">
                   <td className={td}>
                     <span className="t-small tnum whitespace-nowrap text-muted" title={ago(r.at, now) || undefined}>
                       {dayOf(t)}, {timeOf(t)}
@@ -884,7 +1008,7 @@ function Activity({ hist }: { hist: History }) {
           {shown.map((r) => {
             const t = Date.parse(r.at);
             return (
-              <li key={`${r.tx}-${r.event}`} className="px-4 py-3">
+              <li id={`${r.rowId}-mobile`} key={r.rowId} tabIndex={-1} className="px-4 py-3">
                 <div className="flex items-center justify-between gap-3">
                   <EventCell p={r} />
                   <Money a={r.amount} tone={r.event === "AdvanceWrittenOff" ? "danger" : "ink"} className="text-[14px]" />
@@ -1260,7 +1384,19 @@ export function PoolHead() {
 
 export function PoolView() {
   const got = useApi<Pool>("/api/pool", 30000);
-  const hist = useApi<PoolHistory>("/api/pool/history", 30000);
+  const history = useApi<PoolHistory>("/api/pool/history", 30000);
+  const activity = useRef<ActivityHandle>(null);
+  const hist = useMemo<History>(() => {
+    if (history?.state !== "ok") return history;
+    // History is in log order. Use each pool event's position within its transaction as the API omits logIndex.
+    const byTx = new Map<string, number>();
+    const points = history.data.points.map((p) => {
+      const index = byTx.get(p.tx) ?? 0;
+      byTx.set(p.tx, index + 1);
+      return { ...p, rowId: `pool-activity-${p.tx}-${index}` };
+    });
+    return { ...history, data: { ...history.data, points } };
+  }, [history]);
   return (
     <Gate
       got={got}
@@ -1275,12 +1411,12 @@ export function PoolView() {
             </h2>
             <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
               <div className="min-w-0 lg:col-span-8">
-                <Capital p={p} hist={hist} />
+                <Capital p={p} hist={hist} onShowActivity={(id) => activity.current?.reveal(id)} />
               </div>
               <Rail p={p} />
             </div>
           </section>
-          <Activity hist={hist} />
+          <Activity hist={hist} ref={activity} />
           <Limits p={p} />
           <Customers p={p} />
         </>

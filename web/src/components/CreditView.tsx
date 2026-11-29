@@ -10,10 +10,12 @@ import {
   Gate,
   Hash,
   JobsTable,
+  Micro,
   Money,
   NetworkChip,
   Panel,
   Pct,
+  StatusWord,
   delay,
   type StatusTone,
 } from "@/components/ds";
@@ -26,7 +28,7 @@ import { cn } from "@/lib/utils";
 // a chart, then the jobs on both sides. The rule itself is three figure chips and one closed
 // disclosure, not a paragraph.
 
-type Step = NonNullable<Credit["rateHistory"]>[number] & { changePoints?: number };
+type Step = NonNullable<Credit["rateHistory"]>[number];
 type FloatPool = Pool["floatPool"];
 type Rules = FloatPool["perId"];
 
@@ -49,27 +51,24 @@ const dayShort = (iso: string) => new Date(iso).toLocaleDateString("en-GB", { da
 const timeShort = (iso: string) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
 
 /**
- * The limit after each step of the rate history, worked out from what the API gives: the starting
- * limit (FloatPool settings), the current limit and the number of credited repayments. Only returned
- * when it reconciles exactly with the current limit; otherwise the history shows rates alone.
+ * Replay FloatPool's limit rule against indexed repayments. Show historical limits only when
+ * the replay matches both the on-chain repayment count and current limit.
  */
 function limitTrail(history: Step[], c: Credit, rules: Rules | null): Amount[] | null {
   if (!rules || !c.limit) return null;
   const starter = wei(rules.starterLimit);
   const max = wei(rules.maxLimit);
-  const now = wei(c.limit);
-  const credited = c.creditedRepayments ?? 0;
-  if (history.filter(isCredit).length !== credited) return null;
-  if (credited === 0) return now === starter ? history.map(() => amountFromWei(starter)) : null;
-  if (now >= max || now <= starter) return null;
-  const diff = now - starter;
-  if (diff % BigInt(credited) !== 0n) return null;
-  const step = diff / BigInt(credited);
-  let k = 0n;
-  return history.map((s) => {
-    if (isCredit(s)) k += 1n;
-    return amountFromWei(starter + step * k);
+  const step = wei(rules.limitStep);
+  let limit = starter;
+  let credited = 0;
+  const trail = history.map((s) => {
+    if (isCredit(s)) {
+      credited += 1;
+      limit = limit + step > max ? max : limit + step;
+    }
+    return amountFromWei(limit);
   });
+  return credited === c.creditedRepayments && limit === wei(c.limit) ? trail : null;
 }
 
 /** The exact rule, kept behind a closed disclosure: the chips beside the heading carry the short form. */
@@ -89,121 +88,79 @@ function Figure({ children }: { children: ReactNode }) {
   return <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line px-3 text-[12px] whitespace-nowrap text-muted">{children}</span>;
 }
 
-/**
- * The advance rate over its changes, as a step chart: one step per change, each the same width, so a
- * busy day and a quiet week read equally well. The line and its soft fill are the page's one yellow
- * series. Every change has a dot (green for a credited job, red for a write-off), the floor and the
- * cap are ruled, and the rate now is called out where the line ends.
- */
-function RateChart({ history, lo, hi }: { history: Step[]; lo: number; hi: number }) {
-  if (hi <= lo || history.length < 1) return null;
-  const tall = 232;
-  const top = 12; // percent of the plot kept clear above the cap and below the floor
-  const bottom = 10;
+/** Each indexed change gets equal width and a focusable target over its plateau. */
+function RateChart({ history, limits, rules }: { history: Step[]; limits: Amount[] | null; rules: Rules | null }) {
+  const [selected, setSelected] = useState<number | null>(null);
   const n = history.length;
-  const y = (bps: number) => top + ((hi - Math.min(hi, Math.max(lo, bps))) / (hi - lo)) * (100 - top - bottom);
+  const rates = history.map((s) => s.rateBps);
+  const lo = Math.min(rules?.floorBps ?? Infinity, ...rates);
+  const hi = Math.max(rules?.capBps ?? -Infinity, ...rates);
+  const y = (bps: number) => hi === lo ? 50 : 12 + ((hi - bps) / (hi - lo)) * 76;
   const x = (i: number) => (i / n) * 100;
-  let line = "";
-  history.forEach((s, i) => {
-    line += i === 0 ? `M0 ${y(s.rateBps)}` : `H${x(i)}V${y(s.rateBps)}`;
-  });
-  line += "H100";
-  const area = `${line}V100H0Z`;
-  const now = history[n - 1].rateBps;
-  const apart = (a: number, b: number) => (Math.abs(y(a) - y(b)) / 100) * tall >= 18;
-  const showNow = apart(now, hi) && apart(now, lo);
+  const line = rates.map((bps, i) => i === 0 ? `M0 ${y(bps)}` : `H${x(i)}V${y(bps)}`).join("") + "H100";
+  const active = Math.min(selected ?? n - 1, n - 1);
+  const step = history[active];
+  const limit = limits?.[active];
+  const stepName = (s: Step, i: number) => s.jobId ? `Job ${short(s.jobId)}` : i === 0 ? "Starting rate" : s.reason;
   // Date labels: every change while there is room, otherwise the first, the last and two between.
-  const dated = history.map((s, i) => ({ s, i })).filter(({ s, i }) => i > 0 && s.at);
+  const dated = history.flatMap((s, i) => i > 0 && s.at ? [{ at: s.at, i }] : []);
   const keep = new Set<number>();
   if (dated.length <= 4) dated.forEach(({ i }) => keep.add(i));
   else [0, Math.round((dated.length - 1) / 3), Math.round(((dated.length - 1) * 2) / 3), dated.length - 1].forEach((k) => keep.add(dated[k].i));
-  const lastDated = dated.length ? dated[dated.length - 1].i : -1;
-  const said = history.map((s) => pct(s.rateBps)).join(", then ");
+  const lastDated = dated.at(-1)?.i;
   return (
-    <div role="img" aria-label={`Advance rate, one step per change: ${said}. The floor is ${pct(lo)} and the cap ${pct(hi)}.`}>
-      <div aria-hidden className="flex">
-        {/* y axis: the cap, the rate now, the floor */}
-        <div className="relative w-10 shrink-0" style={{ height: tall }}>
-          <span className="t-mono absolute left-0 -translate-y-1/2 text-[11px] text-faint" style={{ top: `${y(hi)}%` }}>
-            {pct(hi)}
-          </span>
-          {showNow ? (
-            <span className="t-mono absolute left-0 -translate-y-1/2 text-[11px] text-ink" style={{ top: `${y(now)}%` }}>
-              {pct(now)}
-            </span>
-          ) : null}
-          <span className="t-mono absolute left-0 -translate-y-1/2 text-[11px] text-faint" style={{ top: `${y(lo)}%` }}>
-            {pct(lo)}
-          </span>
-        </div>
+    <div role="group" aria-label="Advance rate by change">
+      <div className="relative ml-10 mr-6 h-36 sm:h-44">
+        {(hi === lo ? [hi] : [hi, lo]).map((bps) => (
+          <div aria-hidden key={bps} className="absolute inset-x-0 border-t border-line-strong" style={{ top: `${y(bps)}%` }}>
+            <span className="t-mono absolute right-full mr-2 -translate-y-1/2 text-[11px] text-faint">{pct(bps)}</span>
+          </div>
+        ))}
+        {dated.map(({ i }) => <span aria-hidden key={i} className="absolute inset-y-0 w-px bg-line" style={{ left: `${x(i)}%` }} />)}
+        <svg aria-hidden viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 size-full overflow-visible text-muted">
+          <path d={line} fill="none" stroke="currentColor" strokeWidth={2} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+        </svg>
+        <span aria-hidden className="absolute size-2 -translate-x-1/2 -translate-y-1/2 rounded-[1px] bg-ink ring-2 ring-surface" style={{ left: `${x(active)}%`, top: `${y(step.rateBps)}%` }} />
 
-        {/* the plot; the right gutter holds the callout */}
-        <div className="relative mr-[60px] min-w-0 flex-1" style={{ height: tall }}>
-          <span className="absolute inset-x-0 h-px bg-line-strong" style={{ top: `${y(hi)}%` }} />
-          <span className="absolute right-0 -translate-y-full pb-1.5 text-[11px] leading-none text-faint" style={{ top: `${y(hi)}%` }}>
-            cap
-          </span>
-          <span className="absolute inset-x-0 h-px bg-line-strong" style={{ top: `${y(lo)}%` }} />
-          <span className="absolute right-0 pt-1.5 text-[11px] leading-none text-faint" style={{ top: `${y(lo)}%` }}>
-            floor
-          </span>
-          {showNow ? <span className="absolute inset-x-0 border-t border-dashed border-line-strong" style={{ top: `${y(now)}%` }} /> : null}
-          {/* a faint rule at every change, so each dot reads against its date */}
-          {history.map((_, i) => (i > 0 ? <span key={i} className="absolute inset-y-0 w-px bg-line" style={{ left: `${x(i)}%` }} /> : null))}
-
-          <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 size-full overflow-visible">
-            <defs>
-              <linearGradient id="rate-fill" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0" stopColor="var(--color-accent)" stopOpacity="0.24" />
-                <stop offset="1" stopColor="var(--color-accent)" stopOpacity="0" />
-              </linearGradient>
-            </defs>
-            <path d={area} fill="url(#rate-fill)" />
-            <path d={line} fill="none" stroke="var(--color-accent)" strokeWidth={2} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-          </svg>
-
-          {history.map((s, i) => {
-            const tone = isCredit(s) ? "bg-good" : isWriteOff(s) ? "bg-danger" : "bg-faint";
-            const what = i === 0 ? "Starting rate" : isCredit(s) ? "Credited job" : isWriteOff(s) ? "Write-off" : "Change";
-            return (
-              <span
-                key={i}
-                title={`${what}: ${pct(s.rateBps)}${s.at ? `, ${when(s.at)}` : ""}`}
-                className={cn("absolute size-[9px] -translate-x-1/2 -translate-y-1/2 rounded-full ring-[3px] ring-surface", tone)}
-                style={{ left: `${x(i)}%`, top: `${y(s.rateBps)}%` }}
-              />
-            );
-          })}
-
-          {/* where the line ends: the rate now */}
-          <span className="absolute left-full size-[11px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-[3px] ring-surface" style={{ top: `${y(now)}%` }} />
-          <span
-            className="tnum absolute left-full ml-3 -translate-y-1/2 rounded-tag bg-accent px-1.5 py-0.5 text-[12px] leading-4 font-medium text-accent-ink"
-            style={{ top: `${y(now)}%` }}
-          >
-            {pct(now)}
-          </span>
-        </div>
+        {history.map((s, i) => (
+          <button
+            key={i}
+            type="button"
+            className="absolute inset-y-0 cursor-pointer focus-visible:z-10 focus-visible:-outline-offset-2 focus-visible:outline-ink"
+            style={{ left: `${x(i)}%`, width: `${100 / n}%` }}
+            aria-label={`${stepName(s, i)}, ${pct(s.rateBps)}${limits ? `, limit ${limits[i].usdt} USDT` : ""}`}
+            aria-controls="rate-step-detail"
+            onPointerEnter={() => setSelected(i)}
+            onFocus={() => setSelected(i)}
+            onClick={() => setSelected(i)}
+          />
+        ))}
       </div>
 
-      {/* x axis: the date of each change */}
-      <div aria-hidden className="mt-3 flex">
-        <div className="w-10 shrink-0" />
-        <div className="relative mr-[60px] h-9 min-w-0 flex-1 text-[11px] leading-4">
-          <span className="absolute left-0 top-0 text-faint">Start</span>
-          {dated.map(({ s, i }) =>
-            keep.has(i) ? (
-              <span
-                key={i}
-                className={cn("absolute top-0 flex -translate-x-1/2 flex-col items-center whitespace-nowrap", i !== lastDated && "max-sm:hidden")}
-                style={{ left: `${x(i)}%` }}
-              >
-                <span className="text-muted">{dayShort(s.at as string)}</span>
-                <span className="t-mono text-[11px] text-faint">{timeShort(s.at as string)}</span>
-              </span>
-            ) : null,
-          )}
-          <span className="absolute left-full top-0 ml-3 text-muted">Now</span>
+      <div aria-hidden className="relative mt-2 ml-10 mr-6 h-8 text-[11px] leading-4">
+        <span className="absolute left-0 top-0 text-faint">Start</span>
+        {dated.map(({ at, i }) =>
+          keep.has(i) ? (
+            <span
+              key={i}
+              className={cn("absolute top-0 flex -translate-x-1/2 flex-col items-center whitespace-nowrap", i !== lastDated && "max-sm:hidden")}
+              style={{ left: `${x(i)}%` }}
+            >
+              <span className="text-muted">{dayShort(at)}</span>
+              <span className="t-mono text-faint">{timeShort(at)}</span>
+            </span>
+          ) : null,
+        )}
+        <span className="absolute left-full top-0 ml-1 text-muted">Now</span>
+      </div>
+
+      <div id="rate-step-detail" className="mt-3 border-t border-line pt-3">
+        <div key={active} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 motion-safe:transition-opacity motion-safe:duration-600 motion-safe:ease-out motion-safe:starting:opacity-50">
+          <span className={cn("t-small min-w-0 text-muted", step.jobId && "t-mono")}>{stepName(step, active)}</span>
+          <span className="t-small text-right text-muted">
+            <Pct bps={step.rateBps} />
+            {limit ? <><Sep /> limit <Money a={limit} /></> : null}
+          </span>
         </div>
       </div>
     </div>
@@ -227,6 +184,48 @@ function Label({ children }: { children: ReactNode }) {
 
 function LegendKey({ className }: { className: string }) {
   return <span aria-hidden className={cn("inline-block size-2 shrink-0 rounded-[2px]", className)} />;
+}
+
+function OpenAdvances({ jobs }: { jobs: Job[] }) {
+  const rows = jobs.flatMap((job) => {
+    const { advance } = job;
+    return advance.status === "Issued" && "principal" in advance ? [{ job, principal: advance.principal }] : [];
+  });
+  if (!rows.length) return null;
+
+  const columns = "grid items-baseline gap-x-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_5.5rem]";
+  return (
+    <section aria-labelledby="open-advances-h" className="border-t border-line px-6 pt-5 pb-4 md:px-8">
+      <h3 id="open-advances-h" className="t-body font-medium text-ink">Open advances</h3>
+      <div aria-hidden className={cn(columns, "mt-3 hidden pb-2 sm:grid")}>
+        <Micro>Job</Micro>
+        <Micro>Customer</Micro>
+        <Micro>State</Micro>
+        <Micro className="text-right">Principal</Micro>
+      </div>
+      <ul className="mt-2 divide-y divide-line border-y border-line sm:mt-0">
+        {rows.map(({ job, principal }) => {
+          const customer = job.customer;
+          const name = customer?.agentId || (customer ? short(customer.address) : "Not given");
+          return (
+            <li key={job.jobId} className={cn(columns, "grid-cols-[minmax(0,1fr)_auto] gap-y-1 py-2.5")}>
+              <a href={`/job/?id=${job.jobId}`} aria-label={`Job ${short(job.jobId)}`} className={cn("t-mono w-fit", linkClass)}>
+                {short(job.jobId)}
+              </a>
+              <span className="t-small col-start-1 row-start-2 truncate text-muted sm:col-start-auto sm:row-start-auto" title={customer?.agentId || customer?.address}>
+                <span className="sr-only">Customer </span>{name}
+              </span>
+              <StatusWord status={job.status} disputed={job.disputed} className="col-start-2 row-start-2 justify-self-end sm:col-start-auto sm:row-start-auto sm:justify-self-start" />
+              <span className="t-small col-start-2 row-start-1 text-right sm:col-start-auto sm:row-start-auto">
+                <span className="sr-only">Principal </span><Money a={principal} />
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+      <p className="t-small mt-3 text-muted">Repayment at settlement frees that principal, while a write-off uses it up for good.</p>
+    </section>
+  );
 }
 
 /** One cell of the counts strip under the summary: a figure and what it counts. */
@@ -274,7 +273,8 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
   const noHead = !!head && wei(head) === 0n;
   const [word, tone] = standing(c);
 
-  const history = (c.rateHistory || []) as Step[];
+  const history = c.rateHistory ?? [];
+  const showChart = history.length >= 2;
   const limits = limitTrail(history, c, rules);
   const lostOn = (jobId: string | null) => {
     const job = jobId ? c.jobsAsOperator?.find((j) => j.jobId === jobId) : null;
@@ -358,6 +358,8 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
             </div>
           </div>
 
+          <OpenAdvances jobs={c.jobsAsOperator ?? []} />
+
           <dl className="mt-auto grid grid-cols-2 divide-x divide-line border-t border-line sm:grid-cols-4 max-sm:[&>div:nth-child(n+3)]:border-t max-sm:[&>div:nth-child(n+3)]:border-line max-sm:[&>div:nth-child(3)]:border-l-0">
             <Tally n={credited}>Credited {plural(credited, "job", "jobs")}</Tally>
             <Tally n={repaid}>{plural(repaid, "Advance", "Advances")} repaid</Tally>
@@ -426,13 +428,13 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
           </div>
 
           <div className="grid lg:grid-cols-12">
-            {rules ? (
+            {showChart ? (
               <div className="min-w-0 p-6 md:p-8 lg:col-span-7">
-                <RateChart history={history} lo={rules.floorBps} hi={rules.capBps} />
+                <RateChart key={c.address} history={history} limits={limits} rules={rules} />
               </div>
             ) : null}
 
-            <ol className={cn("border-line p-6 md:p-8", rules ? "border-t lg:col-span-5 lg:border-l lg:border-t-0" : "lg:col-span-12")}>
+            <ol className={cn("border-line p-6 md:p-8", showChart ? "border-t lg:col-span-5 lg:border-l lg:border-t-0" : "lg:col-span-12")}>
               {steps.map(({ s, i, prev }, n) => {
                 const credit = isCredit(s);
                 const off = isWriteOff(s);

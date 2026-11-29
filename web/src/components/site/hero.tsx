@@ -1,6 +1,7 @@
 "use client";
 
 import { Pause, Play } from "lucide-react";
+import { MotionConfig } from "motion/react";
 import { useState } from "react";
 import { Button, TwoTone, delay } from "@/components/ds";
 import type { FeaturedSettlement } from "@/lib/api";
@@ -30,7 +31,9 @@ export function Hero() {
         <div className="enter-lg relative isolate order-2 mt-5 overflow-hidden card rounded-frame border border-line md:order-4 md:col-span-12 md:mt-14">
           <Tide shape="wave" scale={1.6} offsetY={-0.06} paused={paused} className="-z-10" />
           <div className="px-1.5 pb-1.5 pt-9 sm:px-8 sm:pb-8 sm:pt-16 lg:px-14 lg:pb-14 lg:pt-24">
-            <Explorer featured={featured} />
+            <MotionConfig reducedMotion="user">
+              <Explorer featured={featured} />
+            </MotionConfig>
           </div>
           <button
             type="button"

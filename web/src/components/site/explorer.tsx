@@ -1,18 +1,27 @@
 "use client";
 
-import { Check, ChevronDown } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { Check, ChevronDown, RotateCcw } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Chip, Micro, Money, NetworkChip, Pct, StatusChip, jobState } from "@/components/ds";
 import type { StatusTone } from "@/components/ds";
 import { Identicon } from "@/components/ds/identicon";
 import type { FeaturedSettlement, Job, JobDetail, JobsList, Loaded, Meta, Problem } from "@/lib/api";
 import { ago, short, useApi, useNow, when } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { cn, jobPriceMorph } from "@/lib/utils";
 
 // The product, in the hero: a small live explorer. The list on the left is the newest jobs read from
 // the API; choosing one shows, on the right, where it stands and how its money moved, with the pool's
 // share in yellow. Nothing in it is a screenshot. When the API has nothing to give, the same window
 // shows rows that are labelled as an example, never as live data.
+//
+// Three things move, all on real data:
+//   - the receipt plays its money in order when a job is shown (and again on Replay): each transfer
+//     rises in, a light runs along it from payer to payee, then the split bar grows;
+//   - two outcome keys put the two endings side by side: a settlement that repaid the pool first and a
+//     refund where the pool wrote its advance off, both real jobs from the index;
+//   - the list is polled, and a job that appears slides in at the top while the rest move down; a
+//     job whose state changes swaps its word in place.
 
 /* ------------------------------------------------------------------ view model */
 
@@ -22,6 +31,7 @@ type Line = { n?: string; from: string; to: string; amount: string; pool?: boole
 
 type View = {
   id: string;
+  jobId?: string;
   href?: string;
   status: string;
   disputed?: boolean;
@@ -64,6 +74,7 @@ function fromJob(job: Job, detail: JobDetail | null): View {
   const price = job.price.usdt;
   const base = {
     id: short(job.jobId),
+    jobId: job.jobId,
     href: `/job/?id=${job.jobId}`,
     status: job.status,
     disputed: job.disputed,
@@ -169,7 +180,7 @@ function example(i: number, status: string, price: string, advance: string | und
           }
         : null,
   } as unknown as Job;
-  const view = { ...fromJob(job, null), id: `0x0000…000${5 - i}`, href: undefined };
+  const view = { ...fromJob(job, null), id: `0x0000…000${5 - i}`, jobId: undefined, href: undefined };
   if (view.creditEarned) view.creditChange = { beforeBps: 5000, afterBps: 5500 };
   return { key: address, status, name, address, price, advance, time, view };
 }
@@ -194,6 +205,8 @@ function age(iso: string, now: number): string {
   if (!rel || rel.endsWith(" ago")) return rel;
   return new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
 }
+
+const EASE = [0.16, 1, 0.3, 1] as const;
 
 const TONE_TEXT: Record<Tone, string> = { open: "text-muted", funded: "text-info", working: "text-info", delivered: "text-muted", good: "text-good", danger: "text-danger", ended: "text-faint" };
 
@@ -228,7 +241,13 @@ function Row({
 }) {
   const [word, tone] = jobState(status, disputed);
   return (
-    <li>
+    <motion.li
+      initial={{ opacity: 0, height: 0 }}
+      animate={{ opacity: 1, height: 60 }}
+      exit={{ opacity: 0, height: 0 }}
+      transition={{ duration: 0.5, ease: EASE }}
+      className="overflow-hidden"
+    >
       <button
         type="button"
         aria-pressed={selected}
@@ -244,7 +263,18 @@ function Row({
         <span className="flex min-w-0 flex-col">
           <span className={cn("truncate text-[14px] leading-5", name ? "text-ink" : "text-faint")}>{name || "No Agent ID name"}</span>
           <span className="flex items-center gap-1.5 text-[12px] leading-4 text-faint">
-            <span className={cn("whitespace-nowrap", TONE_TEXT[tone])}>{word}</span>
+            <AnimatePresence mode="popLayout" initial={false}>
+              <motion.span
+                key={word}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.35, ease: EASE }}
+                className={cn("whitespace-nowrap", TONE_TEXT[tone])}
+              >
+                {word}
+              </motion.span>
+            </AnimatePresence>
             <span aria-hidden>·</span>
             <span className="truncate" title={timeTitle}>
               {time}
@@ -262,7 +292,7 @@ function Row({
           )}
         </span>
       </button>
-    </li>
+    </motion.li>
   );
 }
 
@@ -327,20 +357,32 @@ function Track({ steps }: { steps: Step[] }) {
   );
 }
 
-function Detail({ v, live }: { v: View; live: boolean }) {
+// The order the receipt plays in: rows a beat apart, then the bar, then the credit line.
+const ROW_BEAT = 160;
+const flowDelay = (ms: number) => ({ "--d": `${ms}ms` }) as CSSProperties;
+
+function Detail({ v, live, outcomes, onReplay }: { v: View; live: boolean; outcomes?: ReactNode; onReplay?: () => void }) {
   const settled = v.status === "Accepted";
+  const after = 150 + v.lines.length * ROW_BEAT;
   return (
     <div className="flex h-full min-w-0 flex-col p-4 sm:p-7">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <Micro>
-          Job <span className="text-muted">{v.id}</span>
-        </Micro>
-        <StatusChip status={v.status} disputed={v.disputed} />
+        {outcomes ?? (
+          <Micro>
+            Job <span className="text-muted">{v.id}</span>
+          </Micro>
+        )}
+        <span className="flex items-center gap-3">
+          {outcomes ? <Micro className="max-sm:hidden">{v.id}</Micro> : null}
+          <StatusChip status={v.status} disputed={v.disputed} />
+        </span>
       </div>
       <div className="mt-3 flex flex-wrap items-end justify-between gap-2">
         <p className="flex flex-col items-start gap-1">
           {settled ? <span className="t-small text-muted lg:hidden">Job price</span> : null}
-          <Money value={v.price} size="lg" />
+          <span className="inline-block" style={v.jobId ? jobPriceMorph(v.jobId) : undefined}>
+            <Money value={v.price} size="lg" />
+          </span>
         </p>
         {settled && v.operator ? (
           <div className="min-w-0 lg:hidden">
@@ -364,10 +406,28 @@ function Detail({ v, live }: { v: View; live: boolean }) {
       <div className="mt-4 flex-1 rounded-ctl border border-line bg-bg/60 lg:mt-6">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3">
           <p className="text-[13px] leading-5 text-muted">{v.title}</p>
-          {v.chip ? <Chip tone={v.chip.tone}>{v.chip.text}</Chip> : null}
+          <span className="flex items-center gap-2">
+            {v.chip ? <Chip tone={v.chip.tone}>{v.chip.text}</Chip> : null}
+            {onReplay && v.lines.length ? (
+              <button
+                type="button"
+                onClick={onReplay}
+                aria-label="Play the money movement again"
+                title="Replay"
+                className="btn-icon relative grid size-7 place-items-center rounded-ctl text-faint motion-reduce:hidden"
+              >
+                <RotateCcw aria-hidden strokeWidth={1.75} className="size-3.5" />
+              </button>
+            ) : null}
+          </span>
         </div>
         {v.lines.map((l, i) => (
-          <div key={i} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-line px-4 py-3">
+          <div
+            key={i}
+            data-flow={l.pool ? "pool" : l.danger ? "loss" : undefined}
+            style={{ "--i": i } as CSSProperties}
+            className="flow-row grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-line px-4 py-3"
+          >
             <div className="flex min-w-0 items-baseline gap-3">
               {l.n ? <span className="t-mono text-[12px] text-faint">{l.n}</span> : null}
               <p className="min-w-0 text-[14px] leading-5 text-ink">
@@ -380,9 +440,12 @@ function Detail({ v, live }: { v: View; live: boolean }) {
           </div>
         ))}
         {v.split ? (
-          <div className={cn("border-t border-line px-4 py-3", settled && "max-lg:hidden")}>
+          <div className={cn("flow-late border-t border-line px-4 py-3", settled && "max-lg:hidden")} style={flowDelay(after)}>
             <div className="flex h-1.5 overflow-hidden rounded-full bg-raised-2" aria-hidden>
-              <span className="rounded-full bg-accent" style={{ width: `${Math.min(100, Math.max(0, v.split.pool * 100)).toFixed(1)}%` }} />
+              <span
+                className="flow-bar rounded-full bg-accent"
+                style={{ width: `${Math.min(100, Math.max(0, v.split.pool * 100)).toFixed(1)}%`, ...flowDelay(after + 120) }}
+              />
             </div>
             <p className="mt-2 text-[12px] leading-4 text-faint">
               <span className="tnum text-muted">{Math.round(v.split.pool * 100)}%</span> of the price {v.split.label}
@@ -391,7 +454,7 @@ function Detail({ v, live }: { v: View; live: boolean }) {
         ) : null}
       </div>
       {typeof v.creditEarned === "boolean" ? (
-        <div className="mt-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-line pb-3">
+        <div className="flow-late mt-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-line pb-3" style={flowDelay(after + 420)}>
           <span className="t-small text-muted">{v.creditChange ? "Agent ID advance rate" : "Agent ID credit"}</span>
           {v.creditChange ? (
             <span className="inline-flex items-baseline gap-2 text-[17px] font-medium">
@@ -419,19 +482,47 @@ function Detail({ v, live }: { v: View; live: boolean }) {
 
 /* ------------------------------------------------------------------ the window */
 
+/** The two endings, as keys over the receipt: the featured settlement and a refund with a write-off. */
+function Outcomes({ on, onPick }: { on: "settled" | "loss" | null; onPick: (o: "settled" | "loss") => void }) {
+  const key = (o: "settled" | "loss", label: string) => (
+    <button
+      type="button"
+      aria-pressed={on === o}
+      onClick={() => onPick(o)}
+      className={cn(
+        "relative h-7 rounded-tag px-2.5 text-[12px] font-medium transition-colors duration-150 after:absolute after:inset-x-0 after:-inset-y-2 after:content-['']",
+        on === o ? "bg-raised-2 text-ink shadow-[inset_0_1px_0_rgb(var(--fx)/0.08)]" : "text-muted hover:text-ink",
+      )}
+    >
+      {label}
+    </button>
+  );
+  return (
+    <div role="group" aria-label="Show one of the two endings" className="inline-flex h-8 items-center gap-0.5 rounded-ctl border border-line p-0.5">
+      {key("settled", "Settled")}
+      {key("loss", "Written off")}
+    </div>
+  );
+}
+
 export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | null }) {
-  const got = useApi<JobsList>("/api/jobs?limit=8", 15000);
+  const got = useApi<JobsList>("/api/jobs?limit=8", 8000);
+  const refunds = useApi<JobsList>("/api/jobs?status=Refunded&limit=20", 30000);
   const now = useNow(1000);
   const data = got?.state === "ok" ? got.data : null;
   const newest = data?.jobs ?? [];
   const featuredJob = featured?.state === "ok" ? featured.data.job : null;
+  // the newest refund whose advance the pool wrote off: the other ending
+  const lossJob = refunds?.state === "ok" ? (refunds.data.jobs.find((j) => "principal" in j.advance && j.advance.status === "WrittenOff") ?? null) : null;
   const loading = !featuredJob && (!got || got.state === "loading" || !featured || featured.state === "loading");
   const [picked, setPicked] = useState<string | null>(null);
+  const [replays, setReplays] = useState(0);
   const jobs = featuredJob && !newest.some((j) => j.jobId === featuredJob.jobId)
     ? [...newest.slice(0, 7), featuredJob]
     : newest;
   const fallback = newest.find((j) => j.settlement?.creditEarned) || newest.find((j) => j.status === "Accepted") || newest[0];
-  const job = jobs.find((j) => j.jobId === picked) || featuredJob || fallback;
+  const job = jobs.find((j) => j.jobId === picked) || (lossJob && lossJob.jobId === picked ? lossJob : null) || featuredJob || fallback;
+  const outcome = !job ? null : job.jobId === featuredJob?.jobId ? "settled" : job.jobId === lossJob?.jobId ? "loss" : null;
   const needDetail = job?.status === "Accepted" && job.jobId !== featuredJob?.jobId;
   const detail = useApi<JobDetail>(needDetail ? `/api/jobs/${job.jobId}` : null);
   const fetchedDetail = detail?.state === "ok" ? detail.data : null;
@@ -474,7 +565,17 @@ export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | 
       <div className="grid lg:grid-cols-[minmax(0,372px)_minmax(0,1fr)]">
         <div ref={detailPanel} tabIndex={-1} className="min-w-0 focus-visible:-outline-offset-2 lg:col-start-2 lg:row-start-1" aria-live="polite">
           {view && !loading ? (
-            <Detail v={view} live={!isExample} />
+            <Detail
+              key={`${view.id}:${replays}`}
+              v={view}
+              live={!isExample}
+              onReplay={() => setReplays((n) => n + 1)}
+              outcomes={
+                !isExample && featuredJob && lossJob ? (
+                  <Outcomes on={outcome} onPick={(o) => selectJob(o === "settled" ? featuredJob.jobId : lossJob.jobId)} />
+                ) : undefined
+              }
+            />
           ) : (
             <div className="flex h-full flex-col gap-4 p-7" aria-busy="true" aria-label="Loading the job">
               <span className="skel block h-3 w-32 rounded-tag" />
@@ -504,44 +605,48 @@ export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | 
               </ul>
             ) : isExample ? (
               <ul aria-labelledby="hero-jobs" className="divide-y divide-line">
-                {EXAMPLE.map((r) => (
-                  <Row
-                    key={r.key}
-                    selected={r.key === exPick}
-                    onSelect={() => selectJob(r.key)}
-                    address={r.address}
-                    name={r.name}
-                    id={r.view.id}
-                    price={<Money value={r.price} />}
-                    advance={r.advance ? <Money value={r.advance} unit={null} tone="muted" /> : null}
-                    status={r.status}
-                    time={r.time}
-                    dim
-                  />
-                ))}
+                <AnimatePresence initial={false}>
+                  {EXAMPLE.map((r) => (
+                    <Row
+                      key={r.key}
+                      selected={r.key === exPick}
+                      onSelect={() => selectJob(r.key)}
+                      address={r.address}
+                      name={r.name}
+                      id={r.view.id}
+                      price={<Money value={r.price} />}
+                      advance={r.advance ? <Money value={r.advance} unit={null} tone="muted" /> : null}
+                      status={r.status}
+                      time={r.time}
+                      dim
+                    />
+                  ))}
+                </AnimatePresence>
               </ul>
             ) : (
               <ul aria-label="Recent jobs" className="divide-y divide-line">
-                {jobs.map((j) => {
-                  const adv = "principal" in j.advance ? j.advance : null;
-                  return (
-                    <Row
-                      key={j.jobId}
-                      selected={j.jobId === job?.jobId}
-                      onSelect={() => selectJob(j.jobId)}
-                      address={j.operator?.address ?? null}
-                      name={j.operator?.agentId ?? null}
-                      id={short(j.jobId)}
-                      price={<Money a={j.price} />}
-                      advance={adv ? <Money a={adv.principal} unit={null} tone="muted" /> : null}
-                      writtenOff={adv?.status === "WrittenOff"}
-                      status={j.status}
-                      disputed={j.disputed}
-                      time={age(j.createdAt, now)}
-                      timeTitle={when(j.createdAt)}
-                    />
-                  );
-                })}
+                <AnimatePresence initial={false}>
+                  {jobs.map((j) => {
+                    const adv = "principal" in j.advance ? j.advance : null;
+                    return (
+                      <Row
+                        key={j.jobId}
+                        selected={j.jobId === job?.jobId}
+                        onSelect={() => selectJob(j.jobId)}
+                        address={j.operator?.address ?? null}
+                        name={j.operator?.agentId ?? null}
+                        id={short(j.jobId)}
+                        price={<Money a={j.price} />}
+                        advance={adv ? <Money a={adv.principal} unit={null} tone="muted" /> : null}
+                        writtenOff={adv?.status === "WrittenOff"}
+                        status={j.status}
+                        disputed={j.disputed}
+                        time={age(j.createdAt, now)}
+                        timeTitle={when(j.createdAt)}
+                      />
+                    );
+                  })}
+                </AnimatePresence>
               </ul>
             )}
             <a

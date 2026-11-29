@@ -41,7 +41,7 @@ import {
   type Receipt as ReceiptData,
   type TimelineEvent,
 } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { cn, jobPriceMorph } from "@/lib/utils";
 
 // One job, read from the API, set out as a receipt: the price and state, one sentence that says how
 // it ended (or what it waits for), a track of the steps it went through, the settlement receipt (the
@@ -1436,7 +1436,9 @@ export function JobView() {
         title={
           <span className="flex flex-wrap items-center gap-x-4 gap-y-3">
             <span className="sr-only">Job for </span>
-            <Money a={job.price} size="xl" />
+            <span className="inline-block" style={jobPriceMorph(job.jobId)}>
+              <Money a={job.price} size="xl" />
+            </span>
             <span className="sr-only">, </span>
             {job.status === "Accepted" ? (
               // the contract's state is Accepted; settlement happens in the same transaction

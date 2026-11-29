@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import { Check, ChevronRight, TriangleAlert } from "lucide-react";
 import { Copy, Money } from "@/components/ds";
+import { useSetupChainId } from "@/components/JoinLive";
 import { networkName, short, useApi, type Catalog, type Pool } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
@@ -158,8 +159,9 @@ export function PhoneAddressBook() {
   const got = useApi<Catalog>("/catalog");
   const ok = got?.state === "ok" && got.data.payTo ? got.data : null;
   const network = ok ? networkName(ok.chainId) : "";
+  const isDemo = Boolean(network) && ok?.chainId !== 56;
   return (
-    <Phone title="Address Book" crumb="Wallet · Settings">
+    <Phone title="Address Book" crumb={isDemo ? "Demo entry" : "Wallet · Settings"}>
       <PhoneRow label="Name">
         <span className="truncate text-[12px] leading-4 text-ink">Floatline data</span>
       </PhoneRow>
@@ -167,7 +169,7 @@ export function PhoneAddressBook() {
         {ok ? (
           <span className="t-mono truncate text-[12px] leading-4 text-ink">{short(ok.payTo)}</span>
         ) : (
-          <span className="truncate text-[12px] leading-4 text-faint">Pasted from below</span>
+          <span className="truncate text-[12px] leading-4 text-faint">See step details</span>
         )}
       </PhoneRow>
       <PhoneRow label="Network">
@@ -290,8 +292,9 @@ function PhoneApproval({ className }: { className?: string }) {
  * is the real one when the API gives it.
  */
 export function SessionVisual() {
+  const chainId = useSetupChainId();
   const got = useApi<Pool>("/api/pool");
-  const pool = got?.state === "ok" ? got.data.floatPool.address : null;
+  const pool = chainId && got?.state === "ok" ? got.data.floatPool.address : null;
   return (
     <Stage className="p-3 sm:p-6 lg:p-8 lg:pb-12">
       <figure aria-label="Example session: an agent draws an advance, step by step" className={cn(WINDOW, "relative")}>
@@ -320,7 +323,7 @@ export function SessionVisual() {
           </div>
 
           <Part n={1} word="Preview">
-            <Ran>baw contract-call preview --binanceChainId 56 --to {pool ? short(pool) : "<FloatPool>"} --value 0 --inputData 0x…</Ran>
+            <Ran>baw contract-call preview --binanceChainId {chainId ?? "<chain ID>"} --to {pool ? short(pool) : "<FloatPool>"} --value 0 --inputData 0x…</Ran>
             <dl className="max-w-[560px] divide-y divide-line rounded-ctl border border-line bg-bg/60">
               <Field k="What it does">
                 Draws a <Money value={EX.principal} /> advance from the pool for job {EX.job}

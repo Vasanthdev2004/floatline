@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Check, ChevronDown, Smartphone, SquareTerminal } from "lucide-react";
 import { useApi, networkName, short, type Catalog, type Loaded } from "@/lib/api";
-import { ActionButton, Copy, Count, Micro, useHealth } from "@/components/ds";
+import { ActionButton, Copy, Micro, useHealth } from "@/components/ds";
 import { cn } from "@/lib/utils";
 
 // The live and interactive parts of /join: the pilot status in the page header, the sticky step index
@@ -13,70 +13,29 @@ import { cn } from "@/lib/utils";
 
 type GateInfo = { count: number; target: number; chainId?: number };
 
-/** Up to this many holders the status is drawn one cell per holder; above it, as a bar. */
-const MAX_CELLS = 60;
-
-/**
- * "7 of 30 Agent ID holders have taken part", read from /api/gate, drawn as one cell per place in the
- * pilot: taken places in ink, open ones in grey. Never yellow. It fills the header's 4-column slot
- * (the page stretches that slot), so its left edge sits on column 9.
- */
+/** The gate counts distinct holders who interacted with JobVault or FloatPool. */
 export function PilotStatus() {
   const got = useApi<GateInfo>("/api/gate");
   const health = useHealth();
   if (!got || got.state === "loading") {
-    return <div className="skel h-[148px] w-full" aria-busy="true" aria-label="Loading the pilot status" />;
+    return <div className="skel h-5 w-full" aria-busy="true" aria-label="Loading the pilot status" />;
   }
   // Older gate responses omit the chain. Their /health endpoint identifies the same API's network.
   const chainId = got.state === "ok" ? got.data.chainId ?? health?.chainId : health?.chainId;
   const network = networkName(chainId);
   if (!network || got.state === "problem" || typeof got.data.count !== "number" || typeof got.data.target !== "number") {
     return (
-      <div role="status" className="card w-full rounded-card border border-line bg-surface p-5">
-        <Micro>{network || "Network unavailable"}</Micro>
-        <p className="t-small mt-2 text-muted">Holder count unavailable.</p>
-      </div>
+      <p role="status" className="t-small text-muted">
+        Holder count unavailable <span className="text-faint">· {network || "Network unavailable"}</span>
+      </p>
     );
   }
   const { count, target } = got.data;
-  const fill = target > 0 ? Math.min(1, Math.max(0, count / target)) : 0;
-  const cells = target > 0 && target <= MAX_CELLS ? target : 0;
-  const taken = Math.min(count, cells);
   return (
-    <div className="card-dither w-full card rounded-card border border-line bg-surface p-5">
-      <div className="flex items-baseline justify-between gap-4">
-        <div>
-          <Micro>Pilot participation</Micro>
-          <p className="t-small mt-1 text-ink">{network}</p>
-        </div>
-        <p className="flex items-baseline gap-1.5">
-          <span className="sr-only">
-            {count} of {target} Agent ID holders have taken part on {network}
-          </span>
-          <span aria-hidden className="flex items-baseline gap-1.5">
-            <Count n={count} size="md" />
-            <span className="t-small text-faint">of</span>
-            <span className="t-small tnum text-muted">{target.toLocaleString("en-US")}</span>
-          </span>
-        </p>
-      </div>
-      {cells ? (
-        <div aria-hidden className="mt-4 grid grid-cols-10 gap-1.5">
-          {Array.from({ length: cells }, (_, i) => (
-            <span key={i} className={cn("aspect-square rounded-[3px]", i < taken ? "bg-ink" : "bg-raised-2")} />
-          ))}
-        </div>
-      ) : (
-        <div aria-hidden className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-raised-2">
-          <div className="h-full rounded-full bg-ink" style={{ width: `${fill * 100}%` }} />
-        </div>
-      )}
-      <p className="t-small mt-4 text-muted">
-        {chainId === 31337
-          ? "Demo holders who called JobVault or FloatPool."
-          : "Agent ID holders who called JobVault or FloatPool."}
-      </p>
-    </div>
+    <p className="t-small text-muted">
+      {count.toLocaleString("en-US")} Agent ID {count === 1 ? "holder" : "holders"} used the contracts{" "}
+      <span className="text-faint">· Target {target.toLocaleString("en-US")}</span>
+    </p>
   );
 }
 
@@ -166,6 +125,20 @@ export function StepIndex({ steps }: { steps: StepRef[] }) {
 
 /* ---------------------------------------------------------------- merchant address */
 
+export function useSetupChainId() {
+  const catalog = useApi<Catalog>("/catalog");
+  const health = useHealth();
+  return (catalog?.state === "ok" ? catalog.data.chainId : undefined) ?? health?.chainId;
+}
+
+export function SetupNetworkNote() {
+  const chainId = useSetupChainId();
+  const network = networkName(chainId);
+  if (!network || chainId === 56) return null;
+
+  return <p className="t-small mb-4 text-muted">{network} is a demo network. Use these addresses for testing only.</p>;
+}
+
 /** 2361 8e81 E3f5 …: the 40 hex characters in groups of four, to check against the address book entry. */
 function groups(addr: string): string[] {
   const hex = addr.replace(/^0x/i, "");
@@ -213,11 +186,10 @@ function CopyWide({ text }: { text: string }) {
 }
 
 /**
- * The merchant address for step 5, read from /catalog, with the network it belongs to. Shown
- * shortened with copy; every character is one click away, in groups of four, so it can be checked
- * against the address book entry. Nothing is shown when the API gives no address.
+ * The merchant address for step 5, with its network from /catalog. Copy and address-book setup
+ * are available on BSC mainnet.
  */
-export function MerchantAddress() {
+export function MerchantAddress({ children }: { children: ReactNode }) {
   const got = useApi<Catalog>("/catalog");
   if (!got || got.state === "loading") {
     return <div className="skel h-[92px]" aria-busy="true" aria-label="Loading the merchant address" />;
@@ -234,36 +206,42 @@ export function MerchantAddress() {
   }
   const addr = got.data.payTo;
   const network = networkName(got.data.chainId);
+  const isMainnet = got.data.chainId === 56;
   return (
-    <figure className="min-w-0 card rounded-card border border-line bg-surface">
-      <figcaption className="flex h-10 items-center justify-between gap-3 border-b border-line pl-4 pr-1.5">
-        <span className="t-micro truncate text-faint">
-          Merchant address{network ? ` · ${network}` : ""}
-        </span>
-        <span className="hidden md:inline-flex">
-          <Copy text={addr} label="Copy the merchant address" />
-        </span>
-      </figcaption>
-      <div className="px-4 py-3.5">
-        <p className="t-mono text-ink" title={addr}>
-          {short(addr)}
-        </p>
-        <details className="group mt-2">
-          <summary className="t-small inline-flex min-h-11 cursor-pointer list-none items-center gap-1 text-muted transition-colors duration-150 hover:text-ink md:min-h-0 [&::-webkit-details-marker]:hidden">
-            Check every character
-            <ChevronDown aria-hidden strokeWidth={1.5} className="size-3.5 text-faint transition-transform duration-150 group-open:rotate-180" />
-          </summary>
-          <p className="t-mono mt-3 flex items-start gap-3">
-            <span className="text-faint">0x</span>
-            <span className="grid w-fit grid-cols-5 gap-x-3 gap-y-1 text-ink">
-              {groups(addr).map((g, i) => (
-                <span key={i}>{g}</span>
-              ))}
+    <>
+      {isMainnet ? children : <p>Add the merchant to your address book only when you have its BSC mainnet address.</p>}
+      <figure className="min-w-0 card rounded-card border border-line bg-surface">
+        <figcaption className="flex h-10 items-center justify-between gap-3 border-b border-line pl-4 pr-1.5">
+          <span className="t-micro truncate text-faint">
+            {network && !isMainnet ? "Demo merchant address" : "Merchant address"} · {network || "Network unavailable"}
+          </span>
+          {isMainnet ? (
+            <span className="hidden md:inline-flex">
+              <Copy text={addr} label="Copy the merchant address" />
             </span>
+          ) : null}
+        </figcaption>
+        <div className="px-4 py-3.5">
+          <p className="t-mono text-ink" title={addr}>
+            {short(addr)}
           </p>
-        </details>
-        <CopyWide text={addr} />
-      </div>
-    </figure>
+          <details className="group mt-2">
+            <summary className="t-small inline-flex min-h-11 cursor-pointer list-none items-center gap-1 text-muted transition-colors duration-150 hover:text-ink motion-reduce:transition-none md:min-h-0 [&::-webkit-details-marker]:hidden">
+              Check every character
+              <ChevronDown aria-hidden strokeWidth={1.5} className="size-3.5 text-faint transition-transform duration-150 group-open:rotate-180 motion-reduce:transition-none" />
+            </summary>
+            <p className="t-mono mt-3 flex items-start gap-3">
+              <span className="text-faint">0x</span>
+              <span className="grid w-fit grid-cols-5 gap-x-3 gap-y-1 text-ink">
+                {groups(addr).map((g, i) => (
+                  <span key={i}>{g}</span>
+                ))}
+              </span>
+            </p>
+          </details>
+          {isMainnet ? <CopyWide text={addr} /> : null}
+        </div>
+      </figure>
+    </>
   );
 }

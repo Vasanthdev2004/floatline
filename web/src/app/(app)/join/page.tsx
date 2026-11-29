@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
 import { PageShell } from "@/components/PageShell";
 import { Button, Leader, Micro, Money, PageHeader, RiskNotice } from "@/components/ds";
-import { MerchantAddress, PilotStatus, StepIndex } from "@/components/JoinLive";
+import { MerchantAddress, PilotStatus, SetupNetworkNote, StepIndex } from "@/components/JoinLive";
 import { Pattern, PhoneAddressBook, PhoneAgentId, PhoneDevMode, SessionVisual, Stage, Terminal } from "@/components/JoinVisuals";
 import { cn } from "@/lib/utils";
 
@@ -161,6 +161,7 @@ export default function JoinPage() {
         <div className="min-w-0 md:col-span-8">
           {/* What the visitor will see, before the steps: the three words over one example session. */}
           <div id="pattern" className="pb-12 md:pb-16">
+            <SetupNetworkNote />
             <h3 className="t-h3 text-ink">Every transaction goes the same way</h3>
             <p className="t-body mt-3 max-w-[620px] text-muted">
               The Floatline skill reads the contracts and builds each call. It never signs. Your wallet previews the transaction, and
@@ -235,11 +236,12 @@ export default function JoinPage() {
           </Step>
 
           <Step n={5} visual={<PhoneAddressBook />}>
-            <p>
-              In the Binance app, open <Ink>Wallet</Ink>, then <Ink>Settings</Ink>, then <Ink>Address Book</Ink>, and add the address the
-              data merchant is paid at. Copy it from below rather than typing it, and save it under the network shown with it.
-            </p>
-            <MerchantAddress />
+            <MerchantAddress>
+              <p>
+                In the Binance app, open <Ink>Wallet</Ink>, then <Ink>Settings</Ink>, then <Ink>Address Book</Ink>, and add the address the
+                data merchant is paid at. Copy it from below rather than typing it, and save it under the network shown with it.
+              </p>
+            </MerchantAddress>
           </Step>
 
           <Step n={6}>
