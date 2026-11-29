@@ -296,8 +296,7 @@ export function SessionVisual() {
     <Stage className="p-3 sm:p-6 lg:p-8 lg:pb-12">
       <figure aria-label="Example session: an agent draws an advance, step by step" className={cn(WINDOW, "relative")}>
         <figcaption className="flex min-h-11 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-line px-4 py-2 sm:px-5">
-          <span className="t-micro flex items-center gap-2 text-muted">
-            <span aria-hidden className="size-1.5 rounded-full border border-faint" />
+          <span className="t-micro text-muted">
             Example session
           </span>
           <span className="t-small text-faint">Your agent, with the Floatline skill</span>

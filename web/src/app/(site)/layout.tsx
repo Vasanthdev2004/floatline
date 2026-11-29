@@ -4,6 +4,8 @@ import type { Metadata, Viewport } from "next";
 import "@/styles/globals.css";
 import { fontVars } from "@/lib/fonts";
 import { PointerLight } from "@/components/ds/pointer-light";
+import { RevealOnScroll } from "@/components/ds/reveal";
+import { SmoothScroll } from "@/components/ds/smooth-scroll";
 
 const SITE = process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000";
 
@@ -28,6 +30,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       <body>
         {children}
         <PointerLight />
+        <SmoothScroll />
+        <RevealOnScroll />
       </body>
     </html>
   );

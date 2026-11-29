@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { buttonClass, Dot, Hash, Micro, Money, NetworkChip, Section, SplitHeader, TwoTone, useHealth } from "@/components/ds";
+import { buttonClass, Hash, Micro, Money, NetworkChip, Section, SplitHeader, TwoTone, useHealth } from "@/components/ds";
 import { identicon } from "@/components/ds/identicon";
 import type { Amount, Job, JobDetail, JobsList, Party, Pool, Problem } from "@/lib/api";
 import { amountFromWei, short, useApi, whenParts } from "@/lib/api";
@@ -540,8 +540,7 @@ function Strip({ story, why }: { story: Story | null; why: Problem | "none" | nu
         </>
       ) : story ? (
         <>
-          <Micro className="flex items-center gap-2 text-muted">
-            <Dot tone="open" />
+          <Micro className="text-muted">
             Example <span aria-hidden>·</span> not on chain
           </Micro>
           {why ? <p className="t-small text-faint">{WHY[why]} These are the contract&apos;s own figures.</p> : null}

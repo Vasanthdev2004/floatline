@@ -60,13 +60,12 @@ export function Footer() {
             <p className="t-mono mt-5 flex items-center gap-2 text-[12px] text-faint">
               {health ? (
                 <>
-                  <span aria-hidden className={health.index?.indexError ? "size-1.5 rounded-full bg-danger" : "size-1.5 rounded-full bg-good"} />
                   {networkName(health.chainId)}
                   {typeof health.index?.indexedThrough === "number" ? ` · indexed to block ${health.index.indexedThrough.toLocaleString("en-US")}` : ""}
+                  {health.index?.indexError ? <span className="text-danger">· sync failed</span> : null}
                 </>
               ) : (
                 <>
-                  <span aria-hidden className="size-1.5 rounded-full border border-faint" />
                   Network status unknown
                 </>
               )}

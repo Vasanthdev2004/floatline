@@ -32,8 +32,7 @@ export function Waiting({ problem, message, what, className }: { problem: Proble
   return (
     <Panel className={cn("p-6 md:p-8", className)}>
       <div role="status">
-        <Micro className="flex items-center gap-2">
-          <span aria-hidden className="inline-block size-1.5 rounded-full border border-faint" />
+        <Micro>
           Waiting
         </Micro>
         <h2 className="t-h3 mt-4 text-ink">{w.title}</h2>

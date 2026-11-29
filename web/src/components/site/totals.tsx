@@ -1,8 +1,7 @@
 "use client";
 
 import { Fragment, type ReactNode } from "react";
-import { Count, Dot, Money, useHealth } from "@/components/ds";
-import type { StatusTone } from "@/components/ds";
+import { Count, Money, useHealth } from "@/components/ds";
 import type { Amount, Problem, Stats } from "@/lib/api";
 import { ago, networkName, useApi, useNow } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -43,12 +42,11 @@ const SOURCE_SLOT = "mt-4 min-h-[39px] md:min-h-5";
  * One cell. On phones a cell is about 152px wide at 360, too narrow for "1,234.56 USDT" at 32px, so
  * below sm the unit moves into the label ("Pool balance · USDT") and the value shows the number alone.
  */
-function Cell({ i, dot, children }: { i: number; dot?: StatusTone; children: ReactNode }) {
+function Cell({ i, children }: { i: number; children: ReactNode }) {
   const { label, usdt } = CELLS[i];
   return (
     <div className={cn("relative min-w-0 py-6 lg:col-span-3 lg:py-8", RULES[i])}>
-      <dt className="t-micro flex items-center gap-2 text-faint">
-        {dot ? <Dot tone={dot} /> : null}
+      <dt className="t-micro text-faint">
         <span>
           {label}
           {usdt ? (
@@ -166,16 +164,6 @@ function Source({ s }: { s: Stats }) {
   );
 }
 
-/** Red only when something has been written off; a grey dot at zero; no dot without a value. */
-function lossTone(a: Amount | null | undefined): StatusTone | undefined {
-  if (!a?.wei) return undefined;
-  try {
-    return BigInt(a.wei) > BigInt(0) ? "danger" : "ended";
-  } catch {
-    return undefined;
-  }
-}
-
 export function Totals() {
   const got = useApi<Stats>("/api/stats", 15000);
   const loading = !got || got.state === "loading";
@@ -210,16 +198,14 @@ export function Totals() {
             </Cell>
           ))}
         </dl>
-        <p role="status" title={got.message || undefined} className={cn("t-small flex items-start gap-2 text-faint", SOURCE_SLOT)}>
-          <Dot tone="open" className="mt-[7px]" />
-          <span>{WAIT[got.problem]}</span>
+        <p role="status" title={got.message || undefined} className={cn("t-small text-faint", SOURCE_SLOT)}>
+          {WAIT[got.problem]}
         </p>
       </>
     );
   } else {
     const s = got.data;
     const lost = s.advances?.principalWrittenOff;
-    const lossDot = lossTone(lost);
     body = (
       <>
         <dl className={STRIP}>
@@ -232,7 +218,7 @@ export function Totals() {
           <Cell i={2}>
             <Num n={s.jobs?.byStatus?.Accepted} />
           </Cell>
-          <Cell i={3} dot={lossDot}>
+          <Cell i={3}>
             <Usdt a={lost} />
           </Cell>
         </dl>

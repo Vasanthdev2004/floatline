@@ -3,8 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { ActionButton, Button, Count, Dot, Gate, JobsTable, Money, Panel, jobState } from "@/components/ds";
-import type { StatusTone } from "@/components/ds";
+import { ActionButton, Button, Count, Gate, JobsTable, Money, Panel } from "@/components/ds";
 import { Identicon } from "@/components/ds/identicon";
 import {
   ago,
@@ -119,8 +118,6 @@ function readUrl(): UrlState {
 // ---------------------------------------------------------------- stat strip
 
 const LABELS = ["Open jobs", "Advance out now", "Accepted", "Written off"] as const;
-// The dot of what each cell counts, in the same status language as the table.
-const LABEL_DOT: (StatusTone | null)[] = ["working", null, "good", "danger"];
 
 // Hairlines between the cells: 2 x 2 on phones; from 768px one row on the 12-column grid, each
 // divider on the left edge of columns 4, 7 and 10.
@@ -139,11 +136,9 @@ const WAIT: Record<Problem, string> = {
 };
 
 function Cell({ i, children }: { i: number; children: ReactNode }) {
-  const dot = LABEL_DOT[i];
   return (
     <div className={cn("flex min-w-0 flex-col gap-1.5 border-line px-4 py-3.5 md:col-span-3 md:px-5", EDGE[i])}>
-      <dt className="t-micro flex items-center gap-2 text-faint">
-        {dot ? <Dot tone={dot} /> : null}
+      <dt className="t-micro text-faint">
         {LABELS[i]}
       </dt>
       <dd className="t-num-md text-ink">{children}</dd>
@@ -183,9 +178,8 @@ function StatStrip({ got, party, scope }: { got: Loaded<Stats> | null; party: bo
   if (got?.state === "problem") {
     return (
       <div className="flex min-h-[78px] items-center card rounded-card border border-line bg-surface px-4 py-3.5 md:px-5">
-        <p role="status" className="t-small flex items-start gap-2 text-faint">
-          <Dot tone="open" className="mt-[7px]" />
-          <span>{WAIT[got.problem]}</span>
+        <p role="status" className="t-small text-faint">
+          {WAIT[got.problem]}
         </p>
       </div>
     );
@@ -279,8 +273,6 @@ function Num({ n }: { n: number | null }) {
  * yellow.
  */
 function Segment({ tab, n, pressed, onPick }: { tab: Tab; n: number | null; pressed: boolean; onPick: () => void }) {
-  // A single state carries its dot from the status system; "All" and "Open" cover several, so none.
-  const tone = tab.id && tab.id !== "open" ? jobState(tab.id)[1] : null;
   return (
     <button
       type="button"
@@ -291,7 +283,6 @@ function Segment({ tab, n, pressed, onPick }: { tab: Tab; n: number | null; pres
         pressed ? "border-line-strong bg-raised text-ink" : "border-transparent text-muted hover:text-ink",
       )}
     >
-      {tone ? <Dot tone={tone} /> : null}
       <span className="t-small whitespace-nowrap">{tab.label}</span>
       <Num n={n} />
     </button>

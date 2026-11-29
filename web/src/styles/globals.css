@@ -299,6 +299,40 @@
   animation-delay: var(--d, 120ms);
 }
 
+/* Scroll entrance for the blocks of the home page (ds/reveal.tsx): hidden until the block first
+   scrolls into view, then it rises 24px and fades in, once. Only the starting frame is a keyframe,
+   so when it ends every block is back on its own transform and opacity. */
+@keyframes reveal {
+  from {
+    opacity: 0;
+    translate: 0 24px;
+  }
+}
+html[data-reveal] .rv:not([data-in]) {
+  opacity: 0;
+}
+html[data-reveal] .rv[data-in="go"] {
+  animation: reveal 900ms var(--ease-out) backwards;
+  animation-delay: var(--rv-d, 0ms);
+}
+
+/* Smooth scrolling (ds/smooth-scroll.tsx, Lenis): the rules Lenis needs on the page. */
+html.lenis,
+html.lenis body {
+  height: auto;
+}
+.lenis:not(.lenis-autoToggle).lenis-stopped {
+  overflow: clip;
+}
+.lenis [data-lenis-prevent],
+.lenis [data-lenis-prevent-wheel],
+.lenis [data-lenis-prevent-touch] {
+  overscroll-behavior: contain;
+}
+.lenis.lenis-smooth iframe {
+  pointer-events: none;
+}
+
 /* A pulse that runs once along a path of a drawing (pathLength 100 on the path). */
 @keyframes flow-run {
   from {
@@ -332,18 +366,6 @@
   }
 }
 
-@keyframes ping {
-  0% {
-    transform: scale(1);
-    opacity: 0.6;
-  }
-  70%,
-  100% {
-    transform: scale(3.2);
-    opacity: 0;
-  }
-}
-
 @keyframes skel {
   50% {
     opacity: 0.45;
@@ -353,37 +375,73 @@
 @layer components {
   /* ------------------------------------------------------------ the header
      A plain row at the top of the page; a floating glass capsule once the page scrolls
-     (site/nav.tsx sets data-solid and --p, the scroll progress from 0 to 1). */
+     (site/nav.tsx sets data-solid, and --p on the float, the scroll progress from 0 to 1).
+     The row itself never changes size: the glass is its own layer, already cut to the capsule,
+     that fades in, and the two ends of the row slide in to meet it. Only opacity and translate
+     move, so the change runs on the compositor and the page under it is not laid out again. */
+  .nav {
+    container-type: inline-size;
+  }
   .nav-bar {
+    /* the row's width, and on wide screens the room on each side of the 960px capsule */
+    --w: min(100cqw, 1192px);
+    --gap: 0px;
+    --dl: 0px;
+    --dr: 0px;
     max-width: 1192px;
     padding-inline: 12px 8px;
     border: 1px solid transparent;
-    transition:
-      max-width 520ms var(--ease-out),
-      padding 520ms var(--ease-out),
-      background-color 300ms var(--ease-out),
-      border-color 300ms var(--ease-out),
-      box-shadow 300ms var(--ease-out);
   }
   @media (width >= 768px) {
     .nav-bar {
+      --gap: max(0px, (var(--w) - 960px) / 2);
       padding-inline: 0;
     }
+    .nav[data-solid] .nav-bar {
+      --dl: calc(var(--gap) + 20px);
+      --dr: calc(var(--gap) + 10px);
+    }
   }
-  .nav[data-solid] .nav-bar {
+  .nav-l,
+  .nav-r {
+    transition: translate 560ms var(--ease-out);
+  }
+  .nav-l {
+    translate: var(--dl) 0;
+  }
+  .nav-r {
+    translate: calc(var(--dr) * -1) 0;
+  }
+  .nav-glass {
+    position: absolute;
+    inset-block: -1px;
+    inset-inline: calc(var(--gap) - 1px);
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
     background-color: color-mix(in srgb, var(--color-surface) 86%, transparent);
-    border-color: var(--color-line-strong);
-    -webkit-backdrop-filter: blur(18px) saturate(1.6);
-    backdrop-filter: blur(18px) saturate(1.6);
+    border: 1px solid var(--color-line-strong);
+    -webkit-backdrop-filter: blur(16px) saturate(1.6);
+    backdrop-filter: blur(16px) saturate(1.6);
     box-shadow:
       inset 0 1px 0 rgb(var(--fx) / 0.07),
       var(--shadow-frame);
+    opacity: 0;
+    scale: 0.985;
+    visibility: hidden;
+    transition:
+      opacity 320ms var(--ease-out),
+      scale 560ms var(--ease-out),
+      visibility 0s linear 320ms;
   }
-  @media (width >= 768px) {
-    .nav[data-solid] .nav-bar {
-      max-width: 960px;
-      padding-inline: 20px 10px;
-    }
+  .nav[data-solid] .nav-glass {
+    opacity: 1;
+    scale: 1;
+    visibility: visible;
+    transition:
+      opacity 320ms var(--ease-out),
+      scale 560ms var(--ease-out),
+      visibility 0s;
   }
   /* the pill under the link the pointer is on */
   .nav-pill {
@@ -391,9 +449,13 @@
     box-shadow: inset 0 0 0 1px rgb(var(--fx) / 0.06);
   }
   /* the float on the line: the mark's dot, riding the capsule's bottom edge with the scroll */
+  .nav-track {
+    inset-inline: calc(var(--gap) + 28px);
+  }
   .nav-float {
-    left: calc(var(--p, 0) * 100%);
-    translate: -50% 0;
+    left: 0;
+    translate: calc(var(--p, 0) * (var(--w) - 2 * var(--gap) - 56px) - 50%) 0;
+    will-change: translate;
     opacity: 0;
     box-shadow: 0 0 10px rgb(240 185 11 / 0.75);
     transition: opacity 300ms var(--ease-out);
@@ -417,10 +479,6 @@
     .logo:hover .logo-dot {
       animation: bob 720ms var(--ease-out);
     }
-  }
-  /* the status dot's ping: a ring that widens and fades */
-  .live-ping {
-    animation: ping 2.6s cubic-bezier(0, 0, 0.2, 1) infinite;
   }
 
   /* ------------------------------------------------------------ cards

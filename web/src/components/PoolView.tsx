@@ -5,7 +5,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type P
 import type { Amount, Loaded, Meta, Pool, PoolHistory, PoolPoint, Problem } from "@/lib/api";
 import { ago, share, short, useApi, useNow, when, whenParts } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { ActionButton, Copy, Count, Dot, Ext, Gate, Leader, Micro, Money, Panel, Pct, useHealth } from "@/components/ds";
+import { ActionButton, Copy, Count, Ext, Gate, Leader, Micro, Money, Panel, Pct, useHealth } from "@/components/ds";
 import { Identicon } from "@/components/ds/identicon";
 
 // /pool: FloatPool as a product screen, read from the API and nothing else. The chart leads: one
@@ -84,9 +84,8 @@ function Synced({ meta }: { meta: Meta }) {
 
 function OpenState({ open, what }: { open: boolean; what: string }) {
   return (
-    <span className="t-small inline-flex items-center gap-2 whitespace-nowrap text-muted">
-      <Dot tone={open ? "good" : "ended"} />
-      {what} {open ? "open" : "paused"}
+    <span className="t-small inline-flex items-center gap-1 whitespace-nowrap text-muted">
+      {what} <span className={open ? "text-ink" : "text-danger"}>{open ? "open" : "paused"}</span>
     </span>
   );
 }
@@ -418,9 +417,7 @@ function Tally({ p, points }: { p: Pool; points: PoolPoint[] }) {
     {
       key: "lost",
       label: (
-        <span className="inline-flex items-center gap-2">
-          <Dot tone={lost.n ? "danger" : "ended"} /> Written off
-        </span>
+        <span className={lost.n ? "text-danger" : undefined}>Written off</span>
       ),
       value: lost.usdt,
       n: lost.n,
@@ -557,7 +554,6 @@ function Capital({ p, hist }: { p: Pool; hist: History }) {
           <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
             <div className="min-w-0">
               <p className="t-small flex items-center gap-2 text-muted">
-                {tab === "lost" ? <Dot tone="danger" /> : null}
                 {at ? series.after : label}
               </p>
               <p className="mt-2">
@@ -650,7 +646,7 @@ function CapitalSplit({ p }: { p: Pool }) {
       <ul className="mt-4">
         {legend.map((l) => (
           <li key={l.key} className="t-small flex items-center gap-2 py-1">
-            <span aria-hidden className={cn("size-2 shrink-0 rounded-full", l.swatch)} />
+            <span aria-hidden className={cn("size-2 shrink-0 rounded-[2px]", l.swatch)} />
             <span className="text-muted">{l.label}</span>
             <span className="ml-auto inline-flex items-baseline gap-2 whitespace-nowrap">
               <Money a={l.a} />
@@ -707,9 +703,7 @@ function Rail({ p }: { p: Pool }) {
         <div className="mt-5 border-t border-line pt-2">
           <Leader
             label={
-              <span className="inline-flex items-center gap-2">
-                <Dot tone="danger" /> Written off, lifetime
-              </span>
+              <span className="text-danger">Written off, lifetime</span>
             }
           >
             <Money a={f.lifetimeWrittenOff} />
@@ -1206,8 +1200,7 @@ function Customers({ p }: { p: Pool }) {
       ) : (
         <Panel className="mt-6 p-6 md:p-8">
           <div role="status">
-            <Micro className="flex items-center gap-2">
-              <Dot tone="open" />
+            <Micro>
               Waiting
             </Micro>
             <h3 className="t-h3 mt-4 text-ink">Waiting for the first approved customer</h3>

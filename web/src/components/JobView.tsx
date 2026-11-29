@@ -21,7 +21,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { ActionButton, Chip, Copy, Dot, Ext, Hash, Money, PageHeader, Panel, StatusChip, Waiting, type StatusTone } from "@/components/ds";
+import { ActionButton, Chip, Copy, Ext, Hash, Money, PageHeader, Panel, StatusChip, Waiting } from "@/components/ds";
 import { Identicon } from "@/components/ds/identicon";
 import {
   amountFromWei,
@@ -598,13 +598,12 @@ function Track({ nodes }: { nodes: TrackNode[] }) {
 /* ------------------------------------------------------------------ notices */
 
 // The outcome line above says what happened; a notice adds only what that sentence leaves out.
-function Notice({ label, tone, children }: { label: string; tone: StatusTone; children: ReactNode }) {
+function Notice({ label, children }: { label: string; children: ReactNode }) {
   const id = useId();
   return (
     <section aria-labelledby={id}>
       <Panel className="p-5 sm:p-6">
-        <h2 id={id} className="flex items-center gap-2.5 text-[15px] font-medium leading-6 text-ink">
-          <Dot tone={tone} />
+        <h2 id={id} className="text-[15px] font-medium leading-6 text-ink">
           {label}
         </h2>
         <div className="t-body mt-2 max-w-[640px] text-muted">{children}</div>
@@ -621,7 +620,7 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, now: number): ReactNode {
     const lost = job.advance.status === "WrittenOff";
     if (!lost && !c.ruled) return null;
     return (
-      <Notice label={lost ? "The write-off" : "The ruling"} tone={lost ? "danger" : "ended"}>
+      <Notice label={lost ? "The write-off" : "The ruling"}>
         <p>
           {c.ruled ? "After the dispute, the team's Safe ruled for the customer. " : ""}
           {adv && lost ? (
@@ -637,7 +636,7 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, now: number): ReactNode {
   if (job.status === "Delivered" && job.disputed) {
     const d = ev("DeliveryDisputed");
     return (
-      <Notice label="The ruling" tone="danger">
+      <Notice label="The ruling">
         <p>
           {d ? `Disputed on ${when(d.at)}. ` : ""}The Safe can settle the job, with the pool repaid first, or refund the customer in full. It cannot change amounts or payees.{" "}
           <a className={inline} href="/pool/#disputes">
@@ -651,7 +650,7 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, now: number): ReactNode {
     const endText = reviewEnd ? when(reviewEnd.toISOString()) : "";
     const over = reviewEnd && now > 0 && reviewEnd.getTime() < now;
     return (
-      <Notice label="In review" tone="delivered">
+      <Notice label="In review">
         <p>
           {over
             ? `The review period ended on ${endText} with no dispute. ${c.cust} can still accept; ${c.op} can now finalize, without credit.`
@@ -666,7 +665,7 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, now: number): ReactNode {
 /* ------------------------------------------------------------------ receipt, with its breakdown */
 
 // One line of the money table. `name` is plain text for the link's label; `label` can be richer.
-type Line = { name: string; label?: ReactNode; a?: Amount | null; href?: string | null; dot?: StatusTone; muted?: boolean; body?: boolean; danger?: boolean };
+type Line = { name: string; label?: ReactNode; a?: Amount | null; href?: string | null; muted?: boolean; body?: boolean; danger?: boolean };
 
 // Whether this chain has an explorer to link to. Without one (a local chain) the receipt drops its
 // link column, so every amount sits on the panel's right edge.
@@ -679,10 +678,7 @@ function LineRow({ l }: { l: Line }) {
   const size = l.body ? "t-body py-0.5" : "t-small py-1";
   return (
     <div className={cn("grid items-start gap-x-3", AMOUNT_COLS[`${links}`])}>
-      <span className={cn(size, "flex items-start gap-2", l.danger ? "text-danger" : l.muted ? "text-muted" : "text-ink")}>
-        {l.dot ? <Dot tone={l.dot} className={l.body ? "mt-[9px]" : "mt-[7px]"} /> : null}
-        <span className="min-w-0">{l.label ?? l.name}</span>
-      </span>
+      <span className={cn(size, "min-w-0", l.danger ? "text-danger" : l.muted ? "text-muted" : "text-ink")}>{l.label ?? l.name}</span>
       {l.a ? <Money a={l.a} tone={l.danger ? "danger" : l.muted ? "muted" : "ink"} className={size} /> : <span />}
       {links ? l.href ? <Ext href={l.href} label={`${l.name} on BscScan`} /> : <span aria-hidden className="size-7" /> : null}
     </div>
@@ -887,10 +883,7 @@ function ReceiptBody({ c, links }: { c: Ctx; links: boolean }) {
     else if (Number(adv.principal.exact) < 1) why = "The advance was under 1 USDT, so it does not count toward credit.";
     else why = `${c.op} and ${c.cust} already have their one credit together, so this repayment was not credited.`;
     credit = (
-      <p className="t-small flex items-start gap-2.5 border-t border-line px-5 py-4 text-muted sm:px-6">
-        <Dot tone={s.creditEarned ? "good" : "ended"} className="mt-[7px]" />
-        <span>{why}</span>
-      </p>
+      <p className="t-small border-t border-line px-5 py-4 text-muted sm:px-6">{why}</p>
     );
   }
 
@@ -993,7 +986,7 @@ function ReceiptBody({ c, links }: { c: Ctx; links: boolean }) {
             {refund && adv ? (
               <div className="border-t border-line px-5 py-3 sm:px-6">
                 <LineRow
-                  l={{ name: "Advance written off", label: `Advance written off by the pool, ${share}`, a: adv.principal, href: off?.txUrl || ev("AdvanceIssued")?.txUrl, dot: "danger", body: true, danger: true }}
+                  l={{ name: "Advance written off", label: `Advance written off by the pool, ${share}`, a: adv.principal, href: off?.txUrl || ev("AdvanceIssued")?.txUrl, body: true, danger: true }}
                 />
               </div>
             ) : null}
@@ -1038,7 +1031,7 @@ function ReceiptBody({ c, links }: { c: Ctx; links: boolean }) {
 
 /* ------------------------------------------------------------------ timeline */
 
-// Ordinary events are a small quiet dot. The latest event of an open job is the blue "now" dot. The
+// Ordinary events are a small grey node on the rail; the latest event of an open job is an ink one. The
 // event that ended the job is the one loud mark: a green check when it settled, a red cross when the
 // pool wrote off an advance, a grey mark for a plain refund or a cancellation.
 type PinState = "done" | "now" | "next" | "won" | "lost" | "end";
@@ -1061,7 +1054,7 @@ function Pin({ state }: { state: PinState }) {
   return (
     <span
       aria-hidden
-      className={cn("block size-2 rounded-full", state === "done" && "bg-faint/60", state === "now" && "bg-info ring-4 ring-info/15", state === "next" && "border border-faint bg-bg")}
+      className={cn("block size-2 rounded-full", state === "done" && "bg-faint/60", state === "now" && "bg-ink", state === "next" && "border border-faint bg-bg")}
     />
   );
 }

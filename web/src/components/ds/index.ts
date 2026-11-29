@@ -2,7 +2,7 @@
 export { Button, ActionButton, buttonClass, iconButtonClass } from "./button";
 export { Money, Pct, Count, Roll } from "./money";
 export { Copy, Ext, Hash, Party } from "./addr";
-export { Dot, Chip, StatusDot, StatusChip, jobState, advanceState } from "./status";
+export { Chip, StatusWord, StatusChip, jobState, advanceState } from "./status";
 export type { StatusTone } from "./status";
 export { Section, Micro, TwoTone, SplitHeader, Panel, PageHeader, Leader, delay } from "./layout";
 export { Gate, Waiting, Skeleton } from "./states";

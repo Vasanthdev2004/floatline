@@ -13,10 +13,10 @@ import { cn } from "@/lib/utils";
 // content edges. Once the page scrolls it gathers into a floating glass capsule: narrower, blurred,
 // with a hairline and a shadow. Four things in it are alive:
 //   - a pill slides under the link the pointer is on and rests on the current page's link;
-//   - the network chip shows the block the index has read, and its digits roll when it moves;
+//   - the network name and the block the index has read, whose digits roll when it moves;
 //   - the call to action turns into the yellow primary once the hero's own button has scrolled away;
 //   - the mark's dot rides the capsule's bottom edge as the page scrolls: the float on the line.
-// Nothing here loops except the status dot's soft ping, and reduced motion stills that too.
+// Nothing here loops.
 
 export type NavKey = "jobs" | "credit" | "pool" | "join";
 
@@ -51,10 +51,6 @@ function Network({ className }: { className?: string }) {
       className={cn("t-micro inline-flex h-8 items-center gap-2 whitespace-nowrap rounded-full px-2.5 text-faint", className)}
       title={`Chain ${h.chainId}${typeof block === "number" ? `, indexed to block ${block.toLocaleString("en-US")}` : ""}${bad ? ", the last sync failed" : ""}`}
     >
-      <span aria-hidden className="relative grid size-2 place-items-center">
-        {bad ? null : <span className="live-ping absolute size-1.5 rounded-full bg-good" />}
-        <span className={cn("relative size-1.5 rounded-full", bad ? "bg-danger" : "bg-good")} />
-      </span>
       {networkName(h.chainId)}
       {typeof block === "number" ? (
         <>
@@ -67,6 +63,7 @@ function Network({ className }: { className?: string }) {
           </span>
         </>
       ) : null}
+      {bad ? <span className="text-danger">Sync failed</span> : null}
     </span>
   );
 }
@@ -76,10 +73,11 @@ export function Nav({ current }: { current?: NavKey | null }) {
   const [scrolled, setScrolled] = useState(false);
   const [past, setPast] = useState(false);
   const [hover, setHover] = useState<NavKey | null>(null);
-  const ref = useRef<HTMLElement>(null);
+  const float = useRef<HTMLSpanElement>(null);
 
   // One scroll listener: whether the page has left the top, whether the hero's button is gone, and
-  // how far down the page is (0 to 1, written straight to a CSS variable so nothing re-renders).
+  // how far down the page is (0 to 1, written straight to the float's CSS variable so nothing
+  // re-renders and only the float is restyled).
   useEffect(() => {
     let frame = 0;
     const read = () => {
@@ -88,7 +86,7 @@ export function Nav({ current }: { current?: NavKey | null }) {
       setScrolled(y > 8);
       setPast(y > 560);
       const max = document.documentElement.scrollHeight - window.innerHeight;
-      ref.current?.style.setProperty("--p", max > 0 ? Math.min(1, y / max).toFixed(4) : "0");
+      float.current?.style.setProperty("--p", max > 0 ? Math.min(1, y / max).toFixed(4) : "0");
     };
     const on = () => {
       if (!frame) frame = requestAnimationFrame(read);
@@ -118,13 +116,14 @@ export function Nav({ current }: { current?: NavKey | null }) {
   const lit = hover ?? onPage;
 
   return (
-    <header ref={ref} data-solid={solid ? "" : undefined} className="nav fixed inset-x-0 top-0 z-50 px-2 pt-2 md:px-6 md:pt-3">
+    <header data-solid={solid ? "" : undefined} className="nav fixed inset-x-0 top-0 z-50 px-2 pt-2 md:px-6 md:pt-3">
       <a href="#top" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-3 focus:z-10 focus:rounded-ctl focus:bg-raised focus:px-3 focus:py-2 focus:text-[13px] focus:text-ink">
         Skip to content
       </a>
 
-      <div className="nav-bar relative mx-auto grid h-[52px] grid-cols-[1fr_auto] items-center gap-3 rounded-full md:grid-cols-[1fr_auto_1fr]">
-        <Logo />
+      <div className="nav-bar relative isolate mx-auto grid h-[52px] grid-cols-[1fr_auto] items-center gap-3 rounded-full md:grid-cols-[1fr_auto_1fr]">
+        <span aria-hidden className="nav-glass" />
+        <Logo className="nav-l" />
 
         <MotionConfig reducedMotion="user">
           <LayoutGroup id="nav">
@@ -165,7 +164,7 @@ export function Nav({ current }: { current?: NavKey | null }) {
           </LayoutGroup>
         </MotionConfig>
 
-        <div className="flex items-center justify-end gap-1.5">
+        <div className="nav-r flex items-center justify-end gap-1.5">
           <Network className="mr-1 hidden lg:inline-flex" />
           <ThemeToggle className="rounded-full" />
           <Button
@@ -200,8 +199,8 @@ export function Nav({ current }: { current?: NavKey | null }) {
         </div>
 
         {/* the float on the line: how far down the page is */}
-        <span aria-hidden className="nav-track pointer-events-none absolute inset-x-7 -bottom-px h-px">
-          <span className="nav-float absolute bottom-0 size-[5px] rounded-full bg-accent" />
+        <span aria-hidden className="nav-track pointer-events-none absolute -bottom-px h-px">
+          <span ref={float} className="nav-float absolute bottom-0 size-[5px] rounded-full bg-accent" />
         </span>
       </div>
 

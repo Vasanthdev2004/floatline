@@ -225,8 +225,8 @@ function Label({ children }: { children: ReactNode }) {
   return <p className="text-[13px] leading-5 text-muted">{children}</p>;
 }
 
-function LegendDot({ className }: { className: string }) {
-  return <span aria-hidden className={cn("inline-block size-2 shrink-0 rounded-full", className)} />;
+function LegendKey({ className }: { className: string }) {
+  return <span aria-hidden className={cn("inline-block size-2 shrink-0 rounded-[2px]", className)} />;
 }
 
 /** One cell of the counts strip under the summary: a figure and what it counts. */
@@ -341,17 +341,17 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
               </div>
               <ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-[13px] leading-5 text-muted">
                 <li className="flex items-center gap-2">
-                  <LegendDot className={hasOut ? "bg-accent" : "border border-line-strong"} />
+                  <LegendKey className={hasOut ? "bg-accent" : "border border-line-strong"} />
                   <Money a={out} unit={null} /> advanced
                 </li>
                 {hasLoss ? (
                   <li className="flex items-center gap-2">
-                    <LegendDot className="bg-danger" />
+                    <LegendKey className="bg-danger" />
                     <Money a={lost} unit={null} /> lost for good
                   </li>
                 ) : null}
                 <li className="flex items-center gap-2">
-                  <LegendDot className="bg-raised-2" />
+                  <LegendKey className="bg-raised-2" />
                   <Money a={head} unit={null} /> available
                 </li>
               </ul>
@@ -436,7 +436,7 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
               {steps.map(({ s, i, prev }, n) => {
                 const credit = isCredit(s);
                 const off = isWriteOff(s);
-                const nodeTone = credit ? "bg-good" : off ? "bg-danger" : "border border-faint bg-surface";
+                const nodeTone = credit || off ? "bg-faint" : "border border-faint bg-surface";
                 const t = whenParts(s.at);
                 const lostHere = off ? lostOn(s.jobId) : null;
                 const limitNow = limits?.[i];

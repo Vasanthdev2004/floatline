@@ -6,7 +6,7 @@ import { ago, pct, share, short, useNow, when } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Identicon } from "./identicon";
 import { Money } from "./money";
-import { advanceState, StatusDot } from "./status";
+import { advanceState, StatusWord } from "./status";
 
 // Jobs as a table: one row per job, the row is the only link (to the job page). Each party has its
 // wallet's pixel mark, the state has its own dot, and an advance shows how much of the price it is
@@ -122,7 +122,7 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
                 </td>
               ) : null}
               <td className={td}>
-                <StatusDot status={job.status} disputed={job.disputed} />
+                <StatusWord status={job.status} disputed={job.disputed} />
               </td>
               <td className={td}>
                 <AdvanceCell job={job} />
@@ -158,7 +158,7 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
                 className="group block px-4 py-4 transition-colors duration-150 hover:bg-surface focus-visible:-outline-offset-2 sm:px-5"
               >
                 <span className="flex items-center justify-between gap-3">
-                  <StatusDot status={job.status} disputed={job.disputed} />
+                  <StatusWord status={job.status} disputed={job.disputed} />
                   <span className="flex items-center gap-1.5">
                     <Money a={job.price} className="text-[15px]" />
                     <ChevronRight aria-hidden strokeWidth={1.5} className="-mr-1 size-4 text-faint transition-colors duration-150 group-hover:text-ink" />

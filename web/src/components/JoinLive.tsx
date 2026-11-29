@@ -225,8 +225,7 @@ export function MerchantAddress() {
   if (got.state === "problem" || !got.data.payTo) {
     return (
       <div role="status" className="card rounded-card border border-line px-4 py-3.5">
-        <Micro className="flex items-center gap-2">
-          <span aria-hidden className="inline-block size-1.5 rounded-full border border-faint" />
+        <Micro>
           Waiting for the merchant address
         </Micro>
         <p className="t-small mt-2 text-muted">{missingWhy(got)} Do not add one from anywhere else.</p>

@@ -1,10 +1,8 @@
 import { cn } from "@/lib/utils";
 
-// Status is its own small system, separate from the brand yellow: a 6px dot and a word, and every
-// state reads differently at a glance. Waiting states are rings, states where something is happening
-// or has finished are filled: created a grey ring, funded a blue ring, in progress a blue dot,
-// delivered a green ring (waiting for the customer), accepted and repaid a green dot, written off and
-// disputed a red dot, ended (refunded, cancelled) a grey dot. The chip form adds the same hue at 12%.
+// Status is its own small system, separate from the brand yellow, and it is said in words, with no
+// coloured dots. In a row it is the word alone: red for written off and disputed, grey once a job has
+// ended. Where one status is what a card is about it is a tag: the word on a 12% tint of its hue.
 
 export type StatusTone = "open" | "funded" | "working" | "delivered" | "good" | "danger" | "ended";
 
@@ -35,37 +33,17 @@ export function advanceState(status: string): [string, StatusTone] {
   return ADVANCE[status] || [status, "ended"];
 }
 
-export function Dot({ tone, className }: { tone: StatusTone; className?: string }) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "inline-block size-1.5 shrink-0 rounded-full",
-        tone === "open" && "border border-faint",
-        tone === "funded" && "border border-info",
-        tone === "working" && "bg-info",
-        tone === "delivered" && "border border-good",
-        tone === "good" && "bg-good",
-        tone === "danger" && "bg-danger",
-        tone === "ended" && "bg-faint",
-        className,
-      )}
-    />
-  );
-}
-
-/** Dot and word, no fill: for table rows and lists. */
-export function StatusDot({ status, disputed, advance, className }: { status: string; disputed?: boolean; advance?: boolean; className?: string }) {
+/** The word alone: for table rows and lists. */
+export function StatusWord({ status, disputed, advance, className }: { status: string; disputed?: boolean; advance?: boolean; className?: string }) {
   const [word, tone] = advance ? advanceState(status) : jobState(status, disputed);
   return (
-    <span className={cn("inline-flex items-center gap-2 text-[13px] leading-5 whitespace-nowrap", tone === "danger" ? "text-danger" : "text-ink", className)}>
-      <Dot tone={tone} />
+    <span className={cn("inline-flex items-center text-[13px] leading-5 whitespace-nowrap", tone === "danger" ? "text-danger" : tone === "ended" ? "text-muted" : "text-ink", className)}>
       {word}
     </span>
   );
 }
 
-/** Pill with a 12% tint: for page headers and the one status a card is about. */
+/** Tag with a 12% tint: for page headers and the one status a card is about. */
 export function StatusChip({ status, disputed, advance, className }: { status: string; disputed?: boolean; advance?: boolean; className?: string }) {
   const [word, tone] = advance ? advanceState(status) : jobState(status, disputed);
   return <Chip tone={tone} className={className}>{word}</Chip>;
@@ -75,7 +53,7 @@ export function Chip({ tone, children, className }: { tone: StatusTone; children
   return (
     <span
       className={cn(
-        "inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium whitespace-nowrap",
+        "inline-flex h-6 items-center rounded-tag px-2 text-[12px] font-medium whitespace-nowrap",
         tone === "good" && "bg-good/12 text-good",
         tone === "danger" && "bg-danger/12 text-danger",
         tone === "open" && "bg-raised text-ink",
@@ -85,7 +63,6 @@ export function Chip({ tone, children, className }: { tone: StatusTone; children
         className,
       )}
     >
-      <Dot tone={tone} />
       {children}
     </span>
   );

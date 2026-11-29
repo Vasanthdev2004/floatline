@@ -383,17 +383,17 @@ export function Calculator() {
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-[13px] leading-5 text-muted">
                 <span className="flex items-center gap-2">
-                  <span className="size-2 rounded-full bg-accent" />
+                  <span className="size-2 rounded-[2px] bg-accent" />
                   <span className="tnum text-ink">{usdt(r.advance)}</span> advanced
                 </span>
                 {r.byRate > r.advance ? (
                   <span className="flex items-center gap-2">
-                    <span className="calc-held size-2 rounded-full" />
+                    <span className="calc-held size-2 rounded-[2px]" />
                     <span className="tnum text-ink">{usdt(Math.min(r.byRate, PRICE_CENTS) - r.advance)}</span> held back
                   </span>
                 ) : null}
                 <span className="flex items-center gap-2">
-                  <span className="size-2 rounded-full bg-raised-2 ring-1 ring-inset ring-line-strong" />
+                  <span className="size-2 rounded-[2px] bg-raised-2 ring-1 ring-inset ring-line-strong" />
                   <span className="tnum text-ink">{usdt(PRICE_CENTS - Math.max(r.advance, Math.min(r.byRate, PRICE_CENTS)))}</span> stays in escrow
                 </span>
               </div>
