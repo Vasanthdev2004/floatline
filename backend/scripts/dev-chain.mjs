@@ -67,10 +67,68 @@ const skip = async (seconds) => {
   await rpc('evm_mine');
 };
 
+// The jobs the demo runs, oldest first: history (some of it needs the clock moved past a review
+// period), then the live jobs. op and cust name accounts from main().
+const PLAN = [
+  { op: 'opA', cust: 'custA', price: '3', expense: '0.25', end: 'accepted' }, // tidewright: +5 points
+  { op: 'opA', cust: 'custB', price: '3', expense: '0.2', end: 'accepted' }, // tidewright: +5 again (new customer)
+  { op: 'opB', cust: 'custA', price: '4', budget: '1.5', expense: '0.15', end: 'accepted' },
+  { op: 'opC', cust: 'custA', price: '3', end: 'refunded' }, // quillbyte: written off, -15 points
+  { op: 'opB', cust: 'custB', price: '2.5', end: 'finalized' }, // settled without acceptance: no credit
+  { op: 'opD', cust: 'custC', price: '3', advance: false, end: 'accepted' }, // no advance: customer not eligible
+  { op: 'opC', cust: 'custB', price: '3', budget: '1', end: 'disputed-refund' },
+  { op: 'opA', cust: 'custA', price: '5', expense: '0.25', end: 'accepted' }, // same pair again: no new credit
+  { op: 'opD', cust: 'custA', price: '3', end: 'cancelled' },
+  // Live right now.
+  { op: 'opA', cust: 'custB', price: '4', expense: '0.1', end: 'delivered' },
+  { op: 'opB', cust: 'custA', price: '3', end: 'disputed' },
+  { op: 'opD', cust: 'custB', price: '3', expense: '0.2', end: 'started' },
+  { op: 'opB', cust: 'custB', price: '3.5', end: 'advanced' },
+  { op: 'opD', cust: 'custA', price: '2', advance: false, end: 'funded' },
+  { op: 'opC', cust: 'custC', price: '2.5', end: 'created' },
+];
+
+// The steps a job takes to reach its end state, in order.
+const WORK = ['create', 'fund', 'advance', 'start', 'expense', 'deliver'];
+const STEPS = {
+  created: ['create'],
+  cancelled: ['create', 'cancel'],
+  funded: ['create', 'fund'],
+  advanced: ['create', 'fund', 'advance'],
+  started: WORK.slice(0, 5),
+  delivered: WORK,
+  accepted: [...WORK, 'accept'],
+  finalized: [...WORK, 'finalize'],
+  refunded: [...WORK, 'refund'],
+  disputed: [...WORK, 'dispute'],
+  'disputed-refund': [...WORK, 'dispute', 'rule'],
+  'disputed-settle': [...WORK, 'dispute', 'rule'],
+};
+const stepsOf = (spec) => STEPS[spec.end].filter((s) => (s !== 'advance' || spec.advance !== false) && (s !== 'expense' || spec.expense));
+
+// How long before each step, in seconds, so a job page's timeline reads like real work: funded a few
+// minutes after it was posted, delivered an hour or so after work started, accepted later on. Fixed
+// per job (i), so a rerun gives the same chain.
+function pause(step, i) {
+  const spread = (base, range, k) => base + ((i * k) % range);
+  switch (step) {
+    case 'create': return spread(1500, 1500, 977); // jobs arrive some minutes apart
+    case 'fund': return spread(240, 300, 131);
+    case 'advance': return spread(45, 90, 53);
+    case 'start': return spread(120, 240, 71);
+    case 'expense': return spread(600, 1200, 97);
+    case 'deliver': return spread(2400, 3600, 389);
+    case 'finalize': return 3 * 86400 + 60; // the review period has to run out first
+    case 'rule': return spread(7200, 3600, 263);
+    default: return spread(900, 2700, 211); // accept, refund, dispute, cancel
+  }
+}
+
 async function main() {
-  // Start the chain in the past, so that after the demo moves the clock forward (a review period,
-  // and some time between jobs) every job is dated before now, the newest about an hour ago.
-  const genesis = Math.floor(Date.now() / 1000) - (3 * 86400 + 10 * 3600);
+  // Start the chain in the past by every pause the plan takes, so after the demo moves the clock
+  // forward every job is dated before now, the last step about an hour ago.
+  const planned = PLAN.reduce((t, spec, i) => t + stepsOf(spec).reduce((a, s) => a + pause(s, i), 0), 0);
+  const genesis = Math.floor(Date.now() / 1000) - planned - 3600;
   const anvil = spawn(findAnvil(), ['--port', String(ANVIL_PORT), '--silent', '--timestamp', String(genesis)], { stdio: 'ignore' });
   const stop = () => {
     anvil.kill();
@@ -108,61 +166,47 @@ async function main() {
   const hash = (label) => keccak256(toHex(`${label}-${n}`));
   const now = async () => Number((await pub.getBlock()).timestamp);
 
-  /// Run one job up to a stage: created, funded, advanced, started, delivered, accepted,
-  /// finalized, refunded, disputed, disputed-refund, cancelled.
-  async function job({ op, cust, price, budget = price, advance = true, expense = null, end }) {
-    await skip(1500 + ((n * 977) % 1500)); // jobs arrive some minutes apart
+  const who = { opA, opB, opC, opD, custA, custB, custC };
+
+  /// Run one job of the plan through its steps, the clock moved forward before each one.
+  async function job(spec, i) {
+    const op = who[spec.op];
+    const cust = who[spec.cust];
     const salt = toHex(++n, { size: 32 });
-    const id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'deriveJobId', args: [op, salt] });
-    const deadline = BigInt((await now()) + 2 * 86400);
-    await write(vault, 'createJob', [salt, cust, op, u(price), u(budget), hash('terms'), deadline], op);
-    if (end === 'created') return id;
-    if (end === 'cancelled') return write(vault, 'cancel', [id], op).then(() => id);
-    await write(usdt, 'approve', [vault.address, u(price)], cust);
-    await write(vault, 'fund', [id], cust);
-    if (end === 'funded') return id;
-    if (advance) await write(pool, 'requestAdvance', [id], op);
-    if (end === 'advanced') return id;
-    if (end === 'refunded-early') return write(vault, 'refund', [id], op).then(() => id);
-    await write(vault, 'startWork', [id], op);
-    if (expense) {
-      const pay = await write(usdt, 'transfer', [merchant, u(expense)], op);
-      await write(vault, 'recordExpense', [id, u(expense), keccak256(toHex(`${pay.transactionHash}-receipt`))], op);
-    }
-    if (end === 'started') return id;
-    await write(vault, 'submitDelivery', [id, hash('delivery')], op);
-    if (end === 'delivered') return id;
-    if (end === 'accepted') await write(vault, 'acceptDelivery', [id], cust);
-    if (end === 'finalized') {
-      await skip(3 * 86400 + 60);
-      await write(vault, 'finalizeDelivery', [id], op);
-    }
-    if (end === 'refunded') await write(vault, 'refund', [id], op);
-    if (end === 'disputed' || end === 'disputed-refund' || end === 'disputed-settle') {
-      await write(vault, 'dispute', [id], cust);
-      if (end === 'disputed-refund') await write(vault, 'resolveDispute', [id, true], admin);
-      if (end === 'disputed-settle') await write(vault, 'resolveDispute', [id, false], admin);
+    let id;
+    for (const step of stepsOf(spec)) {
+      await skip(pause(step, i));
+      switch (step) {
+        case 'create': {
+          id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'deriveJobId', args: [op, salt] });
+          const deadline = BigInt((await now()) + 2 * 86400);
+          await write(vault, 'createJob', [salt, cust, op, u(spec.price), u(spec.budget ?? spec.price), hash('terms'), deadline], op);
+          break;
+        }
+        case 'cancel': await write(vault, 'cancel', [id], op); break;
+        case 'fund':
+          await write(usdt, 'approve', [vault.address, u(spec.price)], cust);
+          await write(vault, 'fund', [id], cust);
+          break;
+        case 'advance': await write(pool, 'requestAdvance', [id], op); break;
+        case 'start': await write(vault, 'startWork', [id], op); break;
+        case 'expense': {
+          const pay = await write(usdt, 'transfer', [merchant, u(spec.expense)], op);
+          await write(vault, 'recordExpense', [id, u(spec.expense), keccak256(toHex(`${pay.transactionHash}-receipt`))], op);
+          break;
+        }
+        case 'deliver': await write(vault, 'submitDelivery', [id, hash('delivery')], op); break;
+        case 'accept': await write(vault, 'acceptDelivery', [id], cust); break;
+        case 'finalize': await write(vault, 'finalizeDelivery', [id], op); break;
+        case 'refund': await write(vault, 'refund', [id], op); break;
+        case 'dispute': await write(vault, 'dispute', [id], cust); break;
+        case 'rule': await write(vault, 'resolveDispute', [id, spec.end === 'disputed-refund'], admin); break;
+      }
     }
     return id;
   }
 
-  // History first (some of it needs the clock moved forward), then the live jobs.
-  await job({ op: opA, cust: custA, price: '3', expense: '0.25', end: 'accepted' }); // tidewright: +5 points
-  await job({ op: opA, cust: custB, price: '3', expense: '0.2', end: 'accepted' }); // tidewright: +5 again (new customer)
-  await job({ op: opB, cust: custA, price: '4', budget: '1.5', expense: '0.15', end: 'accepted' });
-  await job({ op: opC, cust: custA, price: '3', end: 'refunded' }); // quillbyte: written off, −15 points
-  await job({ op: opB, cust: custB, price: '2.5', end: 'finalized' }); // settled without acceptance: no credit
-  await job({ op: opD, cust: custC, price: '3', advance: false, end: 'accepted' }); // no advance: customer not eligible
-  await job({ op: opC, cust: custB, price: '3', budget: '1', end: 'disputed-refund' });
-  await job({ op: opA, cust: custA, price: '5', expense: '0.25', end: 'accepted' }); // same pair again: no new credit
-  await job({ op: opD, cust: custA, price: '3', end: 'cancelled' });
-  // Live right now.
-  await job({ op: opA, cust: custB, price: '4', expense: '0.1', end: 'delivered' });
-  await job({ op: opB, cust: custA, price: '3', end: 'disputed' });
-  await job({ op: opD, cust: custB, price: '3', expense: '0.2', end: 'started' });
-  await job({ op: opB, cust: custB, price: '3.5', end: 'advanced' });
-  await job({ op: opD, cust: custA, price: '2', advance: false, end: 'funded' });
-  await job({ op: opC, cust: custC, price: '2.5', end: 'created' });
+  for (const [i, spec] of PLAN.entries()) await job(spec, i);
   // A wallet with no Agent ID tries and fails; it must not appear anywhere.
   await write(vault, 'createJob', [toHex(999, { size: 32 }), custA, stranger, u('3'), u('3'), hash('terms'), BigInt((await now()) + 86400)], stranger).catch(() => {});
   await rpc('anvil_mine', ['0x5']);
