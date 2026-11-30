@@ -45,6 +45,7 @@ import {
 } from "@/lib/api";
 import { cn, jobPriceMorph } from "@/lib/utils";
 import { HashCheck } from "./DocText";
+import { advanceOn, deliverClock, duration } from "./WorkView";
 
 // One job, read from the API, set out as a receipt: the price and state, one sentence that says how
 // it ended (or what it waits for), a track of the steps it went through, the settlement receipt (the
@@ -161,7 +162,13 @@ function left(iso: string, now: number): string {
 
 /* ------------------------------------------------------------------ the job, read */
 
-type Ctx = { job: JobDetail; op: string; cust: string; ev: (name: string) => TimelineEvent | undefined; ruled: boolean };
+// `pool` is null until /api/pool has answered (it is read only when a job needs it); `reviewOver`:
+// a delivery's review cutoff has passed, so the customer can no longer dispute it; `now` is the
+// page's clock, 0 before the first tick.
+type Ctx = { job: JobDetail; op: string; cust: string; ev: (name: string) => TimelineEvent | undefined; ruled: boolean; pool: Pool | null; reviewOver: boolean; now: number };
+
+/** A posted job nobody claimed before its deadline: claimJob refuses it now, so it only waits to be withdrawn. */
+const unclaimedLate = (c: Ctx) => c.job.status === "Posted" && (c.job.claimable === false || !!deliverClock(c.job.deadline, c.now)?.passed);
 
 // Events that share a transaction are one step: a settlement or a refund is one transaction with several logs.
 type Step = { tx: string; txUrl: string; at: string; events: TimelineEvent[] };
@@ -325,11 +332,14 @@ function headline(st: Step, c: Ctx): ReactNode {
 function waitingFor(c: Ctx): string | null {
   const { status, disputed } = c.job;
   const adv = c.job.advance.status !== "None";
-  if (status === "Posted") return "Waiting for an Agent ID holder to claim it";
+  if (status === "Posted") return unclaimedLate(c) ? `Waiting for ${c.cust} or the team's Safe to withdraw it` : "Waiting for an Agent ID holder to claim it";
   if (status === "Created") return `Waiting for ${c.cust} to fund the job`;
   if (status === "Funded") return adv ? `Waiting for ${c.op} to start work` : `Waiting for ${c.op} to start work, with or without an advance`;
   if (status === "InProgress") return `Waiting for ${c.op} to deliver`;
-  if (status === "Delivered") return disputed ? "Waiting for the team's Safe to settle or refund" : `Waiting for ${c.cust} to accept or dispute`;
+  if (status === "Delivered") {
+    if (disputed) return "Waiting for the team's Safe to settle or refund";
+    return c.reviewOver ? `Waiting for ${c.op} to finalize or ${c.cust} to accept` : `Waiting for ${c.cust} to accept or dispute`;
+  }
   return null;
 }
 
@@ -408,7 +418,22 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
     }
     return { tone: "ended", icon: Ban, lead: "Cancelled.", body: "The job was never funded, so no USDT moved." };
   }
+  if (job.status === "Posted" && unclaimedLate(c)) {
+    return {
+      tone: "ended",
+      icon: Hourglass,
+      lead: "Unclaimed.",
+      body: (
+        <>
+          Nobody claimed it before its deadline, so it can no longer be claimed. {cust} or the team&apos;s Safe can withdraw it, and either way the full <Money a={job.price} /> goes
+          back to {cust}.
+        </>
+      ),
+    };
+  }
   if (job.status === "Posted") {
+    // the same rule as the work board: eligibility, budget and the pool's pause together
+    const advance = advanceOn(job, c.pool);
     return {
       tone: "live",
       icon: Hourglass,
@@ -416,7 +441,7 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
       body: (
         <>
           {cust} posted it with <Money a={job.price} /> already in escrow. Any other Agent ID holder can claim it and do the work.
-          {job.advanceEligibleCustomer === false ? " During the pilot no advance can be drawn on it: this customer is not approved for advances." : ""}
+          {advance ? ` ${advance.text}.` : ""}
         </>
       ),
     };
@@ -436,7 +461,14 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
     </>
   ) : null;
   if (job.status === "Delivered") {
-    return { tone: "live", icon: Hourglass, lead: "Delivered.", body: <>{cust} accepts or disputes next.{owed}</> };
+    const next = c.reviewOver ? (
+      <>
+        The review period is over: {op} can finalize, and {cust} can still accept.
+      </>
+    ) : (
+      <>{cust} accepts or disputes next.</>
+    );
+    return { tone: "live", icon: Hourglass, lead: "Delivered.", body: <>{next}{owed}</> };
   }
   if (job.status === "InProgress") {
     return { tone: "live", icon: Hourglass, lead: "In progress.", body: <>{op} delivers next.{owed}</> };
@@ -532,7 +564,9 @@ function trackOf(c: Ctx): TrackNode[] {
   // a posted job is in escrow from the start; its next step is a claim, not funding
   const funded = job.posted ? ev("JobClaimed") : ev("JobFunded");
   const fundLabel = job.posted ? "Claimed" : "Funded";
-  out.push(funded ? at(fundLabel, "done", funded.at) : { label: fundLabel, state: "now", note: job.posted ? "Any holder can claim" : "Customer to fund" });
+  out.push(
+    funded ? at(fundLabel, "done", funded.at) : { label: fundLabel, state: "now", note: job.posted ? (unclaimedLate(c) ? "Claims closed" : "Any holder can claim") : "Customer to fund" },
+  );
 
   const adv = ev("AdvanceIssued");
   if (adv) out.push(at("Advanced", "done", adv.at));
@@ -564,7 +598,7 @@ function trackOf(c: Ctx): TrackNode[] {
     out.push({ label: "Ruling", state: "now", note: "Safe to decide" });
     return oneNow(out, true);
   }
-  out.push(job.status === "Delivered" ? { label: "Accepted", state: "now", note: "In review" } : { label: "Accepted", state: "next" });
+  out.push(job.status === "Delivered" ? { label: "Accepted", state: "now", note: c.reviewOver ? "Review over" : "In review" } : { label: "Accepted", state: "next" });
   out.push({ label: "Settled", state: "next" });
   return oneNow(out, OPEN.has(job.status));
 }
@@ -649,23 +683,98 @@ function Track({ nodes }: { nodes: TrackNode[] }) {
 /* ------------------------------------------------------------------ notices */
 
 // The outcome line above says what happened; a notice adds only what that sentence leaves out.
-function Notice({ label, children }: { label: string; children: ReactNode }) {
+// `aside` sits beside the label: a chip when the notice is urgent.
+function Notice({ label, aside, children }: { label: string; aside?: ReactNode; children: ReactNode }) {
   const id = useId();
   return (
     <section aria-labelledby={id}>
       <Panel className="p-5 sm:p-6">
-        <h2 id={id} className="text-[15px] font-medium leading-6 text-ink">
-          {label}
-        </h2>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <h2 id={id} className="text-[15px] font-medium leading-6 text-ink">
+            {label}
+          </h2>
+          {aside}
+        </div>
         <div className="t-body mt-2 max-w-[640px] text-muted">{children}</div>
       </Panel>
     </section>
   );
 }
 
-function noticeOf(c: Ctx, reviewEnd: Date | null, now: number): ReactNode {
+const strong = "font-medium text-ink";
+
+/** "3 days", "36 hours": JobVault's review period, as the API reads it. */
+function period(secs: number): string {
+  if (secs % 86400 === 0) return secs === 86400 ? "1 day" : `${secs / 86400} days`;
+  const h = Math.round(secs / 3600);
+  return h === 1 ? "1 hour" : `${h} hours`;
+}
+
+// The deadline is one clock for a job that is not delivered yet. In JobVault it is the last moment
+// to claim a posted job (claimJob) and to draw an advance (FloatPool), and from it the customer or
+// the team's Safe can refund undelivered work (refund). Claiming does not move it. Work can still be
+// delivered after it until someone refunds, and a delivered job can no longer be refunded by them.
+function DeliverNotice({ c }: { c: Ctx }) {
+  const { job } = c;
+  const clock = deliverClock(job.deadline, c.now);
+  const due = when(job.deadline);
+  const chip = clock?.passed ? <Chip tone="danger">Past the deadline</Chip> : clock?.short ? <Chip tone="danger">Short on time</Chip> : null;
+  const refund = `${c.cust} or the team's Safe can refund the full price to ${c.cust}, and any advance is written off`;
+  if (job.status === "Posted") {
+    // past the deadline the outcome line already says it can only be withdrawn
+    if (unclaimedLate(c)) return null;
+    return (
+      <Notice label="Time to deliver" aside={chip}>
+        <p>
+          {clock ? (
+            <>
+              <span className={strong}>{clock.left}</span> to claim and deliver before a refund is possible.
+            </>
+          ) : (
+            `Claim and deliver before ${due}: after that a refund is possible.`
+          )}{" "}
+          Claiming does not restart the clock: a late claim gets only the time that is left.
+        </p>
+        <p className="mt-2">
+          At the deadline, {due}, claims close. From then on, until the work is delivered, {refund}. An advance can only be drawn before the deadline, and before work starts.
+        </p>
+      </Notice>
+    );
+  }
+  if (clock?.passed) {
+    return (
+      <Notice label="Time to deliver" aside={chip}>
+        <p>
+          The deadline passed on {due} and the work is not delivered, so a refund is possible now: {refund}. Until someone refunds, {c.op} can still deliver, and once it is delivered {c.cust} can no longer refund it.
+        </p>
+      </Notice>
+    );
+  }
+  const canDraw = job.status === "Funded" && job.advance.status === "None";
+  return (
+    <Notice label="Time to deliver" aside={chip}>
+      <p>
+        {clock ? (
+          <>
+            <span className={strong}>{clock.left}</span> left to deliver before a refund is possible.
+          </>
+        ) : (
+          `Deliver before ${due}: after that a refund is possible.`
+        )}
+        {job.posted ? " Claiming did not restart the clock: it runs to the deadline the customer set when posting." : ""}
+        {canDraw ? " An advance can only be drawn before then, and before work starts." : ""}
+      </p>
+      <p className="mt-2">
+        At the deadline, {due}, if the work is not delivered yet, {refund}. Until someone refunds, {c.op} can still deliver, and once it is delivered {c.cust} can no longer refund it.
+      </p>
+    </Notice>
+  );
+}
+
+function noticeOf(c: Ctx, reviewEnd: Date | null, reviewSecs: number | null): ReactNode {
   const { job, ev } = c;
   const adv = advOf(job);
+  if (job.status === "Posted" || job.status === "Funded" || job.status === "InProgress") return <DeliverNotice c={c} />;
   if (job.status === "Refunded") {
     const off = ev("AdvanceWrittenOff");
     const lost = job.advance.status === "WrittenOff";
@@ -698,14 +807,23 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, now: number): ReactNode {
     );
   }
   if (job.status === "Delivered") {
-    const endText = reviewEnd ? when(reviewEnd.toISOString()) : "";
-    const over = reviewEnd && now > 0 && reviewEnd.getTime() < now;
+    // JobVault: dispute() only before deliveredAt + REVIEW_PERIOD, finalizeDelivery() from that moment
+    // on, acceptDelivery() at any time until the job settles. Only an acceptance is credited.
+    const cutoff = reviewEnd ? when(reviewEnd.toISOString()) : "";
+    const length = reviewSecs ? period(reviewSecs) : "";
+    const remaining = reviewEnd && c.now > 0 ? reviewEnd.getTime() - c.now : null;
+    const finalize = adv ? "the same settlement, with the pool repaid first, but not credited" : "and take the full price from escrow";
     return (
-      <Notice label="In review">
+      <Notice label={c.reviewOver ? "Review period over" : "In review"}>
         <p>
-          {over
-            ? `The review period ended on ${endText} with no dispute. ${c.cust} can still accept; ${c.op} can now finalize, without credit.`
-            : `${c.cust} has until ${endText || "3 days after delivery"} to accept or dispute. Only an acceptance counts toward ${c.op}'s credit.`}
+          Review cutoff: <span className={cn(strong, "whitespace-nowrap")}>{cutoff || "3 days after delivery"}</span>
+          {cutoff && length ? `, ${length} after delivery` : ""}
+          {c.reviewOver ? ", passed with no dispute." : remaining !== null ? ` (${duration(remaining)} from now).` : "."}
+        </p>
+        <p className="mt-2">
+          {c.reviewOver
+            ? `${c.cust} can no longer dispute. ${c.op} can finalize now${adv ? `: ${finalize}` : ` ${finalize}`}. Until someone settles, ${c.cust} can still accept${adv ? `, and only an acceptance can count toward ${c.op}'s credit` : ""}.`
+            : `Until then ${c.cust} can accept or dispute. At the cutoff ${c.cust} can no longer dispute, and ${c.op} can finalize the job${adv ? `: ${finalize}` : ` ${finalize}`}. ${c.cust} can still accept after the cutoff, until the job is settled${adv ? `, and only an acceptance can count toward ${c.op}'s credit` : ""}.`}
         </p>
       </Notice>
     );
@@ -1251,9 +1369,10 @@ function Facts({ c, now, reviewEnd, startBps }: { c: Ctx; now: number; reviewEnd
   const expenses = job.timeline.filter((e) => e.event === "ExpenseRecorded");
   const delivered = ev("DeliverySubmitted");
   const ended = job.status === "Accepted" ? "Settlement tx" : job.status === "Refunded" ? "Refund tx" : job.status === "Cancelled" ? "Cancel tx" : "Ended tx";
-  // the deadline only governs a job until it is delivered; after that the review period does
-  const counting = ["Posted", "Created", "Funded", "InProgress"].includes(job.status) ? left(job.deadline, now) : "";
-  const reviewing = job.status === "Delivered" && !job.disputed && reviewEnd ? `Review ends ${when(reviewEnd.toISOString())}` : "";
+  // the deadline only governs a job until it is delivered; after that the review cutoff does
+  const delivering = job.status === "Posted" || job.status === "Funded" || job.status === "InProgress";
+  const clock = delivering ? deliverClock(job.deadline, now) : null;
+  const reviewing = job.status === "Delivered" && !job.disputed;
   return (
     <aside aria-labelledby="facts-h">
       <Panel className="px-5 pb-2 pt-5 sm:px-6 sm:pt-6">
@@ -1294,10 +1413,29 @@ function Facts({ c, now, reviewEnd, startBps }: { c: Ctx; now: number; reviewEnd
               </p>
             </Fact>
           ) : null}
-          <Fact wide label="Deadline">
-            <p className="t-body text-ink">{when(job.deadline)}</p>
-            {counting || reviewing ? <p className="t-small text-faint">{counting || reviewing}</p> : null}
-          </Fact>
+          {delivering ? (
+            <Fact wide label="Time to deliver">
+              <p className="t-body flex flex-wrap items-center gap-x-3 gap-y-1 text-ink">
+                {clock ? (clock.passed ? "Past the deadline" : clock.left) : when(job.deadline)}
+                {clock?.short && !clock.passed ? <Chip tone="danger">Short on time</Chip> : null}
+              </p>
+              <p className="t-small text-faint">
+                {job.status === "Posted" && clock?.passed ? "Claims closed" : clock?.passed ? "Refund possible since" : "Refund possible from"} {when(job.deadline)}
+              </p>
+            </Fact>
+          ) : reviewing ? (
+            <Fact wide label="Review cutoff">
+              <p className="t-body text-ink">{reviewEnd ? when(reviewEnd.toISOString()) : "3 days after delivery"}</p>
+              {reviewEnd && now > 0 ? (
+                <p className="t-small text-faint">{c.reviewOver ? "Disputes closed; the operator can finalize" : `${left(reviewEnd.toISOString(), now)} to dispute`}</p>
+              ) : null}
+            </Fact>
+          ) : (
+            <Fact wide label="Deadline">
+              <p className="t-body text-ink">{when(job.deadline)}</p>
+              {job.status === "Created" && now > 0 ? <p className="t-small text-faint">{left(job.deadline, now) === "Passed" ? "Passed before funding" : `${left(job.deadline, now)} to fund`}</p> : null}
+            </Fact>
+          )}
           <Fact row label="Terms hash">
             <Hash value={job.termsHash} label="terms hash" />
           </Fact>
@@ -1482,10 +1620,12 @@ export function JobView() {
   const want = got && got.state === "ok" && OPEN.has(got.data.status) ? 15000 : undefined;
   if (want !== every) setEvery(want);
   // the review period is a JobVault setting, needed while a delivery is in review; the starting
-  // rate is a FloatPool setting, needed to say whether an advance drew on earned terms
+  // rate is a FloatPool setting, needed to say whether an advance drew on earned terms; a posted
+  // job needs the pool's pause and smallest advance to say whether an advance is possible on it
   const inReview = !!got && got.state === "ok" && got.data.status === "Delivered" && !got.data.disputed;
   const hasAdvance = !!got && got.state === "ok" && "principal" in got.data.advance;
-  const poolGot = useApi<Pool>(inReview || hasAdvance ? "/api/pool" : null);
+  const isPosted = !!got && got.state === "ok" && got.data.status === "Posted";
+  const poolGot = useApi<Pool>(inReview || hasAdvance || isPosted ? "/api/pool" : null);
 
   if (id === null || (valid && (!got || got.state === "loading"))) return <Loading id={id} />;
 
@@ -1526,13 +1666,16 @@ export function JobView() {
 
   const job = (got as { state: "ok"; data: JobDetail }).data;
   const ev = (name: string) => job.timeline.find((e) => e.event === name);
-  const c: Ctx = { job, op: job.operator ? nameOf(job.operator) : "whoever claims it", cust: nameOf(job.customer), ev, ruled: !!ev("DisputeResolved") };
 
-  const secs = poolGot && poolGot.state === "ok" ? poolGot.data.jobVault.reviewPeriodSeconds : null;
-  const startBps = poolGot && poolGot.state === "ok" ? poolGot.data.floatPool.perId.startingRateBps : null;
+  const pool = poolGot && poolGot.state === "ok" ? poolGot.data : null;
+  const secs = pool ? pool.jobVault.reviewPeriodSeconds : null;
+  const startBps = pool ? pool.floatPool.perId.startingRateBps : null;
+  // the review cutoff: JobVault's deliveredAt + REVIEW_PERIOD, the first second a dispute is refused
   const end = secs && job.deliveredAt ? new Date(Date.parse(job.deliveredAt) + secs * 1000) : null;
   const reviewEnd = end && !Number.isNaN(end.getTime()) ? end : null;
-  const notice = noticeOf(c, reviewEnd, now);
+  const reviewOver = !!reviewEnd && now > 0 && reviewEnd.getTime() <= now;
+  const c: Ctx = { job, op: job.operator ? nameOf(job.operator) : "whoever claims it", cust: nameOf(job.customer), ev, ruled: !!ev("DisputeResolved"), pool, reviewOver, now };
+  const notice = noticeOf(c, reviewEnd, secs);
 
   return (
     <>

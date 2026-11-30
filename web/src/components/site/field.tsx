@@ -3,8 +3,9 @@
 import { ArrowRight, Check } from "lucide-react";
 import { Button, Money, Section, SplitHeader, TwoTone } from "@/components/ds";
 import { HashCheck } from "@/components/DocText";
-import { left, MoneyBar, TimeLeft, Who } from "@/components/ReportParts";
-import type { JobsList, Problem, ReportRow, Reports } from "@/lib/api";
+import { MoneyBar, TimeLeft, Who } from "@/components/ReportParts";
+import { advanceOn, deliverClock } from "@/components/WorkView";
+import type { JobsList, Pool, Problem, ReportRow, Reports } from "@/lib/api";
 import { useApi, useDocument, useNow } from "@/lib/api";
 
 // The work itself, on the home page: the latest Field report beside the jobs open to claim now.
@@ -80,11 +81,14 @@ function Example({ why }: { why: string }) {
 export function Field() {
   const reports = useApi<Reports>("/api/reports?limit=20", 30000);
   const posted = useApi<JobsList>("/api/jobs?status=posted&limit=50", 30000);
+  // an advance is possible only while the pool lends and the budget reaches its smallest advance
+  const poolGot = useApi<Pool>("/api/pool", 60000);
+  const pool = poolGot?.state === "ok" ? poolGot.data : null;
   const now = useNow(30000);
   const rows = reports?.state === "ok" ? reports.data.reports : [];
   // A settled report shows the whole path, pool first; otherwise the newest delivered one.
   const latest = rows.find((r) => r.status === "Accepted" && r.settlement) ?? rows[0] ?? null;
-  const open = posted?.state === "ok" ? posted.data.jobs.filter((j) => j.claimable !== false) : [];
+  const open = posted?.state === "ok" ? posted.data.jobs.filter((j) => j.claimable !== false && !deliverClock(j.deadline, now)?.passed) : [];
   const problem = reports?.state === "problem" ? reports.problem : posted?.state === "problem" ? posted.problem : null;
   const why = (problem && WAIT[problem]) || "No report has been published yet. The first one shows here.";
 
@@ -105,23 +109,27 @@ export function Field() {
           </div>
           {open.length ? (
             <ul className="divide-y divide-line">
-              {open.slice(0, 3).map((j) => (
-                <li key={j.jobId} className="py-4">
-                  <a href={`/job/?id=${j.jobId}`} className="group block">
-                    <span className="flex items-baseline justify-between gap-4">
-                      <span className="t-body min-w-0 truncate text-ink underline decoration-transparent underline-offset-4 transition-colors duration-150 group-hover:decoration-line-strong">
-                        {j.brief?.title || j.title || "Untitled job"}
+              {open.slice(0, 3).map((j) => {
+                const clock = deliverClock(j.deadline, now);
+                return (
+                  <li key={j.jobId} className="py-4">
+                    <a href={`/job/?id=${j.jobId}`} className="group block">
+                      <span className="flex items-baseline justify-between gap-4">
+                        <span className="t-body min-w-0 truncate text-ink underline decoration-transparent underline-offset-4 transition-colors duration-150 group-hover:decoration-line-strong">
+                          {j.brief?.title || j.title || "Untitled job"}
+                        </span>
+                        <Money a={j.price} className="shrink-0" />
                       </span>
-                      <Money a={j.price} className="shrink-0" />
-                    </span>
-                    <TimeLeft from={j.createdAt} to={j.deadline} now={now} className="mt-2.5" />
-                    <span className="t-small mt-1.5 block text-faint">
-                      {left(j.deadline, now) || "Deadline passed"}
-                      {j.advanceEligibleCustomer ? " · advance possible" : ""}
-                    </span>
-                  </a>
-                </li>
-              ))}
+                      <TimeLeft from={j.createdAt} to={j.deadline} now={now} className="mt-2.5" />
+                      <span className="t-small mt-1.5 block text-faint">
+                        {clock?.short ? <span className="text-danger">Short on time: </span> : null}
+                        {clock ? `${clock.left} to deliver before a refund is possible` : " "}
+                        {advanceOn(j, pool)?.possible ? " · advance possible" : ""}
+                      </span>
+                    </a>
+                  </li>
+                );
+              })}
             </ul>
           ) : (
             <p className="t-small py-5 text-muted">{posted?.state === "ok" ? "Nothing is open right now. Posted jobs show here until someone claims them." : "Posted jobs show here with their price and time left, until someone claims them."}</p>
