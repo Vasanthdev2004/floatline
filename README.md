@@ -56,6 +56,8 @@ contracts/
   src/AgentIdGate.sol   identity check shared by both contracts
   src/JobVault.sol      escrow, job states, settlement
   src/FloatPool.sol     team pool, advances, credit per Agent ID
+  src/interfaces/IFloatlineCredit.sol  read-only credit views, for other contracts
+  examples/             CreditGatedList.sol, an example contract that reads credit
   script/Deploy.s.sol   deploys both, paused, Safe as admin
   test/                 unit, fuzz, invariant, deploy-runbook and BSC fork tests
 skills/floatline/
@@ -75,8 +77,14 @@ web/
                         credit, pool, join
   src/components/       the pages' views and the shared design system
   scripts/              sync-docs.mjs, serve-out.mjs, stub-api.mjs
+docs/
+  INTEGRATE.md          how another app reads an Agent ID's Floatline credit
+  examples/             the TypeScript example from INTEGRATE.md and its local-chain check
+  DEMO-SCRIPT.md        the walkthrough for the submission video
 PERMISSIONS.md          who controls what, and what nobody controls
 DISPUTE-POLICY.md       how a disputed delivery is decided
+PROVEN.md               the commands that were run, with exit codes and counts
+SECURITY.md             scope, trust assumptions, known limits, static analysis, reporting
 ```
 
 ## Build and test
@@ -170,6 +178,15 @@ npm run build     # static export in web/out
 ```
 
 To see it with data, run `npm run demo` in `backend/` first. See [web/README.md](web/README.md).
+
+## Evidence
+
+- [PROVEN.md](PROVEN.md): what was run, with exit codes, test counts, coverage and Slither
+  results, failures included.
+- [SECURITY.md](SECURITY.md): scope, trust assumptions, known limits and how to report a
+  problem. The contracts are not audited.
+- [docs/INTEGRATE.md](docs/INTEGRATE.md): how another app reads an Agent ID's credit, in
+  Solidity and in TypeScript.
 
 ## Who controls what
 
