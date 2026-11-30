@@ -1266,8 +1266,10 @@ IDs, not proof of independent work.
 
 **A12.** "Money moves only in the payer's transaction" applies to the early release only. State
 the signer of every exit: release (customer), accept (customer), finalize after 3 silent days
-(operator), dispute rulings (Safe), refund (operator any time; customer or Safe after the deadline
-if undelivered), cancel of a never-funded job (the customer, the operator who created it, or the Safe; no money
+(operator), dispute rulings (Safe, never on a job where the Safe is the customer or the operator,
+A17), refund (operator any time; customer or Safe after the deadline if undelivered; the customer
+also for an idle claimed posted job, A15: still Funded, nothing released, at least
+`CLAIM_START_GRACE` = 1 hour after the claim), cancel of a never-funded job (the customer, the operator who created it, or the Safe; no money
 is involved), cancelPosted (the customer before a claim; the customer or the Safe after the
 deadline for an unclaimed post; the full price goes back to the customer). "The Safe never receives tokens" holds unless the Safe is itself a job party.
 
@@ -1277,8 +1279,46 @@ rules. DISPUTE-POLICY.md and SECURITY.md say so.
 
 **A14.** The honesty text says "Floatline charges no protocol fee; each user pays BSC network
 gas" instead of "no fees". A job has at most 6 successful negotiation transactions (3 asks, 3
-answers). The job timeline is drawn from events, so a release after `startWork` shows in its
+answers). The negotiation moves are ask (`requestAdvance`, operator), decline and release
+(customer) and withdraw (`withdrawAsk`, operator, A16). An ask is closed by exactly one of
+decline, release, withdraw, replacement by a new ask, delivery, refund or the deadline. Only
+decline, release and withdraw are transactions that answer it, and each sets `openAsk` to 0, so an ask gets at most
+one successful answer and the bound holds (past the deadline a lapsed ask can still be declined
+or withdrawn while the job is Funded or InProgress; that only clears it). The job timeline is drawn from events, so a release after `startWork` shows in its
 real place.
+
+### Freeze review (30 Nov)
+
+**A15. Idle claim refund.** `CLAIM_START_GRACE = 1 hours`; `claimJob` records
+`claimedAt[jobId]` (a separate mapping; the `Job` struct and the `getJob` tuple are unchanged).
+`refund` also accepts the customer when the job is posted, still `Funded` (no `startWork`),
+`released == 0` and `block.timestamp >= claimedAt + CLAIM_START_GRACE`. It pays the full price to
+the customer, frees the operator's claim slot (`activeClaims - 1`), writes nothing off (nothing
+was released), works while paused and never reads the registry. Inside the grace the customer
+gets `NotAuthorized`. After `startWork`, or after a release, only the usual rules apply (the
+customer waits for the deadline). This stops a claim left idle from locking the escrow until the
+deadline. It does not stop an operator that calls `startWork` at once, so the skill and the site
+should tell posting customers to choose short deadlines and to dispute junk deliveries within 3
+days.
+
+**A16. The operator withdraws its open ask.** `withdrawAsk(bytes32 jobId, uint8 askNo)`: caller
+is the job's operator (`NotAuthorized`), job `Funded` or `InProgress` (`InvalidStatus`), an open
+ask (`NoOpenAsk`), `askNo` the current one (`StaleAsk`). Effect: `openAsk = 0`; the ask still
+counts toward `MAX_ASKS`. No pause, deadline or registry check, like `declineAdvance`. Event
+`AdvanceWithdrawn(bytes32 indexed jobId, uint256 indexed operatorId, uint8 askNo, uint256 amount)`.
+`releasable` then reports `releaseBlocker` 8, as after a decline. An operator whose plans change
+can take back an ask instead of leaving it open for a release in the last second before the
+deadline.
+
+**A17. The Safe cannot rule its own dispute.** `resolveDispute` reverts `NotAuthorized` when
+`msg.sender` is the job's customer or operator. Such a dispute ends by the customer's accept, the
+operator's refund, or a ruling by a later admin that is not a party.
+
+**A18. NatSpec states the real check order.** `createJob`: `EnforcedPause`; then a caller that
+is not the named operator gets `NotAuthorized` before the registry is read; then a caller with no
+Agent ID gets `AgentIdRequired(caller)`. `claimJob`: `EnforcedPause`; then
+`AgentIdRequired(caller)` before the job is read. `claimJob` no longer says the claim limit stops
+anyone sitting on the queue; it points to A15.
 
 ### Tests (added to section 15)
 
@@ -1300,3 +1340,17 @@ real place.
 - `requestAdvance` while paused reverts `EnforcedPause` first.
 - The `AdvanceReleased` event's cap equals the cap before the release (1.50 on a fresh 3.00 job,
   not the post-release headroom).
+- A15 (`Freeze.t.sol`): the customer's refund of a claimed posted job reverts at claim + 1 hour
+  − 1s and passes at claim + 1 hour, paying the full price with no write-off; it reverts after
+  `startWork` until the deadline, and after a release until the deadline; the claim slot is
+  freed and the claimer can claim again; only the customer; paused and with the registry down;
+  `balanceOf(vault) == totalEscrowed` throughout. The invariant model expects the customer's
+  refund to pass on an idle claim.
+- A16: withdraw, then release and decline revert `NoOpenAsk` and `releaseBlocker` is 8; a stale
+  `askNo` reverts `StaleAsk`; the customer, the Safe or a stranger gets `NotAuthorized`; it works
+  paused, after the deadline and with the registry down; three withdrawn asks use up `MAX_ASKS`.
+- A17: the Safe as customer or as operator gets `NotAuthorized` from `resolveDispute`; a new
+  admin that is not a party can rule.
+- A18: `createJob` by a non-holder naming another operator reverts `NotAuthorized`, also with the
+  registry down; while paused, `createJob` and `claimJob` revert `EnforcedPause` before any
+  other check.

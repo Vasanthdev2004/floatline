@@ -948,6 +948,9 @@ contract JobVaultHandler is Test {
             data = abi.encodeCall(JobVault.refund, (id));
         } else if (kind == REFUND_CUST || kind == REFUND_SAFE) {
             (caller, expected, money) = (kind == REFUND_CUST ? j.customer : SAFE, late && working, BACK);
+            // A15: the customer may also refund an idle claim (posted, still Funded, nothing
+            // released) once CLAIM_START_GRACE has passed since the claim.
+            if (kind == REFUND_CUST && s == JobVault.JobStatus.Funded && _idleClaim(id)) expected = true;
             data = abi.encodeCall(JobVault.refund, (id));
         } else if (kind <= CANCEL_SAFE) {
             caller = kind == CANCEL_CUST ? j.customer : (kind == CANCEL_OP ? _sender(j.operator) : SAFE);
@@ -959,6 +962,14 @@ contract JobVaultHandler is Test {
             money = BACK;
             data = abi.encodeCall(JobVault.cancelPosted, (id));
         }
+    }
+
+    /// A posted job with nothing released whose claim is at least CLAIM_START_GRACE old (the
+    /// caller checks that it is still Funded).
+    function _idleClaim(bytes32 id) internal view returns (bool) {
+        if (!vault.posted(id)) return false;
+        (, uint128 rel,) = vault.advances(id);
+        return rel == 0 && block.timestamp >= uint256(vault.claimedAt(id)) + vault.CLAIM_START_GRACE();
     }
 
     function _rec(uint256 op, uint256 cu) internal view returns (Rec memory r) {

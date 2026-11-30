@@ -8,8 +8,8 @@ import {IAgentIdRegistry} from "./interfaces.sol";
 ///         keccak256 of the raw handle, which is also the registry's ERC-721 token ID.
 /// @dev The live registry is read only where NEW risk is taken on (JobVault.createJob,
 ///      JobVault.fund, JobVault.postJob, JobVault.claimJob, JobVault.requestAdvance and
-///      JobVault.releaseAdvance). Settlement, refunds, disputes and declines never read it, so
-///      a registry outage cannot trap funds.
+///      JobVault.releaseAdvance). Settlement, refunds, disputes, declines and withdrawn asks never
+///      read it, so a registry outage cannot trap funds.
 abstract contract AgentIdGate {
     IAgentIdRegistry public immutable registry;
 

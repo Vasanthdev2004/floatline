@@ -24,7 +24,7 @@ import {IERC20Decimals} from "./interfaces.sol";
 ///      customer, who then funds it; or the customer posts it already funded and any other
 ///      Agent ID holder claims it. A delivery opens a review window in which the customer
 ///      accepts or disputes. The pause blocks only new risk (new jobs, funding, claims, asks and
-///      releases): every exit and every decline stays open. Credit is kept per Agent ID with
+///      releases): every exit, every decline and every withdrawn ask stays open. Credit is kept per Agent ID with
 ///      the formulas below, so a write-off follows the Agent ID, not the wallet.
 contract JobVault is AgentIdGate, ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -91,6 +91,9 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     uint256 public constant REVIEW_PERIOD = 3 days;
     uint256 public constant ADMIN_TRANSFER_DELAY = 2 days;
     uint256 public constant MAX_ACTIVE_CLAIMS = 1;  // claimed, unfinished posted jobs per Agent ID
+    // After this long from the claim, the customer may refund a claimed posted job that the
+    // operator never started (no startWork) and drew nothing on (no release).
+    uint256 public constant CLAIM_START_GRACE = 1 hours;
     // The fifth word of a posted job's ID preimage, so it can never equal a created job's ID.
     bytes32 private constant POSTED_TAG = keccak256("floatline.posted-job");
 
@@ -108,7 +111,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     uint256 public constant MIN_ADVANCE = 0.1e18;          // smallest ask, suggestion or release
     uint256 public constant MIN_CREDIT_PRINCIPAL = 1e18;   // smaller releases get no credit and no penalty
     uint32 public constant PAIR_CREDIT_CAP = 1;            // credits per operator-customer pair, lifetime
-    uint8 public constant MAX_ASKS = 3;                    // asks per job, replacements included
+    uint8 public constant MAX_ASKS = 3;                    // asks per job, replacements and withdrawn asks included
     uint16 public constant MIN_RELEASE_BPS = 2500;         // a partial release is at least 25% of the ask
     uint32 public constant MAX_CREDITS_GRANTED = 3;        // credits one customer ID can grant, lifetime
 
@@ -131,6 +134,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     mapping(uint256 => uint256) public settledJobs;   // operator Agent ID -> settled job count
     mapping(bytes32 => bool) public posted;           // posted by the customer for anyone to claim
     mapping(uint256 => uint256) public activeClaims;  // operator Agent ID -> claimed posted jobs still live
+    mapping(bytes32 => uint64) public claimedAt;      // posted job -> claim time; 0 = unclaimed, or a created job
 
     mapping(bytes32 => Advance) public advances;      // getter: (openAsk, released, asks)
 
@@ -163,6 +167,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     event DisputeResolved(bytes32 indexed jobId, bool refunded);
     event AdvanceRequested(bytes32 indexed jobId, uint256 indexed operatorId, uint8 askNo, uint256 amount, uint256 cap, uint16 rateBps, bytes32 noteHash);
     event AdvanceDeclined(bytes32 indexed jobId, uint256 indexed customerId, uint8 askNo, uint256 asked, uint256 suggested, bytes32 noteHash);
+    event AdvanceWithdrawn(bytes32 indexed jobId, uint256 indexed operatorId, uint8 askNo, uint256 amount);
     event AdvanceReleased(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, uint8 askNo, uint256 amount, uint256 cap, uint16 rateBps, bytes32 noteHash);
     event AdvanceSettled(bytes32 indexed jobId, uint256 indexed operatorId, uint256 amount);
     event AdvanceWrittenOff(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, uint256 amount, bool penalty);
@@ -234,7 +239,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     // ─────────────────────────────────────────────────────────────────────
 
     /// @notice Emergency stop for new risk: createJob, fund, postJob, claimJob, requestAdvance
-    ///         and releaseAdvance. Every exit and every decline stays open.
+    ///         and releaseAdvance. Every exit, every decline and withdrawAsk stay open.
     /// @dev Unpausing needs the job cap set, so a half-configured vault cannot take money.
     function setPaused(bool value) external onlyAdmin {
         if (!value && maxJobPayment == 0) revert CapNotSet();
@@ -281,8 +286,11 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
 
     /// @notice The operator registers a job for a named customer. Both must hold Agent IDs,
     ///         and they must be different IDs.
-    /// @dev The check order is part of the spec: a caller with no Agent ID gets
-    ///      AgentIdRequired(caller) before any argument is looked at.
+    /// @dev Check order: the pause (EnforcedPause); then a caller that is not the named
+    ///      `operator` gets NotAuthorized before the registry is read, whether or not it holds an
+    ///      Agent ID; then a caller with no Agent ID gets AgentIdRequired(caller); then the
+    ///      customer (ZeroAddress, AgentIdRequired(customer)), SameAgentId, the terms and
+    ///      JobExists.
     function createJob(
         bytes32 jobSalt,
         address customer,
@@ -390,8 +398,11 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     /// @notice Any Agent ID holder other than the customer takes a posted job. From here it is
     ///         a funded job like any other. The caller passes the terms hash it checked, so it
     ///         can only claim the terms it read. One Agent ID holds at most MAX_ACTIVE_CLAIMS
-    ///         claimed jobs that have not ended, so nobody can sit on the whole queue.
-    /// @dev A caller with no Agent ID gets AgentIdRequired(caller) before anything else.
+    ///         claimed jobs that have not ended. If the operator does not call startWork and
+    ///         nothing is released, the customer may refund the job CLAIM_START_GRACE after the
+    ///         claim (see refund).
+    /// @dev Check order: the pause (EnforcedPause); then a caller with no Agent ID gets
+    ///      AgentIdRequired(caller) before the job is looked at.
     function claimJob(bytes32 jobId, bytes32 termsHash) external {
         if (paused) revert EnforcedPause();
         uint256 operatorId = _requireAgentId(msg.sender);
@@ -407,6 +418,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         if (activeClaims[operatorId] >= MAX_ACTIVE_CLAIMS) revert ClaimLimit();
 
         activeClaims[operatorId] += 1;
+        claimedAt[jobId] = uint64(block.timestamp);
         j.operator = msg.sender;
         j.operatorId = operatorId;
         j.status = JobStatus.Funded;
@@ -466,7 +478,8 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     // Early release: ask, decline, release
     //
     //   The asking window is: job Funded or InProgress, and now < deadline. Only the operator
-    //   asks; only the customer declines or releases, and only against the current ask number.
+    //   asks or withdraws its ask; only the customer declines or releases. Every answer and
+    //   every withdrawal names the current ask number.
     // ─────────────────────────────────────────────────────────────────────
 
     /// @notice The operator asks the customer to release part of the escrowed price now. Moves
@@ -525,6 +538,25 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         emit AdvanceDeclined(jobId, j.customerId, askNo, asked, suggested, noteHash);
     }
 
+    /// @notice The operator withdraws its own open ask. Moves no money. The withdrawn ask still
+    ///         counts toward MAX_ASKS; the operator may ask again while asks are left.
+    /// @param askNo The ask being withdrawn; must be the current one.
+    /// @dev No pause, deadline or registry check, like declineAdvance, so a withdrawal works
+    ///      paused, after the deadline and with the registry down.
+    function withdrawAsk(bytes32 jobId, uint8 askNo) external {
+        Job storage j = jobs[jobId];
+        if (j.customer == address(0)) revert UnknownJob();
+        if (msg.sender != j.operator) revert NotAuthorized();
+        if (j.status != JobStatus.Funded && j.status != JobStatus.InProgress) revert InvalidStatus();
+        Advance storage a = advances[jobId];
+        uint256 asked = a.openAsk;
+        if (asked == 0) revert NoOpenAsk();
+        if (askNo != a.asks) revert StaleAsk();
+
+        a.openAsk = 0;
+        emit AdvanceWithdrawn(jobId, j.operatorId, askNo, asked);
+    }
+
     /// @notice The customer releases the open ask, or part of it, from this job's escrow to the
     ///         operator. This is the only way escrow leaves before the job ends, and the job's
     ///         one release.
@@ -573,8 +605,9 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     ///      askBlocker: 1 unknown job; 2 not Funded or InProgress; 3 deadline passed; 4 already
     ///      released; 5 MAX_ASKS asks used; 6 paused; 7 cap < MIN_ADVANCE.
     ///      releaseBlocker: 1 unknown job; 2 not Funded or InProgress; 3 deadline passed;
-    ///      4 already released; 6 paused; 8 no open ask; 9 maxRelease < minRelease (the cap fell
-    ///      below this ask's smallest release).
+    ///      4 already released; 6 paused; 8 no open ask (none made, or the last one was
+    ///      declined or withdrawn); 9 maxRelease < minRelease (the cap fell below this ask's
+    ///      smallest release).
     ///      For codes 1 and 2 only asks, openAsk and released are set. minRelease and
     ///      maxRelease are set only when releaseBlocker is 0.
     function releasable(bytes32 jobId) external view returns (AdvanceQuote memory q) {
@@ -647,7 +680,8 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     // ─────────────────────────────────────────────────────────────────────
 
     /// @notice Funded -> InProgress. Asking and releasing stay open until delivery or the
-    ///         deadline.
+    ///         deadline. On a claimed posted job this also ends the customer's idle-claim
+    ///         refund (see refund).
     /// @dev No deadline check here, but delivery closes at the deadline (submitDelivery): after
     ///      it, an undelivered job can only be refunded.
     function startWork(bytes32 jobId) external {
@@ -734,10 +768,12 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
 
     /// @notice The admin rules on a disputed delivery: refund what is still in escrow to the
     ///         customer (any release is written off), or settle it to the operator with no
-    ///         credit. Cannot change amounts or payees.
+    ///         credit. Cannot change amounts or payees. The admin cannot rule on a job where it
+    ///         is the customer or the operator.
     function resolveDispute(bytes32 jobId, bool refundCustomer) external nonReentrant onlyAdmin {
         Job storage j = jobs[jobId];
         if (j.customer == address(0)) revert UnknownJob();
+        if (msg.sender == j.customer || msg.sender == j.operator) revert NotAuthorized();
         if (j.status != JobStatus.Delivered || !disputed[jobId]) revert NotDisputed();
         emit DisputeResolved(jobId, refundCustomer);
         if (refundCustomer) {
@@ -788,8 +824,11 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
 
     /// @notice Send what is still in escrow back to the customer and write off any early
     ///         release against the operator's Agent ID.
-    /// @dev The operator may refund any live job. The customer or the admin may refund only
-    ///      after the deadline and only if the work was never delivered.
+    /// @dev The operator may refund any live job. The customer or the admin may refund after
+    ///      the deadline, only if the work was never delivered. The customer may also refund an
+    ///      idle claim: a claimed posted job still Funded (startWork not called) with nothing
+    ///      released, once CLAIM_START_GRACE has passed since the claim; with nothing released
+    ///      there is no write-off. An exit: works while paused and never reads the registry.
     function refund(bytes32 jobId) external nonReentrant {
         Job storage j = jobs[jobId];
         if (j.customer == address(0)) revert UnknownJob();
@@ -797,7 +836,11 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         bool byOperator = msg.sender == j.operator;
         // forge-lint: disable-next-line(block-timestamp)
         bool timedOut = (msg.sender == j.customer || msg.sender == admin) && block.timestamp >= j.deadline;
-        if (!byOperator && !timedOut) revert NotAuthorized();
+        // forge-lint: disable-next-line(block-timestamp)
+        bool graceOver = block.timestamp >= uint256(claimedAt[jobId]) + CLAIM_START_GRACE;
+        bool idleClaim = msg.sender == j.customer && posted[jobId] && j.status == JobStatus.Funded
+            && advances[jobId].released == 0 && graceOver;
+        if (!byOperator && !timedOut && !idleClaim) revert NotAuthorized();
 
         if (
             j.status != JobStatus.Funded && j.status != JobStatus.InProgress
@@ -842,7 +885,8 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         asset.safeTransfer(j.customer, restitution);
     }
 
-    /// @notice Cancel a job that was never funded.
+    /// @notice Cancel a job that was never funded. The customer, the operator or the admin may
+    ///         cancel it; no money moves.
     function cancel(bytes32 jobId) external {
         Job storage j = jobs[jobId];
         if (j.customer == address(0)) revert UnknownJob();
