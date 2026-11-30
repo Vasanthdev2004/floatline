@@ -25,7 +25,11 @@ bugs.
   the same handle, or one party many handles, Floatline would not notice. The registry is read
   only when new risk is taken on: creating, funding, posting or claiming a job, asking for an
   early release and releasing one. Settlement, refunds, disputes, cancellations and declines
-  never read it, so a registry outage cannot lock funds.
+  never read it, so a registry outage cannot lock funds. A registry that reverts is handled as
+  unavailable. A registry that answered with malformed data (for example an empty reply where a
+  number is expected) would make the credit views revert instead of returning zero; exits still
+  work because they never call it. The registry is a fixed, known contract, so this is noted, not
+  guarded.
 - **USDT** (`0x55d398326f99059fF775485246999027B3197955` on BSC, 18 decimals). JobVault checks
   18 decimals at deployment. It assumes a plain ERC-20 that moves the exact amount asked. A
   token that charged a fee on transfer, or that stopped transfers to or from the contract, would

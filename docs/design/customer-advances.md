@@ -91,7 +91,7 @@ tuple stay as they are.
 - `contracts/src/interfaces.sol`: keeps `IAgentIdRegistry` and `IERC20Decimals`. Deletes
   `IFloatPool` and `IJobVaultView`.
 - `contracts/src/interfaces/IFloatlineCredit.sol`: the ABI is unchanged. JobVault now has all
-  13 functions with the same selectors and the same `Credit` struct. Only the NatSpec changes:
+  12 functions with the same selectors and the same `Credit` struct. Only the NatSpec changes:
   "FloatPool" becomes "JobVault", and "team-funded pool" becomes "early releases customers
   chose to make". `writtenOffJobs` is redefined as "write-offs of at least 1 USDT".
 - `contracts/examples/CreditGatedList.sol`: comment only. It points at JobVault.
@@ -573,8 +573,10 @@ define them that way.
 - New ID after a 1.00 write-off: rate 35%, lost 1.00, headroom 0.80. Next cap on a 3.00 job =
   min(1.05, 0.80, 3.00) = 0.80 (bound by headroom).
 - New ID after a 0.60 write-off: rate stays 50%, headroom 1.20. Next cap on a 3.00 job = 1.20.
-- An ID whose headroom is below 1.00 can still take jobs and releases, but it can never gain
-  credit again, because credit needs R ≥ 1. The docs state this plainly.
+- An ID whose permanent capacity `idLimit − writtenOffPrincipal` is below 1.00 can still take
+  jobs and releases, but it can never gain credit again, because credit needs R ≥ 1. Headroom that
+  is low only because of releases still outstanding is temporary: settling those jobs frees it.
+  The docs state this plainly.
 
 ---
 
@@ -1239,7 +1241,7 @@ an indirect call does not.
 
 **A8. Display status precedence** (first match wins): `WrittenOff` (released > 0, job Refunded),
 `Settled` (released > 0, job Accepted), `Released` (released > 0), `NoRelease` (job ended,
-asks > 0), `Lapsed` (openAsk > 0 and the deadline passed; it can still be declined while the job
+asks > 0), `Lapsed` (openAsk > 0 and the job was delivered, ended, or passed its deadline; past the deadline it can still be declined while the job
 is Funded or InProgress), `Asked` (openAsk > 0), `Declined` (the last move was a decline), `None`.
 
 ### Skill
@@ -1265,8 +1267,9 @@ IDs, not proof of independent work.
 **A12.** "Money moves only in the payer's transaction" applies to the early release only. State
 the signer of every exit: release (customer), accept (customer), finalize after 3 silent days
 (operator), dispute rulings (Safe), refund (operator any time; customer or Safe after the deadline
-if undelivered), cancel and cancelPosted (customer; the Safe after the deadline for an unclaimed
-post). "The Safe never receives tokens" holds unless the Safe is itself a job party.
+if undelivered), cancel of a never-funded job (the customer, the operator who created it, or the Safe; no money
+is involved), cancelPosted (the customer before a claim; the customer or the Safe after the
+deadline for an unclaimed post; the full price goes back to the customer). "The Safe never receives tokens" holds unless the Safe is itself a job party.
 
 **A13.** Disputes have no adjudication deadline: a disputed job keeps its escrow and the
 operator's active claim until the customer accepts, the operator concedes a refund, or the Safe
