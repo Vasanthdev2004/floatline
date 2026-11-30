@@ -5,7 +5,12 @@ import { useEffect, useState } from "react";
 // Everything the site shows comes from the Floatline backend's read-only API (backend/README.md).
 // No route takes a name: lookups are by 0x address or job ID only.
 
-export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8787").replace(/\/+$/, "");
+// Where the API lives. In development it defaults to the local demo (npm run demo in backend/). A
+// production build without NEXT_PUBLIC_API_URL has no API yet: every read then answers "not deployed",
+// and the site never asks a visitor's own machine.
+export const API_URL = (
+  process.env.NEXT_PUBLIC_API_URL || (process.env.NODE_ENV === "development" ? "http://localhost:8787" : "")
+).replace(/\/+$/, "");
 
 export type Amount = { usdt: string; exact: string; wei: string };
 export type Party = { address: string; agentId: string | null; url: string };
@@ -175,6 +180,7 @@ export type Loaded<T> =
   | { state: "problem"; problem: Problem; message: string };
 
 export async function getJson<T>(path: string, signal?: AbortSignal): Promise<Loaded<T>> {
+  if (!API_URL) return { state: "problem", problem: "not_deployed", message: "" };
   let res: Response;
   try {
     res = await fetch(`${API_URL}${path}`, { signal, headers: { accept: "application/json" } });

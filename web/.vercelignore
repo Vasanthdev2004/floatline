@@ -1,0 +1,8 @@
+# Not part of the site: build output, local tooling, browser profiles and screenshots.
+node_modules
+.next
+out
+.taste-skill
+shots
+*.tsbuildinfo
+.env*.local

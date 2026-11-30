@@ -36,7 +36,7 @@ Set at build time; see [.env.example](.env.example).
 
 | Variable | Meaning |
 | --- | --- |
-| `NEXT_PUBLIC_API_URL` | Base URL of the backend API. Default `http://localhost:8787`. |
+| `NEXT_PUBLIC_API_URL` | Base URL of the backend API. `npm run dev` defaults to `http://localhost:8787`; a production build without it shows every page as waiting for the contracts to be deployed. |
 | `NEXT_PUBLIC_SITE_URL` | Where the site is served from, for canonical links and the share image. |
 | `NEXT_PUBLIC_REPO_URL` | Public URL of the repository that holds `skills/floatline`. With no value the join guide names the folder without a link. |
 
