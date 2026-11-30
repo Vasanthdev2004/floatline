@@ -22,6 +22,9 @@ export const REORG_WINDOW = 64n;
 // The operator of a posted job that nobody has claimed yet.
 export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 export const ZERO_HASH = `0x${'0'.repeat(64)}`;
+// JobVault.CLAIM_START_GRACE: how long after a claim the customer may refund a claim left idle
+// (spec 19, A15). A constant in the bytecode; the e2e test checks it against JobVault.
+export const CLAIM_START_GRACE_S = 3600;
 
 export class LogHistoryError extends Error {}
 
@@ -117,15 +120,17 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
   /// - operator: the job's operator called refund. Only the operator can refund a delivered job,
   ///   so a delivered job's refund is the operator's whoever sent it;
   /// - timeout: the customer or the Safe, at or after the deadline, on undelivered work;
-  /// - idleClaim: the customer before the deadline (spec 19, A15). JobVault allows that only on a
-  ///   claimed posted job still Funded (no WorkStarted) with nothing released, at least
-  ///   CLAIM_START_GRACE after the claim, so nothing else needs checking.
-  /// A refund before the deadline whose caller is neither party by callerOf (a call routed
-  /// through more than one contract) is counted as the operator's: the index never marks an idle
-  /// claim against an operator without seeing the customer call.
+  /// - idleClaim: the customer before the deadline (spec 19, A15), on a claimed posted job still
+  ///   Funded (no WorkStarted) with nothing released, at least CLAIM_START_GRACE after the claim.
+  /// Before the deadline JobVault accepts only the operator, or the customer on such an idle
+  /// claim. So a refund before the deadline is `idleClaim` only when the caller by callerOf is the
+  /// customer and those conditions held at that block; otherwise only the operator could have
+  /// called, and it is `operator`. That covers a call routed through more than one contract,
+  /// where callerOf is not the address JobVault saw: a customer's wallet that forwards into the
+  /// operator's wallet looks like the customer here, but JobVault saw the operator.
   /// Runs before the JobRefunded fold changes the row, so `status` is the one the refund ended.
   function refundReason(e) {
-    const r = db.get('SELECT status, operator, customer, deadline FROM jobs WHERE job_id = ?', e.jobId);
+    const r = db.get('SELECT status, operator, customer, deadline, posted, advance_released, claimed_ts FROM jobs WHERE job_id = ?', e.jobId);
     if (!r) return null;
     const ruled = db.get(
       `SELECT 1 AS x FROM events WHERE tx_hash = ? AND job_id = ? AND name = 'DisputeResolved'
@@ -137,7 +142,9 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
     const caller = callerOf(e.txHash);
     if (caller === r.operator) return 'operator';
     if (e.ts >= r.deadline) return 'timeout';
-    if (caller === r.customer) return 'idleClaim';
+    const idleOpen =
+      r.posted === 1 && r.status === 'Funded' && BigInt(r.advance_released) === 0n && r.claimed_ts !== null && e.ts >= Number(r.claimed_ts) + CLAIM_START_GRACE_S;
+    if (caller === r.customer && idleOpen) return 'idleClaim';
     return 'operator';
   }
 
@@ -450,8 +457,11 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
   }
 
   return {
-    /// Bring the index up to date. Concurrent callers share one run.
-    sync() {
+    /// Bring the index up to date. Concurrent callers share one run. A run already in flight may
+    /// have read the head before a transaction the caller knows of, so `fresh: true` waits that
+    /// run out and then joins or starts one that began after this call.
+    async sync({ fresh = false } = {}) {
+      if (fresh && running) await running.catch(() => {});
       if (!running) {
         running = syncOnce()
           .then((r) => {

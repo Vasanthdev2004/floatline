@@ -6,7 +6,7 @@ import { parseEventLogs, parseUnits, getAddress, isAddress, isHex, toHex } from 
 import { VAULT_ABI, ERC20_ABI, REGISTRY_ABI } from './abi.mjs';
 import { lower, money, iso, ttlCache, mapLimit } from './chain.mjs';
 import { HttpError } from './merchant.mjs';
-import { rowAdvanceStatus, ZERO_ADDRESS } from './indexer.mjs';
+import { rowAdvanceStatus, ZERO_ADDRESS, CLAIM_START_GRACE_S } from './indexer.mjs';
 
 const STATUSES = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled', 'Posted'];
 const ADVANCE_STATUSES = ['None', 'Asked', 'Declined', 'Withdrawn', 'Released', 'Settled', 'WrittenOff', 'Lapsed', 'NoRelease'];
@@ -470,8 +470,13 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   /// dispute within the 3-day review period. If the customer does nothing for those 3 days, the
   /// operator can finalize for what is left in escrow. A dispute made in time holds the escrow
   /// until the customer accepts, the operator refunds, or the Safe rules. The operator can refund
-  /// at any time. `available` is whether that call would pass its timing and dispute checks now.
-  function deliveredExits(r, now) {
+  /// at any time. `available` is whether that call would pass its timing and dispute checks now,
+  /// and for resolveDispute also A17: JobVault refuses a ruling by a Safe that is the job's
+  /// customer or operator. Such a dispute ends by the customer's accept, the operator's refund, or
+  /// a ruling by a later admin that is not a party. `admin` is JobVault's admin() now, or null
+  /// when it could not be read; `safeIsParty` is then null and the Safe's ruling is shown by its
+  /// timing alone.
+  function deliveredExits(r, now, admin) {
     const released = BigInt(r.advance_released);
     const held = BigInt(r.price) - released;
     const left = `${money(held).usdt} USDT left in escrow`;
@@ -479,7 +484,11 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     const reviewOpen = now < reviewEnds;
     const disputed = r.disputed === 1;
     const writeOff = released > 0n ? `; the ${money(released).usdt} USDT released early is written off against the operator's Agent ID` : '';
-    const holdLine = `The ${left} stays in JobVault until the customer accepts, the operator refunds, or the Safe rules.`;
+    const safeRole = admin ? (lower(admin) === r.customer ? 'customer' : lower(admin) === r.operator ? 'operator' : null) : null;
+    const safeIsParty = admin ? safeRole !== null : null;
+    const ruler = safeIsParty ? 'a later admin that is not a party to the job rules' : 'the Safe rules';
+    const holdLine = `The ${left} stays in JobVault until the customer accepts, the operator refunds, or ${ruler}.`;
+    const barred = safeIsParty ? `The Safe is this job's ${safeRole}, so JobVault refuses its ruling` : null;
     const moves = [
       { by: 'customer', call: 'acceptDelivery', available: true, effect: `The operator receives the ${left}.` },
       { by: 'customer', call: 'dispute', available: !disputed && reviewOpen, until: iso(reviewEnds), effect: holdLine },
@@ -494,46 +503,42 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       {
         by: 'Safe',
         call: 'resolveDispute',
-        available: disputed,
+        available: disputed && !safeIsParty,
         effect: `Only on a disputed delivery: the Safe settles the ${left} to the operator with no credit, or refunds it to the customer${writeOff}.`,
+        because: barred ? `${barred}; only a later admin that is not a party to the job can rule.` : null,
       },
     ];
     let line;
-    if (disputed) line = `The customer disputed the delivery in time. ${holdLine} No deadline applies to the ruling.`;
+    if (disputed) line = `The customer disputed the delivery in time. ${holdLine} ${barred ? `${barred}.` : 'No deadline applies to the ruling.'}`;
     else if (reviewOpen) {
       line =
         `Delivered. Within the 3-day review period the customer can accept, which pays the operator the ${left}, or dispute, which holds the ` +
-        'escrow until the customer accepts, the operator refunds, or the Safe rules. If the customer does nothing for the 3 days, the operator can ' +
+        `escrow until the customer accepts, the operator refunds, or ${ruler}. If the customer does nothing for the 3 days, the operator can ` +
         `then finalize for the ${left}.`;
     } else line = `The 3-day review period ended with no dispute. The operator can finalize now for the ${left}; the customer can still accept.`;
-    return { reviewEndsAt: iso(reviewEnds), reviewOpen, disputed, inEscrow: money(held), moves, line };
+    return { reviewEndsAt: iso(reviewEnds), reviewOpen, disputed, safeIsParty, inEscrow: money(held), moves, line };
   }
 
   /// The customer's refund of a claim left idle (spec 19, A15), on a claimed posted job before
-  /// delivery. JobVault lets the customer refund the full price before the deadline when the job
-  /// is still Funded (the operator never called startWork), nothing was released, and
-  /// CLAIM_START_GRACE has passed since the claim. `possibleFrom` is claimedAt + CLAIM_START_GRACE
-  /// read from JobVault; `possibleNow` and `secondsLeft` use the chain's clock. Once work starts,
-  /// or after a release, the customer has the usual remedies only.
-  async function idleClaimRefund(r, now) {
-    if (r.posted !== 1 || r.operator === ZERO_ADDRESS || !ASKING.has(r.status)) return null;
+  /// delivery and before its deadline. JobVault lets the customer refund the full price when the
+  /// job is still Funded (the operator never called startWork), nothing was released, and
+  /// CLAIM_START_GRACE has passed since the claim. `possibleFrom` is the claim's block time from
+  /// the index (the JobClaimed block, which is JobVault's claimedAt) + CLAIM_START_GRACE, so no live
+  /// read is needed; `possibleNow` and `secondsLeft` use the chain's clock. Once work starts, or
+  /// after a release, the customer has the usual remedies only. From the deadline on, the
+  /// customer's refund is the timeout refund, whatever the claim did, so this is null.
+  function idleClaimRefund(r, now) {
+    if (r.posted !== 1 || r.operator === ZERO_ADDRESS || !ASKING.has(r.status) || now >= r.deadline) return null;
     const price = `${money(r.price).usdt} USDT`;
     const remedies =
       'If nothing is delivered by the deadline, the customer can refund then; if a delivery is junk, the customer can dispute it within 3 days of delivery.';
     const shut = (line) => ({ by: 'customer', call: 'refund', possibleFrom: null, possibleNow: false, secondsLeft: null, line });
     if (r.status === 'InProgress') return shut(`Work has started, so the idle-claim refund is no longer possible. ${remedies}`);
     if (BigInt(r.advance_released) > 0n) return shut(`An amount was released early, so the idle-claim refund is not possible. ${remedies}`);
-    let from;
-    try {
-      const [claimed, k] = await Promise.all([cache(`claimed-at:${r.job_id}`, () => readVault('claimedAt', [r.job_id])), constants()]);
-      from = Number(claimed) + Number(k.CLAIM_START_GRACE);
-    } catch {
-      return shut('JobVault could not be read just now, so when the customer can take an idle-claim refund is unknown.');
-    }
+    const from = Number(r.claimed_ts) + CLAIM_START_GRACE_S;
     const possibleNow = now >= from;
     let line;
-    if (now >= r.deadline) line = `The deadline has passed with nothing delivered, so the customer can refund now and get the full ${price} back.`;
-    else if (possibleNow) {
+    if (possibleNow) {
       line =
         `The operator claimed this job over an hour ago, has not started work, and nothing was released, so the customer can refund now ` +
         `and get the full ${price} back. Nothing is written off.`;
@@ -588,12 +593,13 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       receipt = { kind, tx: r.ended_tx, txUrl: explorerTx(r.ended_tx), at: iso(r.ended_ts), transfers, steps, paidOut: money(paidOut), addsUpToPrice: paidOut === price };
     }
 
-    const [releasable, operatorRec, customerRec, thread, idleRefund] = await Promise.all([
+    const [releasable, operatorRec, customerRec, thread, admin] = await Promise.all([
       releasableNow(r.job_id),
       operatorRecord(r.operator_id),
       customerRecord(r.customer_id),
       threadOf(r, events, now),
-      idleClaimRefund(r, now),
+      // Only a delivered job needs it: whether the Safe is a party, which bars its ruling (A17).
+      r.status === 'Delivered' ? cache('admin', () => readVault('admin')).catch(() => null) : null,
     ]);
     const live = LIVE.has(r.status);
     const open = BigInt(r.advance_open_ask) > 0n;
@@ -612,9 +618,10 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       // delivered job has other exits (below), and the customer cannot then take a timeout refund.
       ifWalkAway: ASKING.has(r.status) ? { customerRecovers: money(price - released), keptByOperator: money(released) } : null,
       // How a delivered job can end, and who can sign each step.
-      exits: r.status === 'Delivered' ? deliveredExits(r, now) : null,
-      // A claimed posted job before delivery: the customer's refund of a claim left idle.
-      idleClaimRefund: idleRefund,
+      exits: r.status === 'Delivered' ? deliveredExits(r, now, admin) : null,
+      // A claimed posted job before delivery and before its deadline: the customer's refund of a
+      // claim left idle.
+      idleClaimRefund: idleClaimRefund(r, now),
       releasableNow: releasable,
       thread,
     };

@@ -249,9 +249,11 @@ function pause(step, i) {
 
 async function main() {
   // Start the chain in the past by every pause the plan takes, so after the demo moves the clock
-  // forward every job is dated before now, the last step about an hour and TAIL ago.
+  // forward the chain's clock ends at the wall clock: every job is dated before now, the last
+  // step TAIL ago, and a time the API gives (such as idleClaimRefund.possibleFrom) agrees with
+  // the countdown next to it when the demo starts serving.
   const planned = PLAN.reduce((t, spec, i) => t + stepsOf(spec).reduce((a, s) => a + pause(s, i), 0), 0) + TAIL;
-  const genesis = Math.floor(Date.now() / 1000) - planned - 3600;
+  const genesis = Math.floor(Date.now() / 1000) - planned;
   const anvil = spawn(findAnvil(), ['--port', String(ANVIL_PORT), '--silent', '--timestamp', String(genesis)], { stdio: 'ignore' });
   const stop = () => {
     anvil.kill();

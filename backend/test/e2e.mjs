@@ -13,9 +13,11 @@
 // own; delivered jobs show their exits, not walk-away numbers. Round 2 of the contract: the
 // operator withdraws its own ask and asks again, a claim left idle is refunded by the customer
 // (also through a wallet contract) and counts as a dropped claim, every refund carries its
-// reason, and neither a withdrawal nor a refund qualifies a sender for the gate. Last, the index
+// reason, and neither a withdrawal nor a refund qualifies a sender for the gate. No idle-claim
+// countdown runs past the deadline, an operator's refund routed through the customer's wallet is
+// not an idle claim, and a Safe that is the customer is not offered a ruling. Last, the index
 // stops at a finalized block when asked to, and drops blocks that a reorg removed, including a
-// withdrawal.
+// withdrawal; and publish matches a file whose transaction was mined while a sync was running.
 //
 // Needs `forge build` in ../contracts, `npm install` in ../skills/floatline, and anvil and
 // forge (foundry).
@@ -34,7 +36,7 @@ import { loadConfig } from '../src/config.mjs';
 import { createApp } from '../src/server.mjs';
 import { createApi } from '../src/api.mjs';
 import { VAULT_ABI } from '../src/abi.mjs';
-import { noteFile, MAX_NOTE_BYTES } from '../src/documents.mjs';
+import { noteFile, MAX_NOTE_BYTES, createDocuments } from '../src/documents.mjs';
 import { openDb } from '../src/db.mjs';
 import { createIndexer, REORG_WINDOW } from '../src/indexer.mjs';
 
@@ -252,7 +254,8 @@ async function main() {
     assert.equal(cfg.contractsDeployed, true);
     const built = createApp(cfg);
     server = serve({ fetch: built.app.fetch, port: API_PORT });
-    const sync = () => built.indexer.sync();
+    // fresh: a sync a request started may have read the head before the last transaction
+    const sync = () => built.indexer.sync({ fresh: true });
     const job = async (id) => {
       await sync();
       const r = await get(`/api/jobs/${id}`);
@@ -938,9 +941,10 @@ async function main() {
     assert.match(eq.line, /If the customer does nothing for the 3 days, the operator can then finalize for the 2\.50 USDT left in escrow\./);
     assert.match(eq.moves.find((m) => m.call === 'refund').effect, /the 0\.50 USDT released early is written off against the operator's Agent ID/);
     let ef = await exitsOf(fought);
-    assert.deepEqual([ef.reviewOpen, ef.disputed, ef.inEscrow.usdt], [true, true, '3.00']);
+    assert.deepEqual([ef.reviewOpen, ef.disputed, ef.safeIsParty, ef.inEscrow.usdt], [true, true, false, '3.00']);
     assert.deepEqual(can(ef), { acceptDelivery: true, dispute: false, finalizeDelivery: false, refund: true, resolveDispute: true });
-    assert.match(ef.line, /stays in JobVault until the customer accepts, the operator refunds, or the Safe rules/);
+    assert.match(ef.line, /stays in JobVault until the customer accepts, the operator refunds, or the Safe rules\. No deadline applies to the ruling\.$/);
+    assert.equal(ef.moves.find((m) => m.call === 'resolveDispute').because, null);
     await skip(3 * 86400 + 60);
     eq = await exitsOf(quiet);
     assert.deepEqual(can(eq), { acceptDelivery: true, dispute: false, finalizeDelivery: true, refund: true, resolveDispute: false });
@@ -1035,6 +1039,16 @@ async function main() {
     assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.secondsLeft], [graceEnds, true, 0]);
     assert.match(ir.line, /the customer can refund now and get the full 3\.00 USDT back\. Nothing is written off\.$/);
     await simulate(vault, 'refund', [idle], customer); // and now it would pass
+    // The time comes from the index's claim, not a live read: with JobVault's claimedAt and
+    // CLAIM_START_GRACE unreadable the answer is the same, not one that looks closed.
+    const noClaimReads = new Proxy(built.client, {
+      get: (t, k) =>
+        k === 'readContract'
+          ? (a) => (['claimedAt', 'CLAIM_START_GRACE'].includes(a.functionName) ? Promise.reject(new Error('read timed out')) : t.readContract(a))
+          : t[k],
+    });
+    const blind = createApi({ cfg, db: built.db, client: noClaimReads, indexer: built.indexer, documents: built.documents });
+    assert.deepEqual((await blind.jobDetail(idle)).negotiation.idleClaimRefund, ir);
 
     // The operator withdraws its ask, then the customer refunds. Neither call reads the registry,
     // so a window holding only these two transactions counts nobody (A7).
@@ -1113,16 +1127,77 @@ async function main() {
     const dvw = await job(viaWallet);
     assert.deepEqual([dvw.refund.reason, dvw.refund.customerAmount.usdt, dvw.records.operator.droppedClaims], ['idleClaim', '2.00', 1]);
 
+    // erin claims a minute before the deadline. Once it passes, the customer's refund is the
+    // timeout refund, open now: no idle-claim countdown runs on past the deadline.
+    const late = await postedIdOf(customer, salt(66));
+    const lateDeadline = await deadlineIn(3700);
+    await write(usdt, 'approve', [vault.address, u('3')], customer);
+    await write(vault, 'postJob', [salt(66), u('3'), u('3'), terms, lateDeadline], customer);
+    await skip(Number(lateDeadline) - (await chainNow()) - 60);
+    await write(vault, 'claimJob', [late, terms], claimer);
+    assert.equal((await job(late)).negotiation.idleClaimRefund.possibleNow, false); // before the deadline: the hour runs
+    await skip(120);
+    assert.ok((await chainNow()) >= Number(lateDeadline));
+    const dlate = await job(late);
+    assert.deepEqual([dlate.status, dlate.negotiation.idleClaimRefund], ['Funded', null]);
+    await simulate(vault, 'refund', [late], customer); // the timeout refund passes now
+    await write(vault, 'refund', [late], customer);
+    assert.deepEqual([(await job(late)).refund.reason, (await get(`/api/credit/${claimer}`)).body.droppedClaims], ['timeout', 1]);
+
+    // The operator is a wallet contract too, and the customer's wallet forwards into it: the
+    // transaction goes to the customer's wallet, but JobVault sees the operator. A minute after
+    // the claim only the operator can refund, so the index must not call it an idle claim.
+    const opDeployed = await mined(await wallet.deployContract({ abi: bwArt.abi, bytecode: bwArt.bytecode, account: admin }));
+    const opWallet = { address: getAddress(opDeployed.contractAddress), abi: bwArt.abi };
+    await write(registry, 'setHandle', [opWallet.address, 'walletop'], admin);
+    await write(usdt, 'mint', [bw.address, u('2')], admin);
+    const routed = await postedIdOf(bw.address, salt(67));
+    await batch([approveCall('2'), vaultCall('postJob', [salt(67), u('2'), u('2'), terms, await deadlineIn(86400)])]);
+    await write(opWallet, 'exec', [[vault.address], [encodeFunctionData({ abi: vault.abi, functionName: 'claimJob', args: [routed, terms] })]], relayer);
+    await skip(60);
+    await assert.rejects(simulate(bw, 'exec', [[vault.address], [vaultCall('refund', [routed])[1]]], relayer), /0xea8e4eb5|NotAuthorized/); // the customer could not
+    const viaOperator = encodeFunctionData({ abi: opWallet.abi, functionName: 'exec', args: [[vault.address], [vaultCall('refund', [routed])[1]]] });
+    const routedRefund = await batch([[opWallet.address, viaOperator]]);
+    assert.equal(getAddress((await pub.getTransaction({ hash: routedRefund.transactionHash })).to), bw.address);
+    const drouted = await job(routed);
+    assert.deepEqual([drouted.status, drouted.refund.reason, drouted.records.operator.droppedClaims], ['Refunded', 'operator', 0]);
+
     // The Safe rules on the disputed delivery from above.
     await write(vault, 'resolveDispute', [fought, true], admin);
     const dfought = await job(fought);
     assert.deepEqual([dfought.refund.reason, dfought.negotiation.thread.find((t) => t.kind === 'refunded').reason], ['ruling', 'ruling']);
 
     const s2 = (await get('/api/stats')).body;
-    assert.deepEqual(s2.jobs.byRefundReason, { operator: 2, idleClaim: 2, timeout: 2, ruling: 1 });
+    assert.deepEqual(s2.jobs.byRefundReason, { operator: 3, idleClaim: 2, timeout: 3, ruling: 1 });
     assert.equal(s2.advances.withdrawals, 4);
     assert.equal(s2.jobs.byAdvanceStatus.Withdrawn, 1); // wd2
     ok('idle claim gone once work starts or after a release; refund reasons: operator, idleClaim (also via a wallet contract), timeout by the Safe, ruling');
+    ok('idle claim: none shown past the deadline (the timeout refund is open); an operator refund routed through the customer\'s wallet is not an idle claim');
+
+    // ── round 2: the Safe cannot rule its own dispute (spec 19, A17) ──
+    // The Safe (it holds the Agent ID safeco) posts a job, dora delivers, the Safe disputes.
+    await write(usdt, 'mint', [admin, u('3')], admin);
+    const safeJob = await postedIdOf(admin, salt(68));
+    await write(usdt, 'approve', [vault.address, u('3')], admin);
+    await write(vault, 'postJob', [salt(68), u('3'), u('3'), terms, await deadlineIn(86400)], admin);
+    await write(vault, 'claimJob', [safeJob, terms], dora);
+    await write(vault, 'startWork', [safeJob], dora);
+    await write(vault, 'submitDelivery', [safeJob, `0x${'e3'.repeat(32)}`], dora);
+    let es = await exitsOf(safeJob);
+    assert.deepEqual([es.disputed, es.safeIsParty], [false, true]);
+    assert.match(es.line, /or dispute, which holds the escrow until the customer accepts, the operator refunds, or a later admin that is not a party to the job rules\./);
+    await write(vault, 'dispute', [safeJob], admin);
+    es = await exitsOf(safeJob);
+    assert.deepEqual([es.disputed, es.safeIsParty], [true, true]);
+    assert.deepEqual(can(es), { acceptDelivery: true, dispute: false, finalizeDelivery: false, refund: true, resolveDispute: false });
+    assert.equal(es.moves.find((m) => m.call === 'resolveDispute').because, "The Safe is this job's customer, so JobVault refuses its ruling; only a later admin that is not a party to the job can rule.");
+    assert.equal(
+      es.line,
+      'The customer disputed the delivery in time. The 3.00 USDT left in escrow stays in JobVault until the customer accepts, the operator refunds, or a later admin ' +
+        "that is not a party to the job rules. The Safe is this job's customer, so JobVault refuses its ruling.",
+    );
+    for (const refundCustomer of [true, false]) await assert.rejects(simulate(vault, 'resolveDispute', [safeJob, refundCustomer], admin), /NotAuthorized/);
+    ok('A17: on a job where the Safe is the customer its ruling is not offered, and JobVault agrees');
 
     // ── before deployment: merchant works, API says so ──
     const bareConfig = join(dir, 'bare.json');
@@ -1225,6 +1300,37 @@ async function main() {
     assert.equal(built.db.get("SELECT COUNT(*) AS n FROM advance_moves WHERE kind = 'withdraw' AND job_id = ?", rw.toLowerCase()).n, 0);
     assert.deepEqual(rowsOf([fillId.toLowerCase()], [fillTx.transactionHash]), beforeWithdraw);
     ok('reorg: a withdrawal that left the chain is undone; the ask it closed is open again and every row is rebuilt as it was');
+
+    // ── a sync already running when a file's transaction is mined ──
+    // publish brings the index up to date once before refusing a file. A sync that a request
+    // started may have read the head before the transaction; publish waits for one begun later.
+    // Here the running sync is held inside getLogs, after it read the head.
+    const raceDb = openDb(':memory:');
+    let entered;
+    let openLogs;
+    const inLogs = new Promise((r) => (entered = r));
+    const logsOpen = new Promise((r) => (openLogs = r));
+    const heldLogs = {
+      getLogs: async (args) => {
+        entered();
+        await logsOpen;
+        return built.client.getLogs(args);
+      },
+    };
+    const raceIndexer = createIndexer({ cfg, db: raceDb, client: built.client, logsClient: heldLogs });
+    const raceDocs = createDocuments({ db: raceDb, indexer: raceIndexer });
+    const running = raceIndexer.sync();
+    await inLogs;
+    const lateTerms = Buffer.from('{"title":"Terms hashed after the sync read the head"}');
+    const lateJob = await jobIdOf(operator, salt(72));
+    await write(vault, 'createJob', [salt(72), customer, operator, u('2'), u('2'), keccak256(lateTerms), await deadlineIn(86400)], operator);
+    const publishing = raceDocs.publish(new Uint8Array(lateTerms));
+    openLogs();
+    await running;
+    const raced = await publishing;
+    assert.deepEqual([raced.kind, raced.jobs], ['terms', [lateJob.toLowerCase()]]);
+    raceDb.close();
+    ok('publish: a file whose transaction was mined while a sync was running is matched, not refused');
 
     console.log(`\nall ${step} checks passed`);
   } finally {

@@ -287,7 +287,10 @@ export type Releasable = {
 /** What each side would end with if the operator walked away now. */
 export type WalkAway = { customerRecovers: Amount; keptByOperator: Amount };
 
-/** One way a delivered job can end, and who signs it. `available`: the call would pass its timing and dispute checks now. */
+/**
+ * One way a delivered job can end, and who signs it. `available`: the call would pass its timing and dispute checks now;
+ * for resolveDispute also that the Safe is not the job's customer or operator (spec 19, A17).
+ */
 export type DeliveredExit = {
   by: "customer" | "operator" | "Safe";
   call: "acceptDelivery" | "dispute" | "finalizeDelivery" | "refund" | "resolveDispute";
@@ -297,18 +300,32 @@ export type DeliveredExit = {
   until?: string | null;
   /** finalizeDelivery: the first second it is possible. */
   from?: string | null;
+  /** resolveDispute: why JobVault refuses the Safe's ruling (the Safe is a party to the job); null otherwise. */
+  because?: string | null;
 };
-/** Only on a Delivered job: how it can end from here. */
-export type DeliveredExits = { reviewEndsAt: string | null; reviewOpen: boolean; disputed: boolean; inEscrow: Amount; moves: DeliveredExit[]; line: string };
+/**
+ * Only on a Delivered job: how it can end from here. `safeIsParty`: the Safe is the job's customer or operator, so it
+ * cannot rule a dispute; null when JobVault's admin could not be read.
+ */
+export type DeliveredExits = {
+  reviewEndsAt: string | null;
+  reviewOpen: boolean;
+  disputed: boolean;
+  safeIsParty: boolean | null;
+  inEscrow: Amount;
+  moves: DeliveredExit[];
+  line: string;
+};
 
 /**
  * The customer's refund of a claim left idle (spec 19, A15), on a claimed posted job that is Funded or
- * InProgress. JobVault lets the customer refund the full price before the deadline while the job is
+ * InProgress, before its deadline. JobVault lets the customer refund the full price while the job is
  * still Funded (the operator never called startWork), nothing was released, and the claim start grace
- * has passed since the claim. `possibleFrom` is claimedAt + CLAIM_START_GRACE, both read from JobVault;
- * `possibleNow` and `secondsLeft` use the chain's clock. After startWork or a release `possibleFrom` is
- * null, `possibleNow` false, and `line` names the remedies left (the deadline refund, a dispute within
- * the review period).
+ * has passed since the claim. `possibleFrom` is the claim's block time (JobVault's claimedAt) +
+ * CLAIM_START_GRACE; `possibleNow` and `secondsLeft` use the chain's clock. After startWork or a release
+ * `possibleFrom` is null, `possibleNow` false, and `line` names the remedies left (the deadline refund, a
+ * dispute within the review period). From the deadline on the object is null: the customer's refund is
+ * then the timeout refund.
  */
 export type IdleClaimRefund = {
   by: "customer";
@@ -335,7 +352,7 @@ export type Negotiation = {
   canWithdraw: boolean;
   /** Only on a Delivered job. */
   exits: DeliveredExits | null;
-  /** Only on a claimed posted job that is Funded or InProgress. */
+  /** Only on a claimed posted job that is Funded or InProgress, before its deadline. */
   idleClaimRefund: IdleClaimRefund | null;
   /** null when the live read failed. */
   releasableNow: Releasable | null;

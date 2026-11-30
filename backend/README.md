@@ -75,7 +75,8 @@ every job state and every way an ask can end:
   after the claim (an idle-claim refund: one dropped claim on the operator's record);
 - a posted job claimed last of all and not started, 20 minutes into the hour after which its
   customer could take the price back (`negotiation.idleClaimRefund` counts down on it). The
-  demo chain mines no blocks while it idles, so that clock stands still until something is sent.
+  demo chain's clock ends at the wall clock when the demo starts serving, then mines no blocks
+  while it idles, so that clock stands still until something is sent.
 
 Every job has a published brief, every delivered job a report worked out from the demo chain's
 own events (`scripts/demo-reports.mjs`), and most moves a published note; one note is left
@@ -332,11 +333,15 @@ transaction: a `DisputeResolved(jobId, true)` just before it in the same call is
 delivered job's refund is the operator's; otherwise the caller is the transaction's From when its
 To is JobVault, or its To when that is another contract (a Safe or a smart wallet calling
 JobVault). The operator as caller is `operator`; at or after the deadline anyone else is
-`timeout`; before it, JobVault lets only the operator or the customer on an idle claim refund, so
-the customer as caller is `idleClaim`. A refund before the deadline whose caller is neither party
-by that rule (a call routed through more than one contract, such as a smart account behind an
-entry point) is counted as `operator`: the index never marks an idle claim against an operator
-without seeing the customer make the call.
+`timeout`. Before it, JobVault lets only the operator, or the customer on an idle claim, refund,
+so the refund is `idleClaim` only when the customer is the caller by that rule and the index shows
+the idle-claim conditions held at that block (a posted job, still Funded, nothing released, at
+least `CLAIM_START_GRACE` after the claim). Every other refund before the deadline is counted as
+`operator`, since only the operator could have made it: a caller that is neither party (a call
+routed through more than one contract, such as a smart account behind an entry point), and a
+customer's wallet forwarding into the operator's wallet inside the hour, which JobVault sees as
+the operator. The index never marks an idle claim against an operator when JobVault would have
+refused the customer.
 
 A posted job still waiting for a claim has status `Posted` and `operator: null`, and also
 carries `claimable`, `claimBlockedBecause` and `brief` (below, or `null`). `claimable` is true
@@ -365,10 +370,10 @@ negotiation: {
   inEscrow,                   what is still escrowed on a live job
   ifWalkAway: null | { customerRecovers, keptByOperator },     Funded or InProgress only
   exits: null | {                                               Delivered only
-    reviewEndsAt, reviewOpen, disputed, inEscrow, line,
-    moves: [{ by, call, available, effect, until?, from? }]
+    reviewEndsAt, reviewOpen, disputed, safeIsParty, inEscrow, line,
+    moves: [{ by, call, available, effect, until?, from?, because? }]
   },
-  idleClaimRefund: null | {                                     claimed posted job, Funded or InProgress
+  idleClaimRefund: null | {                     claimed posted job, Funded or InProgress, before its deadline
     by: "customer", call: "refund", possibleFrom, possibleNow, secondsLeft, line
   },
   releasableNow: null | {
@@ -416,15 +421,22 @@ made in time holds the escrow until the customer accepts, the operator refunds, 
 rules, with no deadline on the ruling. The operator can refund at any time, which writes off any
 early release. `moves` lists `acceptDelivery`, `dispute`, `finalizeDelivery`, `refund` and
 `resolveDispute` with who signs each and whether its timing and dispute checks pass now
-(`available`); `line` says the same in one paragraph.
+(`available`); `line` says the same in one paragraph. JobVault refuses a ruling by a Safe that is
+the job's customer or operator, so `safeIsParty` compares `admin()` with both parties. When it is
+`true`, `resolveDispute` has `available: false` and a `because`, and `line` says a dispute ends
+by the customer's accept, the operator's refund, or a ruling by a later admin that is not a party.
+It is `null` when `admin()` could not be read; the Safe's ruling is then shown by its timing
+alone.
 
-`idleClaimRefund` is set on a claimed posted job before delivery (Funded or InProgress). The
-customer can refund the full price before the deadline when the operator never called
+`idleClaimRefund` is set on a claimed posted job before delivery (Funded or InProgress) and
+before its deadline. The customer can refund the full price when the operator never called
 `startWork`, nothing was released, and `CLAIM_START_GRACE` (1 hour) has passed since the claim;
-nothing is written off. While the job is Funded with nothing released, `possibleFrom` is
-`claimedAt(jobId) + CLAIM_START_GRACE`, both read from JobVault, and `possibleNow` and
+nothing is written off. While the job is Funded with nothing released, `possibleFrom` is the
+claim's block time from the index (the `JobClaimed` block, which is JobVault's `claimedAt(jobId)`)
+plus `CLAIM_START_GRACE`, so no live read can leave it unknown, and `possibleNow` and
 `secondsLeft` (until `possibleFrom`, 0 once it has passed) use the chain's clock, as JobVault
-does. Once work has started, or after a release, `possibleFrom` and `secondsLeft` are `null`,
+does. From the deadline on it is `null`: the customer's refund is then the timeout refund
+(`refund.reason` `timeout`), whatever the claim did. Once work has started, or after a release, `possibleFrom` and `secondsLeft` are `null`,
 `possibleNow` is `false`, and `line` says the idle-claim refund is no longer possible and names
 the customer's remedies: the refund at the deadline if nothing is delivered, and a dispute within
 3 days of a junk delivery. This does not stop an operator who calls `startWork` straight after

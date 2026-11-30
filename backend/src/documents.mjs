@@ -161,9 +161,10 @@ export function createDocuments({ db, indexer }) {
       if (bytes.length > MAX_DOCUMENT_BYTES) throw new HttpError(413, 'too_large', `Files are limited to ${MAX_DOCUMENT_BYTES / 1024} KB.`);
       const hash = keccak256(bytes);
       let match = anchored(hash);
-      // The job may be newer than the index: bring it up to date once before refusing.
+      // The job may be newer than the index: bring it up to date once before refusing. A sync
+      // already running may have read the head before the move was mined, so wait for a fresh one.
       if (!match.kind && indexer) {
-        await indexer.sync().catch(() => {});
+        await indexer.sync({ fresh: true }).catch(() => {});
         match = anchored(hash);
       }
       if (!match.kind) {
