@@ -289,18 +289,31 @@ function compilerInfo(run) {
   return { compiler, contracts };
 }
 
+// Everything that decides the deployed bytecode.
+const CONTRACT_PATHS = ['contracts/src', 'contracts/script', 'contracts/foundry.toml', 'contracts/lib'];
+
 function gitInfo(broadcastCommit) {
   const git = (...args) => execFileSync('git', args, { cwd: REPO, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   let commit = null;
   let contractsClean = null;
   try {
     commit = git('rev-parse', 'HEAD');
-    contractsClean = git('status', '--porcelain', '--', 'contracts/src', 'contracts/script', 'contracts/foundry.toml', 'contracts/lib') === '';
+    contractsClean = git('status', '--porcelain', '--', ...CONTRACT_PATHS) === '';
   } catch {
     warn('git is not available here, so the manifest has no commit.');
   }
+  // A later commit is fine as long as nothing under contracts/ changed since the deploy.
   if (commit && broadcastCommit && !commit.startsWith(broadcastCommit)) {
-    warn(`forge recorded commit ${broadcastCommit} for the deploy, but HEAD is ${commit.slice(0, 7)}. Record the manifest from the deployed commit.`);
+    let sameContracts = false;
+    try {
+      git('diff', '--quiet', broadcastCommit, 'HEAD', '--', ...CONTRACT_PATHS);
+      sameContracts = true;
+    } catch {
+      // git diff --quiet exits 1 on a difference, and fails on a commit it does not know
+    }
+    if (!sameContracts) {
+      warn(`forge recorded commit ${broadcastCommit} for the deploy, and contracts/ has changed between it and HEAD (${commit.slice(0, 7)}). Check out ${broadcastCommit} and apply again.`);
+    }
   }
   if (contractsClean === false) warn('contracts/ has uncommitted changes, so the commit in the manifest does not reproduce the deployed code exactly.');
   return { commit, deployCommit: broadcastCommit, contractsClean };
