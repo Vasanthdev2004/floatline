@@ -4,7 +4,7 @@ import { Dithering } from "@paper-design/shaders-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { cn } from "@/lib/utils";
 
-// The brand ground: a one-colour dithered field in the accent yellow. As a wave it is the "float
+// The brand ground: a one-colour dithered field in the accent colour (the --color-accent token). As a wave it is the "float
 // line", the level of the pool; as a sphere it is the dot of the mark. It is drawn by one WebGL
 // shader (Paper Shaders) and only moves while it is on screen, the visitor has not paused it and
 // reduced motion is not asked for. In a browser without WebGL a still of the same dots, drawn in
@@ -29,6 +29,16 @@ function hasWebgl() {
 }
 const never = () => () => {};
 
+// The shader takes a colour string, not a CSS variable, so the accent token is read once and kept.
+const ACCENT = "#f0b90b";
+let accentToken: string | undefined;
+function readAccent() {
+  if (accentToken === undefined) {
+    accentToken = getComputedStyle(document.documentElement).getPropertyValue("--color-accent").trim() || ACCENT;
+  }
+  return accentToken;
+}
+
 export function Tide({
   shape = "wave",
   paused = false,
@@ -38,7 +48,7 @@ export function Tide({
   offsetY = 0,
   px = 2,
   speed = 0.3,
-  color = "#f0b90b",
+  color,
 }: {
   shape?: Shape;
   paused?: boolean;
@@ -52,6 +62,7 @@ export function Tide({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [live, setLive] = useState(false);
+  const accent = useSyncExternalStore(never, readAccent, () => ACCENT);
   // the server and the first client render assume WebGL, so the markup matches; the answer follows
   const canDraw = useSyncExternalStore(never, hasWebgl, () => true);
 
@@ -82,7 +93,7 @@ export function Tide({
         <Dithering
           style={{ width: "100%", height: "100%" }}
           colorBack="#00000000"
-          colorFront={color}
+          colorFront={color ?? accent}
           shape={shape}
           type="4x4"
           size={px}

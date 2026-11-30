@@ -6,8 +6,8 @@
    in the hero, the dot in the close), the one primary button in view, and the pool's own money: an
    advance, a repayment to the pool, the pool's series in a chart. Everything else is ink, muted and
    faint on three surface steps. Status colours (good, info, danger) are a separate system, kept quiet
-   on purpose: a soft coral for a loss, a sage for a settled or credited job, a steel blue for work in
-   progress. They only ever colour a word, a chip tint or a thin line, never a filled panel. */
+   on purpose: a muted brick red for a loss (a true red, so it never reads as a second orange beside the
+   yellow), a sage for a settled or credited job, a steel blue for work in progress. They only ever colour a word, a chip tint or a thin line, never a filled panel. */
 @theme {
   --color-bg: #0b0e11;
   --color-surface: #12161b;
@@ -21,7 +21,7 @@
   --color-accent: #f0b90b;
   --color-accent-hi: #fcd535;
   --color-accent-ink: #181200;
-  --color-danger: #e5866f;
+  --color-danger: #da6b6e;
   --color-good: #8cc5a3;
   --color-info: #93b2db;
 
@@ -77,7 +77,7 @@
   --color-ink: #15171a;
   --color-muted: #4c545e;
   --color-faint: #68707b;
-  --color-danger: #b0472f;
+  --color-danger: #b3363d;
   --color-good: #2f6f4e;
   --color-info: #355f96;
   --accent-fg: #8a5e00;
@@ -383,7 +383,7 @@ html[data-reveal] .rv[data-in="go"] {
   animation-delay: calc(var(--i, 0) * 160ms + 280ms);
 }
 .flow-row[data-flow="pool"] {
-  --flow: rgb(240 185 11 / 0.95);
+  --flow: color-mix(in srgb, var(--color-accent) 95%, transparent);
 }
 .flow-row[data-flow="loss"] {
   --flow: var(--color-danger);
@@ -552,7 +552,7 @@ html.lenis body {
     translate: calc(var(--p, 0) * (var(--w) - 2 * var(--gap) - 56px) - 50%) 0;
     will-change: translate;
     opacity: 0;
-    box-shadow: 0 0 10px rgb(240 185 11 / 0.75);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--color-accent) 75%, transparent);
     transition: opacity 300ms var(--ease-out);
   }
   .nav[data-solid] .nav-float {
@@ -634,7 +634,7 @@ html.lenis body {
   .card-dither {
     background-image:
       radial-gradient(460px 230px at 100% 0%, transparent 0%, color-mix(in srgb, var(--color-surface) 60%, transparent) 45%, var(--color-surface) 100%),
-      radial-gradient(rgb(240 185 11 / 0.38) 1px, transparent 1.5px);
+      radial-gradient(color-mix(in srgb, var(--color-accent) 38%, transparent) 1px, transparent 1.5px);
     background-size:
       auto,
       5px 5px;
@@ -692,13 +692,13 @@ html.lenis body {
   .btn-primary {
     color: var(--color-accent-ink);
     background-color: var(--color-accent);
-    background-image: linear-gradient(180deg, #ffe066 0%, #f3bd10 52%, #e2ab05 100%);
+    background-image: linear-gradient(180deg, var(--color-accent-hi) 0%, var(--color-accent) 52%, color-mix(in srgb, var(--color-accent) 90%, #000) 100%);
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 0.65),
       inset 0 -1px 0 rgb(0 0 0 / 0.22),
       0 0 0 1px var(--primary-ring),
       0 1px 2px rgb(0 0 0 / 0.6),
-      0 12px 28px -12px rgb(240 185 11 / 0.55);
+      0 12px 28px -12px color-mix(in srgb, var(--color-accent) 55%, transparent);
   }
   .btn-primary::before {
     content: "";
@@ -707,7 +707,7 @@ html.lenis body {
     z-index: -1;
     border-radius: inherit;
     pointer-events: none;
-    background-image: radial-gradient(rgb(24 18 0 / 0.5) 1px, transparent 1.35px);
+    background-image: radial-gradient(color-mix(in srgb, var(--color-accent-ink) 50%, transparent) 1px, transparent 1.35px);
     background-size: 4px 4px;
     -webkit-mask-image: linear-gradient(100deg, transparent 0%, #000 35%, #000 65%, transparent 100%);
     mask-image: linear-gradient(100deg, transparent 0%, #000 35%, #000 65%, transparent 100%);
@@ -742,7 +742,7 @@ html.lenis body {
         inset 0 -1px 0 rgb(0 0 0 / 0.22),
         0 0 0 1px var(--primary-ring),
         0 2px 4px rgb(0 0 0 / 0.6),
-        0 16px 36px -12px rgb(240 185 11 / 0.75);
+        0 16px 36px -12px color-mix(in srgb, var(--color-accent) 75%, transparent);
     }
     .btn-primary:hover::before {
       -webkit-mask-position: 340% 0;
@@ -765,7 +765,7 @@ html.lenis body {
       inset 0 1px 0 rgb(255 255 255 / 0.4),
       inset 0 -1px 0 rgb(0 0 0 / 0.22),
       0 0 0 1px var(--primary-ring),
-      0 4px 12px -8px rgb(240 185 11 / 0.5);
+      0 4px 12px -8px color-mix(in srgb, var(--color-accent) 50%, transparent);
   }
 
   /* Link: a quiet underline; on hover an ink underline draws in from the left. A link built without
@@ -866,7 +866,7 @@ html.lenis body {
 
   /* The part of a bar that a cap or a limit held back: hatched, never a solid colour. */
   .calc-held {
-    background-image: repeating-linear-gradient(135deg, rgb(240 185 11 / 0.55) 0 2px, transparent 2px 6px);
+    background-image: repeating-linear-gradient(135deg, color-mix(in srgb, var(--color-accent) 55%, transparent) 0 2px, transparent 2px 6px);
   }
 
   /* Past a bytecode ceiling: the zone no transaction can reach. */
@@ -1012,7 +1012,7 @@ html.lenis body {
     background: var(--color-bg);
   }
   ::selection {
-    background: rgb(240 185 11 / 0.3);
+    background: color-mix(in srgb, var(--color-accent) 30%, transparent);
     color: var(--color-ink);
   }
   :focus-visible {
