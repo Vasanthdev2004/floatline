@@ -3,7 +3,6 @@ pragma solidity ^0.8.26;
 
 import {Test} from "forge-std/Test.sol";
 import {JobVault} from "../src/JobVault.sol";
-import {FloatPool} from "../src/FloatPool.sol";
 import {AgentIdGate} from "../src/AgentIdGate.sol";
 import {MockUSDT} from "./mocks/MockUSDT.sol";
 import {MockRegistry} from "./mocks/MockRegistry.sol";
@@ -12,13 +11,12 @@ contract SixDecimalToken {
     uint8 public constant decimals = 6;
 }
 
-/// Starts from a bare deployment (nothing wired, capped or unpaused) to test the fail-closed
-/// defaults and every admin power in PERMISSIONS.
+/// Starts from a bare deployment (not capped, still paused) to test the fail-closed defaults
+/// and every admin power in PERMISSIONS. JobVault is the only contract.
 contract AdminTest is Test {
     MockUSDT usdt;
     MockRegistry registry;
     JobVault vault;
-    FloatPool pool;
 
     address constant SAFE = address(0x5AFE);
     address constant OP = address(0x0901);
@@ -32,57 +30,83 @@ contract AdminTest is Test {
         registry.setHandle(OP, "alice");
         registry.setHandle(CUST, "carol");
         vault = new JobVault(address(usdt), address(registry), SAFE);
-        pool = new FloatPool(address(usdt), address(registry), SAFE);
     }
 
-    // ── constructors ──
+    /// The launch runbook's two Safe transactions, then one funded job between OP and CUST.
+    function _liveFundedJob() internal returns (bytes32 id) {
+        vm.startPrank(SAFE);
+        vault.setMaxJobPayment(5e18);
+        vault.setPaused(false);
+        vm.stopPrank();
+
+        vm.prank(OP);
+        id = vault.createJob(bytes32(uint256(1)), CUST, OP, 3e18, 3e18, TERMS, uint64(block.timestamp + 1 days));
+        usdt.mint(CUST, 3e18);
+        vm.startPrank(CUST);
+        usdt.approve(address(vault), 3e18);
+        vault.fund(id);
+        vm.stopPrank();
+    }
+
+    // ── constructor ──
 
     function test_deploysPaused_uncapped_withSafeAsAdmin() public view {
         assertEq(vault.admin(), SAFE);
-        assertEq(pool.admin(), SAFE);
+        assertEq(vault.pendingAdmin(), address(0));
+        assertEq(vault.adminTransferAcceptableAt(), 0);
         assertTrue(vault.paused());
-        assertTrue(pool.paused());
         assertEq(vault.maxJobPayment(), 0);
-        assertEq(pool.maxTotalExposure(), 0);
-        assertEq(pool.maxAdvance(), 0);
-        assertTrue(pool.allowedDepositor(SAFE));
-        assertFalse(pool.allowedDepositor(address(this))); // the deployer gets nothing
+        assertEq(vault.totalEscrowed(), 0);
+        assertEq(vault.totalOutstanding(), 0);
+        assertEq(vault.totalWrittenOff(), 0);
         assertEq(address(vault.asset()), address(usdt));
-        assertEq(address(pool.asset()), address(usdt));
         assertEq(address(vault.registry()), address(registry));
-        assertEq(address(pool.registry()), address(registry));
+        // The deployer gets nothing: it is not the admin and holds no tokens.
+        assertTrue(vault.admin() != address(this));
+        assertEq(usdt.balanceOf(address(vault)), 0);
     }
 
     function test_constructor_rejectsNon18DecimalToken() public {
         address six = address(new SixDecimalToken());
         vm.expectRevert(JobVault.InvalidAssetDecimals.selector);
         new JobVault(six, address(registry), SAFE);
-        vm.expectRevert(FloatPool.InvalidAssetDecimals.selector);
-        new FloatPool(six, address(registry), SAFE);
     }
 
     function test_constructor_rejectsZeroAdmin_andCodelessRegistry() public {
         vm.expectRevert(JobVault.ZeroAddress.selector);
         new JobVault(address(usdt), address(registry), address(0));
-        vm.expectRevert(FloatPool.ZeroAddress.selector);
-        new FloatPool(address(usdt), address(registry), address(0));
+        vm.expectRevert(JobVault.ZeroAddress.selector);
+        new JobVault(address(0), address(registry), SAFE);
         vm.expectRevert(AgentIdGate.RegistryUnavailable.selector);
         new JobVault(address(usdt), address(0xdead), SAFE);
-        vm.expectRevert(AgentIdGate.RegistryUnavailable.selector);
-        new FloatPool(address(usdt), address(0xdead), SAFE);
     }
 
     function test_immutableLimits() public view {
+        // Job limits
         assertEq(vault.MIN_JOB_PAYMENT(), 2e18);
         assertEq(vault.MAX_JOB_PAYMENT(), 20e18);
+        assertEq(vault.MIN_DEADLINE_DELAY(), 1 hours);
+        assertEq(vault.MAX_DEADLINE_DELAY(), 7 days);
         assertEq(vault.REVIEW_PERIOD(), 3 days);
-        assertEq(pool.HARD_MAX_TOTAL_EXPOSURE(), 100e18);
-        assertEq(pool.HARD_MAX_ADVANCE(), 10e18);
-        assertEq(pool.STARTER_LIMIT(), 1.8e18);
-        assertEq(pool.MIN_ADVANCE(), 0.1e18);
-        assertEq(pool.MIN_CREDIT_PRINCIPAL(), 1e18);
-        assertEq(pool.FEE_BPS(), 200);
-        assertEq(pool.RESERVE_CUT_BPS(), 2000);
+        assertEq(vault.ADMIN_TRANSFER_DELAY(), 2 days);
+        assertEq(vault.MAX_ACTIVE_CLAIMS(), 1);
+        // Rate curve
+        assertEq(vault.BASE_BPS(), 5000);
+        assertEq(vault.GROWTH_BPS(), 500);
+        assertEq(vault.PENALTY_BPS(), 1500);
+        assertEq(vault.FLOOR_BPS(), 3000);
+        assertEq(vault.CAP_BPS(), 8500);
+        // Per-ID limit and amounts
+        assertEq(vault.STARTER_LIMIT(), 1.8e18);
+        assertEq(vault.LIMIT_STEP(), 0.5e18);
+        assertEq(vault.MAX_ID_LIMIT(), 10e18);
+        assertEq(vault.MIN_ADVANCE(), 0.1e18);
+        assertEq(vault.MIN_CREDIT_PRINCIPAL(), 1e18);
+        assertEq(vault.PAIR_CREDIT_CAP(), 1);
+        // Negotiation
+        assertEq(vault.MAX_ASKS(), 3);
+        assertEq(vault.MIN_RELEASE_BPS(), 2500);
+        assertEq(vault.MAX_CREDITS_GRANTED(), 3);
     }
 
     // ── only the Safe ──
@@ -92,61 +116,118 @@ contract AdminTest is Test {
         vm.expectRevert(JobVault.NotAuthorized.selector);
         vault.setPaused(true);
         vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.setPaused(false);
+        vm.expectRevert(JobVault.NotAuthorized.selector);
         vault.setMaxJobPayment(5e18);
         vm.expectRevert(JobVault.NotAuthorized.selector);
-        vault.wireFloatPool(address(pool));
-        vm.expectRevert(JobVault.NotAuthorized.selector);
         vault.transferAdmin(STRANGER);
+        vm.expectRevert(JobVault.NotPendingAdmin.selector);
+        vault.acceptAdmin();
         vm.expectRevert(JobVault.NotAuthorized.selector);
         vault.resolveDispute(bytes32(0), true);
-
-        vm.expectRevert(FloatPool.NotAuthorized.selector);
-        pool.setPaused(false);
-        vm.expectRevert(FloatPool.NotAuthorized.selector);
-        pool.setCaps(100e18, 2e18);
-        vm.expectRevert(FloatPool.NotAuthorized.selector);
-        pool.executeCapsRaise();
-        vm.expectRevert(FloatPool.NotAuthorized.selector);
-        pool.cancelCapsRaise();
-        vm.expectRevert(FloatPool.NotAuthorized.selector);
-        pool.wireJobVault(address(vault));
-        vm.expectRevert(FloatPool.NotAuthorized.selector);
-        pool.setDepositorAllowed(STRANGER, true);
-        vm.expectRevert(FloatPool.NotAuthorized.selector);
-        pool.grantAdvanceEligibleCustomer(CUST);
-        vm.expectRevert(FloatPool.NotAuthorized.selector);
-        pool.revokeAdvanceEligibleCustomer(1);
-        vm.expectRevert(FloatPool.NotAuthorized.selector);
-        pool.transferAdmin(STRANGER);
-
-        // Only the wired vault can repay or write off.
-        vm.expectRevert(FloatPool.NotWired.selector);
-        pool.repayAdvance(bytes32(0), 0, true);
         vm.stopPrank();
 
-        vm.prank(SAFE);
-        pool.wireJobVault(address(vault));
+        // Nor any part in someone else's job: no ask, no answer, no exit.
+        bytes32 id = _liveFundedJob();
+        vm.prank(OP);
+        uint8 askNo = vault.requestAdvance(id, 1e18, bytes32(0));
+
+        registry.setHandle(STRANGER, "mallory"); // even with an Agent ID of its own
         vm.startPrank(STRANGER);
-        vm.expectRevert(FloatPool.NotJobVault.selector);
-        pool.repayAdvance(bytes32(0), 0, true);
-        vm.expectRevert(FloatPool.NotJobVault.selector);
-        pool.writeOff(bytes32(0));
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.requestAdvance(id, 1e18, bytes32(0));
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.declineAdvance(id, askNo, 0, bytes32(0));
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.releaseAdvance(id, askNo, 1e18, bytes32(0));
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.startWork(id);
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.refund(id);
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.cancel(id);
         vm.stopPrank();
+
+        assertEq(usdt.balanceOf(STRANGER), 0);
+        assertEq(usdt.balanceOf(address(vault)), 3e18);
+    }
+
+    /// The Safe cannot ask, decline or release, and so cannot move escrow early or change an
+    /// amount or a payee. Only the job's operator asks, and only its customer answers.
+    function test_safeHasNoNegotiationPower() public {
+        bytes32 id = _liveFundedJob();
+
+        // Asking needs an Agent ID, and then it must be the job's operator.
+        vm.prank(SAFE);
+        vm.expectRevert(abi.encodeWithSelector(AgentIdGate.AgentIdRequired.selector, SAFE));
+        vault.requestAdvance(id, 1e18, bytes32(0));
+        registry.setHandle(SAFE, "team-safe"); // even a Safe that holds one
+        vm.prank(SAFE);
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.requestAdvance(id, 1e18, bytes32(0));
+
+        vm.prank(OP);
+        uint8 askNo = vault.requestAdvance(id, 1.5e18, bytes32(0));
+
+        vm.startPrank(SAFE);
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.releaseAdvance(id, askNo, 1.5e18, bytes32(0));
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.releaseAdvance(id, askNo, 0.375e18, bytes32(0));
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.declineAdvance(id, askNo, 0, bytes32(0));
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.declineAdvance(id, askNo, 1e18, bytes32(0));
+        // Before the deadline the Safe cannot refund a live job either.
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.refund(id);
+        vm.stopPrank();
+
+        // The ask is still open, untouched, and nothing left the vault.
+        (uint128 openAsk, uint128 released, uint8 asks) = vault.advances(id);
+        assertEq(openAsk, 1.5e18);
+        assertEq(released, 0);
+        assertEq(asks, 1);
+        assertEq(usdt.balanceOf(address(vault)), 3e18);
+        assertEq(usdt.balanceOf(OP), 0);
+        assertEq(usdt.balanceOf(SAFE), 0);
+
+        // Pausing does not hand the Safe a way in; it only stops new asks and releases.
+        vm.prank(SAFE);
+        vault.setPaused(true);
+        vm.prank(SAFE);
+        vm.expectRevert(JobVault.EnforcedPause.selector);
+        vault.releaseAdvance(id, askNo, 1.5e18, bytes32(0));
+        vm.prank(CUST);
+        vm.expectRevert(JobVault.EnforcedPause.selector);
+        vault.releaseAdvance(id, askNo, 1.5e18, bytes32(0));
+        vm.prank(SAFE);
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.declineAdvance(id, askNo, 0, bytes32(0));
+
+        // The customer's own answer still works while paused.
+        vm.prank(CUST);
+        vault.declineAdvance(id, askNo, 0, bytes32(0));
+        (openAsk,,) = vault.advances(id);
+        assertEq(openAsk, 0);
+        assertEq(usdt.balanceOf(SAFE), 0);
     }
 
     // ── vault configuration ──
 
-    function test_vault_cannotUnpause_untilWiredAndCapped() public {
+    /// Unpausing needs only the job cap (maxJobPayment).
+    function test_vault_cannotUnpause_untilCapped() public {
         vm.startPrank(SAFE);
-        vm.expectRevert(JobVault.NotWired.selector);
-        vault.setPaused(false);
-        vault.wireFloatPool(address(pool));
         vm.expectRevert(JobVault.CapNotSet.selector);
         vault.setPaused(false);
+        assertTrue(vault.paused());
         vault.setMaxJobPayment(5e18);
         vault.setPaused(false);
         assertFalse(vault.paused());
         vault.setPaused(true); // pausing is always allowed
+        assertTrue(vault.paused());
+        vault.setPaused(false);
+        assertFalse(vault.paused());
         vm.stopPrank();
     }
 
@@ -159,188 +240,75 @@ contract AdminTest is Test {
         vault.setMaxJobPayment(2e18);
         vault.setMaxJobPayment(20e18); // applies immediately, both directions
         assertEq(vault.maxJobPayment(), 20e18);
-        vm.stopPrank();
-    }
-
-    function test_wiring_isSetOnce_andChecksTokenAndRegistry() public {
-        MockUSDT otherToken = new MockUSDT();
-        MockRegistry otherRegistry = new MockRegistry();
-        FloatPool poolOtherToken = new FloatPool(address(otherToken), address(registry), SAFE);
-        FloatPool poolOtherRegistry = new FloatPool(address(usdt), address(otherRegistry), SAFE);
-        JobVault vaultOtherToken = new JobVault(address(otherToken), address(registry), SAFE);
-
-        vm.startPrank(SAFE);
-        vm.expectRevert(JobVault.ConfigurationMismatch.selector);
-        vault.wireFloatPool(address(poolOtherToken));
-        vm.expectRevert(JobVault.ConfigurationMismatch.selector);
-        vault.wireFloatPool(address(poolOtherRegistry));
-        vm.expectRevert(JobVault.ZeroAddress.selector);
-        vault.wireFloatPool(address(0));
-        vm.expectRevert(FloatPool.ConfigurationMismatch.selector);
-        pool.wireJobVault(address(vaultOtherToken));
-        vm.expectRevert(FloatPool.ConfigurationMismatch.selector);
-        pool.wireJobVault(address(usdt)); // not a vault at all
-
-        vault.wireFloatPool(address(pool));
-        pool.wireJobVault(address(vault));
-        vm.expectRevert(JobVault.AlreadyWired.selector);
-        vault.wireFloatPool(address(pool));
-        vm.expectRevert(FloatPool.AlreadyWired.selector);
-        pool.wireJobVault(address(vault));
+        vault.setMaxJobPayment(5e18);
+        assertEq(vault.maxJobPayment(), 5e18);
         vm.stopPrank();
     }
 
     function test_unconfiguredVault_takesNoJobs() public {
-        vm.startPrank(SAFE);
-        vault.wireFloatPool(address(pool));
-        vm.stopPrank();
+        uint64 deadline = uint64(block.timestamp + 1 days);
         // Paused at deploy.
         vm.prank(OP);
         vm.expectRevert(JobVault.EnforcedPause.selector);
-        vault.createJob(bytes32(uint256(1)), CUST, OP, 3e18, 3e18, TERMS, uint64(block.timestamp + 1 days));
-    }
-
-    // ── pool caps ──
-
-    function test_setCaps_firstIsImmediate_raiseWaitsTwoDays_lowerIsImmediate() public {
-        vm.startPrank(SAFE);
-        pool.setCaps(50e18, 2e18);
-        assertEq(pool.maxTotalExposure(), 50e18);
-        assertEq(pool.maxAdvance(), 2e18);
-
-        // raise: queued
-        pool.setCaps(100e18, 2e18);
-        assertEq(pool.maxTotalExposure(), 50e18);
-        assertEq(pool.capRaiseExecutableAt(), block.timestamp + 2 days);
-        vm.expectRevert(FloatPool.CapRaiseTimelocked.selector);
-        pool.executeCapsRaise();
-        vm.warp(block.timestamp + 2 days);
-        pool.executeCapsRaise();
-        assertEq(pool.maxTotalExposure(), 100e18);
-        assertEq(pool.capRaiseExecutableAt(), 0);
-
-        // lower: immediate, and it cancels a queued raise
-        pool.setCaps(100e18, 5e18);
-        assertEq(pool.maxAdvance(), 2e18);
-        pool.setCaps(40e18, 1e18);
-        assertEq(pool.maxTotalExposure(), 40e18);
-        assertEq(pool.maxAdvance(), 1e18);
-        assertEq(pool.capRaiseExecutableAt(), 0);
-        vm.expectRevert(FloatPool.NoCapRaiseQueued.selector);
-        pool.executeCapsRaise();
-
-        // raise one, lower the other: refused
-        vm.expectRevert(FloatPool.MixedCapChange.selector);
-        pool.setCaps(50e18, 0.5e18);
-
-        // cancel
-        pool.setCaps(50e18, 1e18);
-        pool.cancelCapsRaise();
-        vm.expectRevert(FloatPool.NoCapRaiseQueued.selector);
-        pool.cancelCapsRaise();
+        vault.createJob(bytes32(uint256(1)), CUST, OP, 3e18, 3e18, TERMS, deadline);
+        usdt.mint(CUST, 3e18);
+        vm.startPrank(CUST);
+        usdt.approve(address(vault), 3e18);
+        vm.expectRevert(JobVault.EnforcedPause.selector);
+        vault.postJob(bytes32(uint256(1)), 3e18, 3e18, TERMS, deadline);
         vm.stopPrank();
-    }
+        vm.prank(OP);
+        vm.expectRevert(JobVault.EnforcedPause.selector);
+        vault.requestAdvance(bytes32(uint256(1)), 1e18, bytes32(0));
 
-    function test_setCaps_cannotExceedBytecodeCeilings_orBeZero() public {
-        vm.startPrank(SAFE);
-        vm.expectRevert(FloatPool.AboveHardCap.selector);
-        pool.setCaps(100e18 + 1, 2e18);
-        vm.expectRevert(FloatPool.AboveHardCap.selector);
-        pool.setCaps(100e18, 10e18 + 1);
-        vm.expectRevert(FloatPool.ZeroAmount.selector);
-        pool.setCaps(0, 2e18);
-        vm.expectRevert(FloatPool.ZeroAmount.selector);
-        pool.setCaps(100e18, 0);
-        pool.setCaps(100e18, 10e18);
-        vm.stopPrank();
-    }
-
-    // ── deposits: team only ──
-
-    function test_deposit_callerAndReceiverMustBothBeAllowed() public {
-        usdt.mint(SAFE, 10e18);
-        usdt.mint(STRANGER, 10e18);
+        // Capped but still paused: still nothing.
         vm.prank(SAFE);
-        usdt.approve(address(pool), type(uint256).max);
-        vm.prank(STRANGER);
-        usdt.approve(address(pool), type(uint256).max);
-
-        vm.startPrank(SAFE);
-        vm.expectRevert(FloatPool.EnforcedPause.selector); // paused at deploy
-        pool.deposit(1e18, SAFE);
-        pool.setPaused(false);
-        vm.expectRevert(FloatPool.DepositorNotAllowed.selector);
-        pool.deposit(1e18, STRANGER); // allowed caller, outside receiver
-        pool.deposit(5e18, SAFE);
-        vm.stopPrank();
-
-        vm.prank(STRANGER);
-        vm.expectRevert(FloatPool.DepositorNotAllowed.selector);
-        pool.deposit(1e18, SAFE); // outside caller, allowed receiver
-
-        vm.prank(SAFE);
-        pool.setDepositorAllowed(STRANGER, true);
-        vm.prank(STRANGER);
-        pool.deposit(1e18, STRANGER);
-        assertEq(pool.totalAssets(), 6e18);
-
-        // Removing a depositor never touches shares it already holds.
-        vm.prank(SAFE);
-        pool.setDepositorAllowed(STRANGER, false);
-        vm.prank(STRANGER);
-        pool.withdraw(1e18, STRANGER, STRANGER);
-        assertEq(usdt.balanceOf(STRANGER), 10e18);
-    }
-
-    // ── advance-eligible customers ──
-
-    function test_grantCustomer_derivesIdFromRegistry_rejectsNonHolder() public {
-        vm.startPrank(SAFE);
-        vm.expectRevert(abi.encodeWithSelector(AgentIdGate.AgentIdRequired.selector, STRANGER));
-        pool.grantAdvanceEligibleCustomer(STRANGER);
-
-        pool.grantAdvanceEligibleCustomer(CUST);
-        uint256 carol = uint256(keccak256(bytes("carol")));
-        assertTrue(pool.advanceEligibleCustomer(carol));
-        pool.revokeAdvanceEligibleCustomer(carol);
-        assertFalse(pool.advanceEligibleCustomer(carol));
-        vm.stopPrank();
+        vault.setMaxJobPayment(5e18);
+        vm.prank(OP);
+        vm.expectRevert(JobVault.EnforcedPause.selector);
+        vault.createJob(bytes32(uint256(1)), CUST, OP, 3e18, 3e18, TERMS, deadline);
+        assertEq(usdt.balanceOf(address(vault)), 0);
     }
 
     // ── admin handoff ──
 
-    function test_adminTransfer_twoStep_twoDayDelay_onBothContracts() public {
+    function test_adminTransfer_twoStep_twoDayDelay() public {
         address next = address(0x4E77);
         vm.startPrank(SAFE);
         vault.transferAdmin(next);
-        pool.transferAdmin(next);
         vm.expectRevert(JobVault.ZeroAddress.selector);
         vault.transferAdmin(address(0));
         vm.stopPrank();
+        assertEq(vault.pendingAdmin(), next);
+        assertEq(vault.adminTransferAcceptableAt(), block.timestamp + 2 days);
 
-        vm.startPrank(next);
+        vm.prank(next);
         vm.expectRevert(JobVault.AdminTransferTimelocked.selector);
         vault.acceptAdmin();
-        vm.expectRevert(FloatPool.AdminTransferTimelocked.selector);
-        pool.acceptAdmin();
-        vm.stopPrank();
 
         vm.prank(STRANGER);
         vm.expectRevert(JobVault.NotPendingAdmin.selector);
         vault.acceptAdmin();
 
         vm.warp(block.timestamp + 2 days);
-        vm.startPrank(next);
+        vm.prank(next);
         vault.acceptAdmin();
-        pool.acceptAdmin();
-        vm.stopPrank();
         assertEq(vault.admin(), next);
-        assertEq(pool.admin(), next);
+        assertEq(vault.pendingAdmin(), address(0));
+        assertEq(vault.adminTransferAcceptableAt(), 0);
 
         // The old admin has no powers left.
-        vm.prank(SAFE);
+        vm.startPrank(SAFE);
         vm.expectRevert(JobVault.NotAuthorized.selector);
         vault.setPaused(true);
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.setMaxJobPayment(5e18);
+        vm.stopPrank();
+
+        // The new one does.
+        vm.prank(next);
+        vault.setMaxJobPayment(5e18);
+        assertEq(vault.maxJobPayment(), 5e18);
     }
 
     function test_adminTransfer_canBeCancelled() public {
@@ -350,9 +318,11 @@ contract AdminTest is Test {
         vault.transferAdmin(SAFE); // cancels
         vm.stopPrank();
         assertEq(vault.pendingAdmin(), address(0));
+        assertEq(vault.adminTransferAcceptableAt(), 0);
         vm.warp(block.timestamp + 2 days);
         vm.prank(next);
         vm.expectRevert(JobVault.NotPendingAdmin.selector);
         vault.acceptAdmin();
+        assertEq(vault.admin(), SAFE);
     }
 }
