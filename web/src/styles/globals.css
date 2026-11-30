@@ -2,9 +2,9 @@
 
 /* Floatline design system. One token set for the home page and the data pages.
 
-   Colour discipline: yellow (accent) belongs to the pool. It is the brand ground (the dithered tide
-   in the hero, the dot in the close), the one primary button in view, and the pool's own money: an
-   advance, a repayment to the pool, the pool's series in a chart. Everything else is ink, muted and
+   Colour discipline: yellow (accent) belongs to money released early. It is the brand ground (the
+   dithered tide in the hero, the dot in the close), the one primary button in view, and the early
+   release itself: the part of the price a customer released before the job ended, in a bar or a chart. Everything else is ink, muted and
    faint on three surface steps. Status colours (good, info, danger) are a separate system, kept quiet
    on purpose: a muted brick red for a loss (a true red, so it never reads as a second orange beside the
    yellow), a sage for a settled or credited job, a steel blue for work in progress. They only ever colour a word, a chip tint or a thin line, never a filled panel. */
@@ -45,7 +45,7 @@
    here so both themes share one set of rules. */
 :root {
   color-scheme: dark;
-  /* the pool's yellow as ink: text and thin lines on the page (the fill stays --color-accent) */
+  /* the brand yellow as ink: text and thin lines on the page (the fill stays --color-accent) */
   --accent-fg: #f0b90b;
   /* the tile behind a wallet's pixel mark: dark in both themes, so every mark reads the same */
   --face: #232a33;
@@ -360,8 +360,8 @@ html[data-reveal] .rv[data-in="go"] {
 }
 
 /* The hero receipt plays its money in order (site/explorer.tsx). Each transfer row rises in a beat
-   after the one before (--i), and a short light runs along its foot from payer to payee: yellow into
-   the pool, red for a write-off. Then the split bar grows and the credit line comes up (--d). It runs
+   after the one before (--i), and a short light runs along its foot from payer to payee: yellow for an
+   early release, red for a write-off. Then the split bar grows and the credit line comes up (--d). It runs
    once per showing; Replay remounts the receipt. Only transform and opacity move. */
 .flow-row {
   position: relative;
@@ -382,7 +382,7 @@ html[data-reveal] .rv[data-in="go"] {
   animation: flow-sweep 1050ms cubic-bezier(0.45, 0, 0.25, 1) both;
   animation-delay: calc(var(--i, 0) * 160ms + 280ms);
 }
-.flow-row[data-flow="pool"] {
+.flow-row[data-flow="early"] {
   --flow: color-mix(in srgb, var(--color-accent) 95%, transparent);
 }
 .flow-row[data-flow="loss"] {
@@ -629,7 +629,7 @@ html.lenis body {
     -webkit-mask-image: radial-gradient(var(--spot-r) circle at var(--mx, 50%) var(--my, 50%), #000 0%, transparent 100%);
     mask-image: radial-gradient(var(--spot-r) circle at var(--mx, 50%) var(--my, 50%), #000 0%, transparent 100%);
   }
-  /* The main card of a page carries the brand ground in one corner: dither dots in the pool's
+  /* The main card of a page carries the brand ground in one corner: dither dots in the brand
      yellow, fading out from the top right. The fade is a cover in the card's own colour. */
   .card-dither {
     background-image:

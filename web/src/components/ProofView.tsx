@@ -118,7 +118,7 @@ function Growth({ g, now }: { g: GateInfo; now: number }) {
           target {g.target}
         </text>
         {xTicks.map((t, i) => (
-          <text key={t} x={x(t)} y={H - 8} textAnchor={i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"} className="fill-faint font-mono text-[11px]">
+          <text key={t} x={Math.min(x(t), W - pad.r)} y={H - 8} textAnchor={i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"} className="fill-faint font-mono text-[11px]">
             {fmtDay(t)}
           </text>
         ))}

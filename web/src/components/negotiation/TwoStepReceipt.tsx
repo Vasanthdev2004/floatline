@@ -22,7 +22,7 @@ function stepTitle(s: ReceiptStep): string {
   return s.kind === "release" ? "Release" : s.kind === "settlement" ? "Settlement" : "Refund";
 }
 
-export function TwoStepReceipt({ job, rules, op, cust }: { job: JobDetail; rules: Rules | null; op: string; cust: string }) {
+export function TwoStepReceipt({ job, rules, op, cust, now }: { job: JobDetail; rules: Rules | null; op: string; cust: string; now: number }) {
   const n = job.negotiation;
   const r = job.receipt;
   // /job/?id=…#breakdown lands here (links from the report and the home page)
@@ -53,8 +53,20 @@ export function TwoStepReceipt({ job, rules, op, cust }: { job: JobDetail; rules
     const released = n.released;
     const rest = amountFromWei(weiOf(job.price) - weiOf(released));
     const who = job.operator ? op : "whoever claims it";
+    // past the deadline an undelivered job can no longer be delivered, so it can only be refunded (A2)
+    const late = (job.status === "Funded" || job.status === "InProgress") && now > 0 && Date.parse(job.deadline) <= now;
     if (!isZero(released)) {
       rows.push({ key: "release", n: 1, title: `Release, ${when(job.advance.releasedAt)}`, amount: released, to: `JobVault → ${who}`, tx: job.advance.releasedTx, txUrl: job.advance.releasedTxUrl });
+    } else if (n.status === "Lapsed" || job.status === "Delivered" || late) {
+      // after delivery or the deadline nothing can be released, even on an ask still open (A2)
+      rows.push({
+        key: "release",
+        n: 1,
+        title: n.status === "Lapsed" ? `No release: ask #${n.openAskNo ?? n.asks} lapsed` : "No release",
+        amount: null,
+        to: job.status === "Delivered" ? "nothing can be released after delivery" : "nothing can be released after the deadline",
+        pending: true,
+      });
     } else {
       rows.push({
         key: "release",
@@ -65,7 +77,17 @@ export function TwoStepReceipt({ job, rules, op, cust }: { job: JobDetail; rules
         pending: true,
       });
     }
-    rows.push({
+    if (late) {
+      rows.push({
+        key: "refund",
+        n: 2,
+        title: "Refund, possible now: the deadline has passed",
+        amount: rest,
+        to: `JobVault → ${cust}`,
+        pending: true,
+        note: !isZero(released) ? <>with the {shown(released)} released early written off against {op}&apos;s Agent ID</> : <>nothing was released early</>,
+      });
+    } else rows.push({
       key: "settle",
       n: 2,
       title: job.status === "Created" ? "Settlement, once funded and delivered" : job.status === "Delivered" ? `Settlement, when ${cust} accepts or the review ends` : "Settlement, after delivery",

@@ -120,7 +120,7 @@ export function EscrowBar({ job, cap, op, cust, now }: { job: JobDetail; cap: Ca
         })}
         {cap && capShare !== null ? (
           <div aria-hidden className="absolute -bottom-2 -top-[26px] w-0 border-l-[1.5px] border-dashed border-ink" style={{ left: `${capShare * 100}%` }}>
-            <span className={cn("t-mono absolute top-0 whitespace-nowrap bg-surface text-[11.5px] font-medium leading-4 text-ink", flip ? "right-1.5 pl-1" : "left-1.5 pr-1")}>{capLabel}</span>
+            <span className={cn("t-mono absolute top-0 whitespace-nowrap bg-surface text-[11.5px] font-medium leading-4 text-ink", flip ? "right-1.5 pl-1" : capShare > 0.35 ? "left-1.5 pr-1 max-sm:left-auto max-sm:right-1.5 max-sm:pl-1 max-sm:pr-0" : "left-1.5 pr-1")}>{capLabel}</span>
           </div>
         ) : null}
       </div>

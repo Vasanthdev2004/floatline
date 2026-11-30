@@ -1,5 +1,6 @@
 import { cn } from "@/lib/utils";
 import type { Job } from "@/lib/api";
+import { advanceStatusState } from "@/lib/negotiation";
 
 // Status is its own small system, separate from the brand yellow, and it is said in words, with no
 // coloured dots. In a row it is the word alone: red for written off and disputed, grey once a job has
@@ -18,12 +19,6 @@ const JOB: Record<string, [string, StatusTone]> = {
   Posted: ["Open to claim", "open"],
 };
 
-const ADVANCE: Record<string, [string, StatusTone]> = {
-  Issued: ["Advance out", "working"],
-  Repaid: ["Repaid", "good"],
-  WrittenOff: ["Written off", "danger"],
-};
-
 const OPEN = new Set(["Posted", "Created", "Funded", "InProgress", "Delivered"]);
 
 /** The word and tone of a job status. A dispute on an open job is shown as "Disputed". */
@@ -31,8 +26,9 @@ export function jobState(status: string, disputed?: boolean): [string, StatusTon
   if (disputed && OPEN.has(status)) return ["Disputed", "danger"];
   return JOB[status] || [status, "ended"];
 }
+/** The word and tone of an early-payment status (spec 19, A8): the same words as lib/negotiation. */
 export function advanceState(status: string): [string, StatusTone] {
-  return ADVANCE[status] || [status, "ended"];
+  return advanceStatusState(status);
 }
 
 /** The word alone: for table rows and lists. */

@@ -1017,7 +1017,7 @@ function EscrowBar({ n }: { n: Neg }) {
             <span
               className={cn(
                 "absolute top-0 whitespace-nowrap bg-surface font-mono text-[11.5px] font-medium leading-4 text-ink",
-                cap > 62 ? "right-1.5 pl-1" : "left-1.5 pr-1",
+                cap > 62 ? "right-1.5 pl-1" : cap > 35 ? "left-1.5 pr-1 max-sm:left-auto max-sm:right-1.5 max-sm:pl-1 max-sm:pr-0" : "left-1.5 pr-1",
               )}
             >
               cap {n.cap.amount.usdt} · {limitedByTag(n.cap.by)}

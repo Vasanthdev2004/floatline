@@ -19,15 +19,6 @@ const WHAT =
 export const ADVANCE_LINE =
   "The holder who claims this can ask the customer for part of the price early, up to the cap its Agent ID record allows; the customer decides.";
 
-/**
- * @deprecated The pool and its customer eligibility are gone; use ADVANCE_LINE. Kept so a caller that
- * still passes a second argument compiles. On a posted job it returns the line without its full stop.
- */
-export function advanceOn(job: Pick<Job, "status">, ...legacy: unknown[]): { text: string } | null {
-  void legacy;
-  return job.status === "Posted" ? { text: ADVANCE_LINE.replace(/\.$/, "") } : null;
-}
-
 // JobVault keeps one clock per job: its deadline is the last moment a posted job can be claimed and
 // the moment its customer (or the team's Safe) can refund work that is not delivered yet. Claiming
 // does not restart it, so a late claim gets only what is left. Under 12 hours is short.

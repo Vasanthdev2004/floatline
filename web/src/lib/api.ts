@@ -20,7 +20,6 @@ import { keccak_256 } from "@noble/hashes/sha3";
 //   GET /api/quote?operator=&price=&customer=&budget=   Quote
 //   GET /api/reports?limit=                             Reports
 //   GET /api/documents/:hash                            the file's bytes (read with useDocument)
-//   GET /api/pool                                       301 to /api/rules: the pool is gone
 // A failed read answers { ok: false, error, message } with 400, 404, 429, 500 or 503; getJson
 // turns it into a Problem.
 

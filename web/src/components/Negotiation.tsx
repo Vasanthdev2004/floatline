@@ -220,7 +220,7 @@ export function Negotiation({ job, rules, now, reviewOver }: { job: JobDetail; r
               <Thread job={job} op={op} cust={cust} />
             </div>
             <div className="mt-9 grid gap-4 lg:grid-cols-[1.2fr_1fr]">
-              <TwoStepReceipt job={job} rules={rules} op={op} cust={cust} />
+              <TwoStepReceipt job={job} rules={rules} op={op} cust={cust} now={now} />
               <SayBox lines={sayLines(job, now)} jobId={job.jobId} />
             </div>
           </>

@@ -636,7 +636,7 @@ function Detail({ v, live, outcomes, onReplay }: { v: View; live: boolean; outco
         {v.lines.map((l, i) => (
           <div
             key={i}
-            data-flow={l.early ? "pool" : l.danger ? "loss" : undefined}
+            data-flow={l.early ? "early" : l.danger ? "loss" : undefined}
             style={{ "--i": i } as CSSProperties}
             className="flow-row grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-line px-4 py-3"
           >
