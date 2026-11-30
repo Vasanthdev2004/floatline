@@ -26,6 +26,7 @@ import {
   isAddress,
   isHex,
   toHex,
+  toBytes,
   parseEventLogs,
   BaseError,
   ContractFunctionRevertedError,
@@ -70,6 +71,13 @@ const VAULT_ABI = parseAbi([
   'function dispute(bytes32 jobId)',
   'function refund(bytes32 jobId)',
   'function cancel(bytes32 jobId)',
+  'function postJob(bytes32 jobSalt, uint256 customerPayment, uint256 maxOperatingBudget, bytes32 termsHash, uint64 deadline) returns (bytes32 jobId)',
+  'function claimJob(bytes32 jobId, bytes32 termsHash)',
+  'function cancelPosted(bytes32 jobId)',
+  'function derivePostedJobId(address customer, bytes32 jobSalt) view returns (bytes32)',
+  'function posted(bytes32 jobId) view returns (bool)',
+  'function activeClaims(uint256 agentId) view returns (uint256)',
+  'function MAX_ACTIVE_CLAIMS() view returns (uint256)',
   `function getJob(bytes32 jobId) view returns (${JOB_TUPLE})`,
   'function deriveJobId(address operator, bytes32 jobSalt) view returns (bytes32)',
   'function agentIdOf(address account) view returns (uint256)',
@@ -88,6 +96,8 @@ const VAULT_ABI = parseAbi([
   'function MIN_JOB_PAYMENT() view returns (uint256)',
   'function REVIEW_PERIOD() view returns (uint256)',
   'event JobCreated(bytes32 indexed jobId, address indexed customer, address indexed operator, uint256 customerPayment, uint256 maxOperatingBudget, bytes32 termsHash, uint64 deadline)',
+  'event JobPosted(bytes32 indexed jobId, address indexed customer, uint256 indexed customerId, uint256 customerPayment, uint256 maxOperatingBudget, bytes32 termsHash, uint64 deadline)',
+  'event JobClaimed(bytes32 indexed jobId, address indexed operator, uint256 indexed operatorId)',
   'event JobIdentityBound(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId)',
   'event JobFunded(bytes32 indexed jobId, uint256 amount)',
   'event WorkStarted(bytes32 indexed jobId)',
@@ -114,6 +124,8 @@ const VAULT_ABI = parseAbi([
   'error ReviewPeriodOver()',
   'error AlreadyDisputed()',
   'error NotDisputed()',
+  'error TermsMismatch()',
+  'error ClaimLimit()',
 ]);
 
 const POOL_ABI = parseAbi([
@@ -171,9 +183,9 @@ const REGISTRY_ABI = parseAbi([
   'function handleOf(address owner) view returns (string)',
 ]);
 
-const STATUS = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled'];
+const STATUS = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled', 'Posted'];
 const ADVANCE_STATUS = ['None', 'Issued', 'Repaid', 'WrittenOff'];
-const LIVE = new Set(['Created', 'Funded', 'InProgress', 'Delivered']);
+const LIVE = new Set(['Posted', 'Created', 'Funded', 'InProgress', 'Delivered']);
 
 /// Plain-language meaning of each revert, shown next to a failed simulation.
 const ERROR_HINTS = {
@@ -190,10 +202,12 @@ const ERROR_HINTS = {
   ZeroHash: 'A required hash (terms, receipt or delivery) is missing.',
   ZeroAmount: 'The amount must be greater than zero.',
   InvalidDeadline: 'The deadline must be between 1 hour and 7 days from now.',
-  JobExists: 'A job with this salt already exists for this operator. Use a new salt.',
+  JobExists: 'A job with this salt already exists for this wallet. Use a new salt.',
+  TermsMismatch: 'The terms hash given does not match the posted job. Re-read the job and hash the exact terms file before claiming.',
+  ClaimLimit: 'This Agent ID already holds a claimed posted job that has not ended. Deliver it and get it settled, or refund it, first.',
   UnknownJob: 'No job with this ID exists on this contract.',
   AlreadyFunded: 'This job is already funded.',
-  InvalidStatus: 'The job is not in the right state for this step.',
+  InvalidStatus: 'The job is not in the right state for this step (for example, a posted job someone else already claimed).',
   JobDeadlinePassed: 'The job deadline has passed, so it can no longer be funded or advanced against.',
   ReceiptAlreadyUsed: 'This receipt hash was already recorded. Each purchase can be recorded once.',
   ReviewPeriodOpen: 'The 3-day review period is still open; the operator cannot finalize yet.',
@@ -316,6 +330,18 @@ function deriveJobId(cfg, operator, salt) {
   );
 }
 
+const POSTED_TAG = keccak256(toBytes('floatline.posted-job'));
+
+/// The ID of a job a customer posts: same inputs as JobVault.derivePostedJobId.
+function derivePostedJobId(cfg, customer, salt) {
+  return keccak256(
+    encodeAbiParameters(
+      [{ type: 'uint256' }, { type: 'address' }, { type: 'address' }, { type: 'bytes32' }, { type: 'bytes32' }],
+      [BigInt(cfg.chainId), contractAddress(cfg, 'jobVault'), customer, salt, POSTED_TAG],
+    ),
+  );
+}
+
 function receiptHash(cfg, txHash, logIndex) {
   return keccak256(
     encodeAbiParameters(
@@ -354,7 +380,7 @@ function jobView(jobId, j) {
     jobId,
     status: STATUS[j.status],
     customer: j.customer,
-    operator: j.operator,
+    operator: j.operator === ZERO ? null : j.operator,
     price: money(j.customerPayment),
     budget: money(j.maxOperatingBudget),
     expensesRecorded: money(j.onchainExpenses),
@@ -363,7 +389,7 @@ function jobView(jobId, j) {
     deadline: iso(j.deadline),
     deadlinePassed: Number(j.deadline) * 1000 <= Date.now(),
     customerAgentId: toHex(j.customerId, { size: 32 }),
-    operatorAgentId: toHex(j.operatorId, { size: 32 }),
+    operatorAgentId: j.operatorId === 0n ? null : toHex(j.operatorId, { size: 32 }),
   };
 }
 
@@ -371,7 +397,7 @@ function jobView(jobId, j) {
 // calldata
 // ─────────────────────────────────────────────────────────────────────────────
 
-const VAULT_JOB_CALLS = new Set(['fund', 'startWork', 'acceptDelivery', 'finalizeDelivery', 'dispute', 'refund', 'cancel']);
+const VAULT_JOB_CALLS = new Set(['fund', 'startWork', 'acceptDelivery', 'finalizeDelivery', 'dispute', 'refund', 'cancel', 'cancelPosted']);
 
 async function cmdCalldata(cfg, fn, opt) {
   if (!fn) throw new UserError('usage: calldata <function> [options]');
@@ -410,14 +436,66 @@ async function cmdCalldata(cfg, fn, opt) {
       termsHash,
       deadline: iso(deadline),
     });
-  } else if (fn === 'approve') {
-    // Exact approval of the job price to the vault. Never unlimited.
+  } else if (fn === 'postJob') {
+    // The customer posts a job any other Agent ID holder can claim, escrowing the price now.
+    const price = usdt(need(opt, 'price'), '--price');
+    const budget = usdt(opt.budget === undefined ? need(opt, 'price') : need(opt, 'budget'), '--budget');
+    const termsHash = opt['terms-file'] ? hashFile(need(opt, 'terms-file')) : bytes32(need(opt, 'terms-hash'), '--terms-hash');
+    const hours = Number(opt['deadline-hours'] ?? 48);
+    if (!Number.isFinite(hours) || hours < 1.25 || hours > 167) {
+      throw new UserError('--deadline-hours must be between 1.25 and 167 (the contract allows 1 hour to 7 days; a margin is kept for clock drift)');
+    }
+    if (budget > price) throw new UserError('--budget cannot exceed --price');
+    const customer = addr(need(opt, 'from'), '--from');
+    const salt = opt.salt ? bytes32(opt.salt, '--salt') : toHex(randomBytes(32));
+    const deadline = BigInt(Math.floor(Date.now() / 1000) + Math.round(hours * 3600));
+    to = vault();
+    abi = VAULT_ABI;
+    args = [salt, price, budget, termsHash, deadline];
+    extra.jobId = derivePostedJobId(cfg, customer, salt);
+    extra.salt = salt;
+    extra.note = 'Approve exactly the price first (calldata approve --amount <price>). The price is escrowed when this is sent, and comes back with cancelPosted until someone claims the job.';
+    Object.assign(summary, { customer, price: money(price), budget: money(budget), termsHash, deadline: iso(deadline), claimableBy: 'any other Agent ID holder' });
+  } else if (fn === 'claimJob') {
+    // The operator takes a posted job. The terms hash must be the one the agent checked.
     const jobId = bytes32(need(opt, 'job'), '--job');
+    const termsHash = opt['terms-file'] ? hashFile(need(opt, 'terms-file')) : bytes32(need(opt, 'terms-hash'), '--terms-hash');
     const j = await getJob(cfg, jobId);
+    const view = jobView(jobId, j);
+    if (view.status !== 'Posted') throw new UserError(`job ${jobId} is ${view.status}, not Posted, so it cannot be claimed`);
+    if (j.termsHash.toLowerCase() !== termsHash.toLowerCase()) {
+      throw new UserError(`the terms hash ${termsHash} does not match the posted job's ${j.termsHash}. Do not claim: that terms file is not what the customer posted.`);
+    }
+    const eligible = await client(cfg).readContract({ address: pool(), abi: POOL_ABI, functionName: 'advanceEligibleCustomer', args: [j.customerId] });
+    to = vault();
+    abi = VAULT_ABI;
+    args = [jobId, termsHash];
+    Object.assign(summary, {
+      jobId,
+      customer: view.customer,
+      price: view.price,
+      budget: view.budget,
+      termsHash,
+      deadline: view.deadline,
+      advance: eligible
+        ? 'possible: the customer is advance-eligible (run quote after claiming)'
+        : 'none: this customer is not advance-eligible; the job still pays the full price on acceptance',
+    });
+    extra.note = 'An Agent ID holds one claimed posted job at a time, until it ends. Once claimed the job is Funded: draw any advance before starting work.';
+  } else if (fn === 'approve') {
+    // Exact approval to the vault: a created job's price, or the price of a job about to be posted. Never unlimited.
     to = contractAddress(cfg, 'usdt');
     abi = ERC20_ABI;
-    args = [vault(), j.customerPayment];
-    Object.assign(summary, { jobId, spender: vault(), amount: money(j.customerPayment), note: 'exact job price; not unlimited' });
+    if (opt.job !== undefined) {
+      const jobId = bytes32(need(opt, 'job'), '--job');
+      const j = await getJob(cfg, jobId);
+      args = [vault(), j.customerPayment];
+      Object.assign(summary, { jobId, spender: vault(), amount: money(j.customerPayment), note: 'exact job price; not unlimited' });
+    } else {
+      const amount = usdt(need(opt, 'amount'), '--amount');
+      args = [vault(), amount];
+      Object.assign(summary, { spender: vault(), amount: money(amount), note: 'exact price of the job about to be posted; not unlimited' });
+    }
   } else if (VAULT_JOB_CALLS.has(fn)) {
     const jobId = bytes32(need(opt, 'job'), '--job');
     to = vault();
@@ -583,6 +661,10 @@ async function cmdJob(cfg, opt) {
 
 function nextSteps(view, out) {
   switch (view.status) {
+    case 'Posted':
+      return view.deadlinePassed
+        ? ['The deadline passed before anyone claimed it. The customer can withdraw it (cancelPosted) to get the escrow back.']
+        : ['Any Agent ID holder other than the customer can claim it, after checking the terms file against termsHash.', 'The customer can withdraw it (cancelPosted) until someone claims it.'];
     case 'Created':
       return view.deadlinePassed
         ? ['Deadline passed before funding. Anyone on the job can cancel it.']
@@ -661,7 +743,8 @@ async function jobsFromApi(cfg, opt) {
     return body;
   };
   const params = {};
-  if (opt.open) params.status = 'open';
+  if (opt.posted) params.status = 'posted';
+  else if (opt.open) params.status = 'open';
   else if (opt.status) params.status = String(opt.status);
   const me = opt.mine ? addr(opt.mine, '--mine') : null;
   const operator = opt.operator ? addr(opt.operator, '--operator') : null;
@@ -673,14 +756,16 @@ async function jobsFromApi(cfg, opt) {
     jobId: j.jobId,
     status: j.status,
     customer: j.customer.address,
-    operator: j.operator.address,
+    operator: j.operator?.address ?? null,
     price: j.price.usdt,
+    budget: j.budget.usdt,
+    ...(j.status === 'Posted' ? { termsHash: j.termsHash, claimable: j.claimable, advanceEligibleCustomer: j.advanceEligibleCustomer } : {}),
     deadline: j.deadline,
     createdAt: j.createdAt,
     createdTx: j.createdTx,
   }));
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
-  if (operator) rows = rows.filter((r) => same(r.operator, operator));
+  if (operator) rows = rows.filter((r) => r.operator && same(r.operator, operator));
   if (customer) rows = rows.filter((r) => same(r.customer, customer));
   return { ok: true, source: 'api', total: rows.length, shown: Math.min(rows.length, limit), jobs: rows.slice(0, limit), indexedThroughBlock: body.indexedThrough };
 }
@@ -688,7 +773,8 @@ async function jobsFromApi(cfg, opt) {
 async function cmdJobs(cfg, opt) {
   if (cfg.apiUrl) return jobsFromApi(cfg, opt);
   const vault = contractAddress(cfg, 'jobVault');
-  const event = VAULT_ABI.find((x) => x.type === 'event' && x.name === 'JobCreated');
+  const created = VAULT_ABI.find((x) => x.type === 'event' && x.name === 'JobCreated');
+  const postedEvent = VAULT_ABI.find((x) => x.type === 'event' && x.name === 'JobPosted');
   const filters = [];
   if (opt.mine) {
     const me = addr(opt.mine, '--mine');
@@ -702,8 +788,22 @@ async function cmdJobs(cfg, opt) {
 
   const seen = new Map();
   for (const args of filters) {
-    for (const log of await getLogsChunked(cfg, { address: vault, event, args })) {
+    for (const log of await getLogsChunked(cfg, { address: vault, event: created, args })) {
       seen.set(log.args.jobId, log);
+    }
+    // Posted jobs index only the customer; a claimed job's operator is read from its state below.
+    const postedArgs = args?.customer ? { customer: args.customer } : undefined;
+    if (!args?.operator || args?.customer) {
+      for (const log of await getLogsChunked(cfg, { address: vault, event: postedEvent, args: postedArgs })) {
+        seen.set(log.args.jobId, log);
+      }
+    }
+  }
+  // An operator's claimed posted jobs: scan posted jobs and keep the ones it holds.
+  const claimedBy = opt.mine ? addr(opt.mine, '--mine') : opt.operator ? addr(opt.operator, '--operator') : null;
+  if (claimedBy) {
+    for (const log of await getLogsChunked(cfg, { address: vault, event: postedEvent })) {
+      if (!seen.has(log.args.jobId)) seen.set(log.args.jobId, log);
     }
   }
   const ids = [...seen.keys()];
@@ -722,6 +822,11 @@ async function cmdJobs(cfg, opt) {
     };
   });
   rows.sort((a, b) => b.createdBlock - a.createdBlock);
+  if (claimedBy) {
+    const me = claimedBy.toLowerCase();
+    rows = rows.filter((r) => (r.operator && r.operator.toLowerCase() === me) || (opt.mine && r.customer.toLowerCase() === me));
+  }
+  if (opt.posted) rows = rows.filter((r) => r.status === 'Posted');
   if (opt.open) rows = rows.filter((r) => LIVE.has(r.status));
   if (opt.status) rows = rows.filter((r) => r.status.toLowerCase() === String(opt.status).toLowerCase());
   const limit = opt.limit ? Number(opt.limit) : 50;
@@ -877,7 +982,8 @@ function cmdTerms(cfg, opt) {
       .split('|')
       .map((s) => s.trim())
       .filter(Boolean),
-    operator: addr(need(opt, 'operator'), '--operator'),
+    // A posted job has no operator yet: whoever claims it takes these terms.
+    operator: opt.posted ? 'any Agent ID holder who claims this posted job' : addr(need(opt, 'operator'), '--operator'),
     customer: addr(need(opt, 'customer'), '--customer'),
     priceUSDT: need(opt, 'price'),
     budgetUSDT: opt.budget === undefined ? need(opt, 'price') : need(opt, 'budget'),
@@ -930,25 +1036,29 @@ Reads
   status                                  contract state: paused, caps, pool numbers
   credit   --address <0x>                 Agent ID, advance rate, limit, headroom, balances
   job      --job <id>                     one job, its advance and the next steps
-  jobs     [--mine <0x>] [--operator <0x>] [--customer <0x>] [--open] [--status <s>] [--limit n]
+  jobs     [--mine <0x>] [--operator <0x>] [--customer <0x>] [--posted] [--open] [--status <s>] [--limit n]
+                                          --posted: jobs waiting for an operator to claim them
   quote    --job <id>                     the advance available on a funded job
   tx       --hash <0x>                    confirmed or not, decoded events, USDT transfers in order
   receipt  --tx <0x> --payer <0x> [--to <0x>]   receipt hash for a USDT payment to the merchant
 
 Files
-  terms    --out <file> --title .. --deliverable .. --criteria "a|b" --operator <0x> --customer <0x> --price <usdt> [--budget <usdt>] [--deadline-hours n]
+  terms    --out <file> --title .. --deliverable .. --criteria "a|b" (--operator <0x> | --posted) --customer <0x> --price <usdt> [--budget <usdt>] [--deadline-hours n]
   hash-file <path>                        keccak256 of a file (terms or deliverable)
   job-id   --operator <0x> --salt <0x>    the job ID a salt will produce
+  job-id   --posted --customer <0x> --salt <0x>   the ID of a job the customer posts
 
 Calldata (add --from <0x> to simulate and get the exact baw preview command)
   calldata createJob --operator <0x> --customer <0x> --price <usdt> [--budget <usdt>] (--terms-file <f> | --terms-hash <0x>) [--deadline-hours n] [--salt <0x>]
-  calldata approve          --job <id>    exact approval of the job price to JobVault
+  calldata postJob  --from <customer 0x> --price <usdt> [--budget <usdt>] (--terms-file <f> | --terms-hash <0x>) [--deadline-hours n] [--salt <0x>]
+  calldata claimJob         --job <id> (--terms-file <f> | --terms-hash <0x>)   take a posted job
+  calldata approve          --job <id> | --amount <usdt>   exact approval to JobVault (a job's price, or the price you will post)
   calldata fund             --job <id>
   calldata requestAdvance   --job <id>
   calldata startWork        --job <id>
   calldata recordExpense    --job <id> --amount <usdt> --receipt-hash <0x>
   calldata submitDelivery   --job <id> (--file <f> | --delivery-hash <0x>)
-  calldata acceptDelivery | dispute | finalizeDelivery | refund | cancel   --job <id>
+  calldata acceptDelivery | dispute | finalizeDelivery | refund | cancel | cancelPosted   --job <id>
 
 Merchant
   merchant catalog
@@ -997,7 +1107,9 @@ async function main() {
       out = { ok: true, file: resolve(pos[1] ?? need(opt, 'file')), hash: hashFile(pos[1] ?? need(opt, 'file')) };
       break;
     case 'job-id':
-      out = { ok: true, jobId: deriveJobId(cfg, addr(need(opt, 'operator'), '--operator'), bytes32(need(opt, 'salt'), '--salt')) };
+      out = opt.posted
+        ? { ok: true, jobId: derivePostedJobId(cfg, addr(need(opt, 'customer'), '--customer'), bytes32(need(opt, 'salt'), '--salt')) }
+        : { ok: true, jobId: deriveJobId(cfg, addr(need(opt, 'operator'), '--operator'), bytes32(need(opt, 'salt'), '--salt')) };
       break;
     case 'merchant':
       out = await cmdMerchant(cfg, pos[1], opt);

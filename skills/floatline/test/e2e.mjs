@@ -73,7 +73,7 @@ async function main() {
   const anvil = spawn(findAnvil(), ['--port', String(PORT), '--silent'], { stdio: 'ignore' });
   try {
     await waitForRpc();
-    const [admin, operator, customer, nobody, merchant] = await wallet.getAddresses();
+    const [admin, operator, customer, nobody, merchant, claimer] = await wallet.getAddresses();
 
     // ── deploy and configure, in the mainnet runbook order ──
     const usdt = await deploy('MockUSDT', [], admin);
@@ -264,6 +264,78 @@ async function main() {
     assert.equal(cli('job', '--job', `0x${'11'.repeat(32)}`).ok, false);
     assert.equal(cli('quote', '--job', jobId).available, false);
     ok('unknown job and unavailable quote are reported, not thrown');
+
+    // ── posted jobs: the customer posts and escrows, another holder claims ──
+    await write(registry, 'setHandle', [claimer, 'erin'], admin);
+    const postedTerms = join(dir, 'posted-terms.json');
+    const pt = cli('terms', '--out', postedTerms, '--title', 'Setup check', '--deliverable', 'A transcript of a clean install',
+      '--criteria', 'every step run|first failing step named', '--posted', '--customer', customer, '--price', '3', '--budget', '1');
+    assert.equal(pt.terms.operator, 'any Agent ID holder who claims this posted job');
+
+    const approvePost = cli('calldata', 'approve', '--amount', '3');
+    assert.equal(approvePost.summary.amount.usdt, '3.00');
+    await send(approvePost, customer);
+    const post = cli('calldata', 'postJob', '--from', customer, '--price', '3', '--budget', '1', '--terms-file', postedTerms, '--deadline-hours', '48');
+    assert.equal(post.simulation.ok, true);
+    assert.equal(post.jobId, cli('job-id', '--posted', '--customer', customer, '--salt', post.salt).jobId);
+    await send(post, customer);
+    const postedId = post.jobId;
+
+    const waiting = cli('job', '--job', postedId);
+    assert.equal(waiting.status, 'Posted');
+    assert.equal(waiting.operator, null);
+    assert.equal(waiting.operatorAgentId, null);
+    assert.ok(waiting.nextSteps[0].includes('claim'));
+    const queue = cli('jobs', '--posted');
+    assert.equal(queue.total, 1);
+    assert.equal(queue.jobs[0].jobId, postedId);
+    ok('postJob: exact approval, predicted ID, the job waits in the posted queue with no operator');
+
+    // Claiming is refused unless the terms the agent checked match the posted job.
+    const wrongTerms = cli('calldata', 'claimJob', '--job', postedId, '--terms-hash', `0x${'99'.repeat(32)}`, '--from', claimer);
+    assert.equal(wrongTerms.ok, false);
+    assert.ok(wrongTerms.error.includes('does not match'));
+    const noId = cli('calldata', 'claimJob', '--job', postedId, '--terms-file', postedTerms, '--from', nobody);
+    assert.equal(noId.simulation.ok, false);
+    assert.equal(noId.simulation.error, 'AgentIdRequired');
+    const ownJob = cli('calldata', 'claimJob', '--job', postedId, '--terms-file', postedTerms, '--from', customer);
+    assert.equal(ownJob.simulation.error, 'SameAgentId');
+    const claim = cli('calldata', 'claimJob', '--job', postedId, '--terms-file', postedTerms, '--from', claimer);
+    assert.equal(claim.simulation.ok, true);
+    assert.ok(claim.summary.advance.startsWith('possible'));
+    await send(claim, claimer);
+    const claimedJob = cli('job', '--job', postedId);
+    assert.equal(claimedJob.status, 'Funded');
+    assert.equal(getAddress(claimedJob.operator), getAddress(claimer));
+    assert.equal(cli('calldata', 'claimJob', '--job', postedId, '--terms-file', postedTerms, '--from', operator).ok, false);
+    ok('claimJob: wrong terms, no Agent ID and own job refused; the claim binds the operator and funds the job');
+
+    // erin is new: 50% of 3.00 is 1.50, the 1.00 budget binds.
+    assert.equal(cli('quote', '--job', postedId).principal.usdt, '1.00');
+    await send(cli('calldata', 'requestAdvance', '--job', postedId), claimer);
+
+    // One live claim per Agent ID; the customer withdraws a second posted job nobody took.
+    await send(cli('calldata', 'approve', '--amount', '2'), customer);
+    const second = cli('calldata', 'postJob', '--from', customer, '--price', '2', '--terms-file', postedTerms);
+    await send(second, customer);
+    const limited = cli('calldata', 'claimJob', '--job', second.jobId, '--terms-file', postedTerms, '--from', claimer);
+    assert.equal(limited.simulation.error, 'ClaimLimit');
+    const before = await pub.readContract({ address: usdt.address, abi: usdt.abi, functionName: 'balanceOf', args: [customer] });
+    await send(cli('calldata', 'cancelPosted', '--job', second.jobId), customer);
+    const after = await pub.readContract({ address: usdt.address, abi: usdt.abi, functionName: 'balanceOf', args: [customer] });
+    assert.equal(after - before, u('2'));
+    assert.equal(cli('job', '--job', second.jobId).status, 'Cancelled');
+
+    await send(cli('calldata', 'startWork', '--job', postedId), claimer);
+    const work = join(dir, 'posted-delivery.md');
+    writeFileSync(work, '# Clean install transcript\n');
+    await send(cli('calldata', 'submitDelivery', '--job', postedId, '--file', work), claimer);
+    const accept = await send(cli('calldata', 'acceptDelivery', '--job', postedId), customer);
+    const settled = cli('tx', '--hash', accept.transactionHash);
+    assert.deepEqual(settled.usdtTransfersInOrder.map((t) => [t.from, t.to, t.amount]), [['JobVault', 'FloatPool', '1.02'], ['JobVault', claimer, '1.98']]);
+    const mineClaimed = cli('jobs', '--mine', claimer);
+    assert.deepEqual(mineClaimed.jobs.map((j) => j.status), ['Accepted']);
+    ok('posted job: one live claim per Agent ID, withdrawal refunds the customer, settlement pays the pool 1.02 first');
 
     console.log(`\nall ${step} checks passed`);
   } finally {

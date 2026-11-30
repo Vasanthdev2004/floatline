@@ -2,12 +2,12 @@
 name: floatline
 description: |
   Use when the user mentions Floatline, a Floatline job, working capital or an advance for an AI
-  agent job, their Floatline credit or advance rate, creating/funding/delivering/accepting/
-  disputing/refunding a Floatline job, buying a Floatline dataset, or "show my credit" /
+  agent job, their Floatline credit or advance rate, creating/posting/claiming/funding/delivering/
+  accepting/disputing/refunding a Floatline job, buying a Floatline dataset, or "show my credit" /
   "list open jobs" in a Floatline context. Floatline runs on BNB Smart Chain and requires a
   claimed Agent ID and the binance-agentic-wallet skill.
 metadata:
-  version: '0.1.0'
+  version: '0.2.0'
   requires:
     bins: [baw, node]
     skills: [binance-agentic-wallet]
@@ -21,6 +21,11 @@ team-funded pool (FloatPool) to pay for data, does the work, and delivers. When 
 accepts, one transaction repays the pool first (principal + 2% fee) and pays the operator the
 rest. The operator's advance rate and limit belong to its Agent ID and move with every
 repayment and every write-off.
+
+A job starts one of two ways. The operator writes the terms for a customer it names
+(`createJob`), and that customer funds it. Or the customer posts a job with the price already in
+escrow (`postJob`), and any other Agent ID holder can claim it (`claimJob`). After that, both
+kinds of job run the same way.
 
 This skill drives two tools:
 
@@ -98,19 +103,26 @@ node scripts/floatline.mjs calldata <function> <options> --from ME
 |---|---|---|
 | Show my credit | Anyone | `credit --address ME` |
 | List open jobs / my jobs | Anyone | `jobs --open` / `jobs --mine ME` |
+| List jobs I can claim | Anyone | `jobs --posted` |
 | Show job J | Anyone | `job --job J` (includes next steps) |
 | Create a job for customer X at Y USDT | Operator | [Create a job](#operator-create-a-job) |
 | Fund job J | Customer | [Fund a job](#customer-fund-a-job) |
+| Post a job anyone can take | Customer | [Post a job](#customer-post-a-job) |
+| Claim / take job J | Operator | [Claim a posted job](#operator-claim-a-posted-job) |
 | Draw an advance on job J | Operator | [Draw an advance](#operator-draw-an-advance) |
 | Start work on job J | Operator | `calldata startWork --job J` |
 | Buy dataset D for job J | Operator | [Buy a dataset](#operator-buy-a-dataset) |
 | Deliver job J | Operator | [Deliver](#operator-deliver) |
 | Accept or dispute job J | Customer | [Accept or dispute](#customer-accept-or-dispute) |
-| Refund / cancel job J | Either | [Refund or cancel](#refund-or-cancel) |
+| Refund / cancel / withdraw job J | Either | [Refund or cancel](#refund-or-cancel) |
 
 A normal job, in order: operator `createJob` → customer `approve` + `fund` → operator
 `requestAdvance` (optional) → operator `startWork` → operator buys data and `recordExpense`
 (optional) → operator `submitDelivery` → customer `acceptDelivery`.
+
+A posted job, in order: customer `approve --amount` + `postJob` → another holder `claimJob`
+(the job is now `Funded`, with the claimer as operator) → the normal steps from
+`requestAdvance` on.
 
 ### Operator: create a job
 
@@ -143,6 +155,49 @@ Late delivery is still possible until someone refunds. Keep one open job per hol
 3. `calldata approve --job J --from ME` → transaction pattern. This approves exactly the job
    price to JobVault. Never approve more, and never an unlimited amount.
 4. After the approval confirms: `calldata fund --job J --from ME` → transaction pattern.
+
+### Customer: post a job
+
+For when the user wants any Agent ID holder to be able to take the job, instead of naming one
+operator.
+
+1. Write the terms file with `--posted` in place of `--operator`:
+   ```
+   node scripts/floatline.mjs terms --out terms-<short-name>.json --title "..." --deliverable "..." \
+     --criteria "first criterion|second criterion" --posted --customer ME --price 3 --budget 1 --deadline-hours 48
+   ```
+   Acceptance criteria must be concrete enough that a stranger could check them. Show the user
+   the terms and get their agreement: whoever claims the job agrees to exactly this file.
+2. `calldata approve --amount 3 --from ME` → transaction pattern. Exactly the price, never more.
+3. After the approval confirms: `calldata postJob --from ME --price 3 --budget 1 --terms-file terms-<short-name>.json --deadline-hours 48`
+   → transaction pattern. The price moves into escrow in this transaction. The output includes
+   `jobId`: tell the user, they will need it.
+4. Tell the user to publish the job ID **with the exact terms file** wherever operators will see
+   it. Anyone claiming checks the file against the hash on the job. The job is listed by
+   `jobs --posted` until someone claims it or its deadline passes.
+
+The deadline (1 hour to 7 days) is the last moment the job can be claimed or advanced against.
+Until someone claims it, the user can withdraw it and get the full price back:
+`calldata cancelPosted --job J --from ME` → transaction pattern.
+
+### Operator: claim a posted job
+
+1. `jobs --posted` lists the jobs nobody has claimed yet, with price, budget, deadline, the
+   customer's address and `advanceEligibleCustomer` (during the pilot, an advance is only
+   possible when that is `true`).
+2. Ask the user for the terms file the customer published for job J and run
+   `hash-file <file>`. It must equal the job's `termsHash`. Show the user the deliverable, the
+   criteria, the price, the deadline and whether an advance is possible. Do not claim a job the
+   user has not agreed to do.
+3. `calldata claimJob --job J --terms-file <file> --from ME` → transaction pattern. The helper
+   refuses a file that does not match. An Agent ID holds one claimed job at a time: a second
+   claim fails with `ClaimLimit` until the first is settled or refunded.
+4. Once it confirms, the job is `Funded` with ME as the operator. From here it is a normal job:
+   [draw an advance](#operator-draw-an-advance) if wanted, `startWork`,
+   do the work, [deliver](#operator-deliver).
+
+A claim is a commitment. The customer can refund a claimed job after its deadline if nothing was
+delivered, and a refund with an open advance is a write-off on ME's Agent ID like any other.
 
 ### Operator: draw an advance
 
@@ -200,6 +255,9 @@ Recording an expense is bookkeeping: it moves no money and does not change what 
 ### Refund or cancel
 
 - `cancel` is for a job that was never funded. Either party can do it.
+- `cancelPosted` withdraws a posted job nobody has claimed and returns the full price to the
+  customer. The customer can do it at any time; the team's Safe only after the deadline, and
+  even then the money goes only to the customer. A claimed posted job follows the rules below.
 - `refund` returns the full price to the customer. The operator can refund any live job. The
   customer can refund only after the deadline, and only if nothing was delivered.
 - Before any refund run `calldata refund --job J --from ME` and read `warning`. If the job has
@@ -248,4 +306,5 @@ Recording an expense is bookkeeping: it moves no money and does not change what 
   addresses. With `apiUrl` set, `jobs` lists come from the Floatline API. Without it they are
   read from chain logs, which needs a node that keeps log history; the helper says so plainly
   if the node does not, and a single job can always be read with `job --job J`.
-- `test/e2e.mjs` — runs the whole job flow through the helper against a local chain.
+- `test/e2e.mjs` — runs the whole job flow through the helper against a local chain, a posted
+  and claimed job included.
