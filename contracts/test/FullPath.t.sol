@@ -3,54 +3,87 @@ pragma solidity ^0.8.26;
 
 import {Base} from "./Base.t.sol";
 import {JobVault} from "../src/JobVault.sol";
-import {FloatPool} from "../src/FloatPool.sol";
 
+/// The happy path end to end, with and without an early release, and how the cap on one job is
+/// set: min(floor(price x rate / 10000), the Agent ID's headroom, the job's budget).
 contract FullPathTest is Base {
-    event SettlementRecorded(bytes32 indexed jobId, bool explicitCustomerAcceptance);
-    event JobIdentityBound(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId);
+    uint256 alice;
+    uint256 carol;
+
+    function setUp() public override {
+        super.setUp();
+        alice = _id("alice");
+        carol = _id("carol");
+    }
 
     function test_create_bindsIdentity_fundPullsExactlyThePrice_quoteRespectsBudget() public {
         bytes32 s = bytes32(uint256(7));
         vm.expectEmit(true, true, true, true, address(vault));
-        emit JobIdentityBound(vault.deriveJobId(OP, s), _id("alice"), _id("carol"));
+        emit JobVault.JobIdentityBound(vault.deriveJobId(OP, s), alice, carol);
         vm.prank(OP);
         bytes32 id = vault.createJob(s, CUST, OP, 3e18, 1e18, TERMS, uint64(block.timestamp + 1 days));
 
-        // An allowance larger than the price is fine: exactly the price is pulled.
+        // The allowance must equal the price exactly: an oversized or a short one cannot fund.
         usdt.mint(CUST, 10e18);
         vm.startPrank(CUST);
         usdt.approve(address(vault), 10e18);
+        vm.expectRevert(abi.encodeWithSelector(JobVault.AllowanceNotExact.selector, 10e18, 3e18));
+        vault.fund(id);
+        usdt.approve(address(vault), 3e18 - 1);
+        vm.expectRevert(abi.encodeWithSelector(JobVault.AllowanceNotExact.selector, 3e18 - 1, 3e18));
+        vault.fund(id);
+        assertEq(usdt.transferFromCalls(), 0);
+
+        usdt.approve(address(vault), 3e18);
         vault.fund(id);
         vm.stopPrank();
         assertEq(usdt.balanceOf(address(vault)), 3e18);
         assertEq(usdt.balanceOf(CUST), 7e18);
-        assertEq(usdt.allowance(CUST, address(vault)), 7e18);
+        assertEq(usdt.allowance(CUST, address(vault)), 0);
+        assertEq(usdt.transferFromCalls(), 1);
         assertEq(vault.totalEscrowed(), 3e18);
 
         // The 1.00 budget binds below 50% of 3.00.
-        (uint256 qp, uint256 qf, uint16 qr) = pool.quoteAdvance(id);
-        assertEq(qp, 1e18);
-        assertEq(qf, 0.02e18);
-        assertEq(qr, 5000);
+        JobVault.AdvanceQuote memory q = vault.releasable(id);
+        assertEq(q.cap, 1e18);
+        assertEq(q.byRate, 1.5e18);
+        assertEq(q.headroom, 1.8e18);
+        assertEq(q.budget, 1e18);
+        assertEq(q.rateBps, 5000);
+        assertEq(q.askBlocker, 0);
+        assertEq(q.releaseBlocker, 8); // no ask open yet
+        vm.prank(OP);
+        vm.expectRevert(abi.encodeWithSelector(JobVault.OverAdvanceCap.selector, 1e18));
+        vault.requestAdvance(id, 1e18 + 1, bytes32(0));
     }
 
-    /// The worked example from the requirements: a 3 USDT job for a new operator.
-    /// Rate 50% gives 1.50, under the 1.80 starter limit. Fee 0.03. At acceptance the pool
-    /// receives 1.53 and the operator 1.47, so the operator ends with 2.97 for the job.
-    function test_fullPath_workedExample_poolPaidBeforeOperator() public {
+    /// The worked example: a 3 USDT job for a new operator. Rate 50% gives a cap of 1.50, under
+    /// the 1.80 starter limit. The customer releases 1.50 early; at acceptance the operator
+    /// receives the other 1.50, so it ends with the whole 3.00. Floatline charges no protocol
+    /// fee; each user pays BSC network gas.
+    function test_fullPath_workedExample_releasedEarlyThenRestAtSettlement() public {
         bytes32 id = _funded(OP, CUST, 3e18);
 
-        (uint256 qp, uint256 qf, uint16 qr) = pool.quoteAdvance(id);
-        assertEq(qp, 1.5e18);
-        assertEq(qf, 0.03e18);
-        assertEq(qr, 5000);
+        JobVault.AdvanceQuote memory q = vault.releasable(id);
+        assertEq(q.cap, 1.5e18);
+        assertEq(q.rateBps, 5000);
 
-        // draw
-        assertEq(_draw(id), 1.5e18);
+        // ask, then release. The event carries the cap measured before the money moved (1.50),
+        // not the 0.30 of headroom left after it.
+        vm.prank(OP);
+        uint8 n = vault.requestAdvance(id, 1.5e18, bytes32(0));
+        assertEq(n, 1);
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit JobVault.AdvanceReleased(id, alice, carol, 1, 1.5e18, 1.5e18, 5000, bytes32(0));
+        vm.prank(CUST);
+        vault.releaseAdvance(id, n, 1.5e18, bytes32(0));
+
         assertEq(usdt.balanceOf(OP), 1.5e18);
-        assertEq(pool.totalOutstanding(), 1.5e18);
-        assertEq(pool.idOutstanding(_id("alice")), 1.5e18);
-        assertEq(pool.totalAssets(), SEED); // lending moves cash to receivable; assets unchanged
+        assertEq(usdt.balanceOf(address(vault)), 1.5e18);
+        assertEq(vault.totalEscrowed(), 1.5e18);
+        assertEq(vault.totalOutstanding(), 1.5e18);
+        assertEq(vault.idOutstanding(alice), 1.5e18);
+        assertEq(vault.idHeadroom(alice), 0.3e18);
 
         // start, record an expense, deliver
         vm.startPrank(OP);
@@ -61,44 +94,43 @@ contract FullPathTest is Base {
         assertEq(vault.getJob(id).onchainExpenses, 0.25e18);
 
         // accept
-        uint256 n = usdt.transferCount();
+        uint256 before = usdt.transferCount();
         vm.expectEmit(true, false, false, true, address(vault));
-        emit SettlementRecorded(id, true);
+        emit JobVault.SettlementRecorded(id, true);
         vm.prank(CUST);
         vault.acceptDelivery(id);
 
-        // Exactly two token movements, in this order: vault -> pool, then vault -> operator.
-        assertEq(usdt.transferCount(), n + 2);
-        (address f0, address t0, uint256 a0) = usdt.transferLog(n);
-        (address f1, address t1, uint256 a1) = usdt.transferLog(n + 1);
+        // Exactly one token movement: the rest of the price, vault -> operator.
+        assertEq(usdt.transferCount(), before + 1);
+        (address f0, address t0, uint256 a0) = usdt.transferLog(before);
         assertEq(f0, address(vault));
-        assertEq(t0, address(pool));
-        assertEq(a0, 1.53e18);
-        assertEq(f1, address(vault));
-        assertEq(t1, OP);
-        assertEq(a1, 1.47e18);
+        assertEq(t0, OP);
+        assertEq(a0, 1.5e18);
 
-        // operator: 1.50 advance + 1.47 net = 2.97 for a 3.00 job
-        assertEq(usdt.balanceOf(OP), 2.97e18);
+        // operator: 1.50 early + 1.50 at settlement = the whole 3.00 price
+        assertEq(usdt.balanceOf(OP), 3e18);
+        assertEq(usdt.balanceOf(CUST), 0);
+        assertEq(usdt.balanceOf(SAFE), 0);
         assertEq(usdt.balanceOf(address(vault)), 0);
         assertEq(vault.totalEscrowed(), 0);
-        assertEq(usdt.allowance(address(vault), address(pool)), 0);
+        assertEq(vault.totalOutstanding(), 0);
+        assertEq(vault.idOutstanding(alice), 0);
 
-        // pool books: fee 0.03, 20% (0.006) to the reserve, 0.024 to pool capital
-        assertEq(pool.reserve(), 0.006e18);
-        assertEq(pool.totalAssets(), SEED + 0.024e18);
-        assertEq(pool.totalOutstanding(), 0);
-        assertEq(pool.idOutstanding(_id("alice")), 0);
-        assertEq(usdt.balanceOf(address(pool)), SEED + 0.03e18);
-
-        // records
+        // records: the release stays on the job, and the accepted settlement is credited
         assertEq(uint8(vault.jobStatus(id)), uint8(JobVault.JobStatus.Accepted));
-        assertEq(vault.settledJobs(_id("alice")), 1);
+        assertEq(vault.settledJobs(alice), 1);
         assertEq(vault.terminalAt(id), block.timestamp);
-        (,,,,, FloatPool.AdvanceStatus st, uint256 opId, uint256 custId) = pool.advances(id);
-        assertEq(uint8(st), uint8(FloatPool.AdvanceStatus.Repaid));
-        assertEq(opId, _id("alice"));
-        assertEq(custId, _id("carol"));
+        (uint128 openAsk, uint128 released, uint8 asks) = vault.advances(id);
+        assertEq(openAsk, 0);
+        assertEq(released, 1.5e18);
+        assertEq(asks, 1);
+        assertEq(vault.repaidJobs(alice), 1);
+        assertEq(vault.acceptedJobs(alice), 1);
+        assertEq(vault.pairCredited(alice, carol), 1);
+        assertEq(vault.creditsGranted(carol), 1);
+        assertEq(vault.advanceRate(alice), 5500);
+        assertEq(vault.idLimit(alice), 2.3e18);
+        assertEq(vault.idHeadroom(alice), 2.3e18);
     }
 
     function test_jobWithoutAdvance_operatorGetsEverything() public {
@@ -106,8 +138,14 @@ contract FullPathTest is Base {
         _deliver(id);
         _accept(id);
         assertEq(usdt.balanceOf(OP), 3e18);
-        assertEq(pool.reserve(), 0);
-        assertEq(vault.settledJobs(_id("alice")), 1);
+        assertEq(usdt.balanceOf(address(vault)), 0);
+        assertEq(vault.totalEscrowed(), 0);
+        assertEq(vault.settledJobs(alice), 1);
+        // No release, so nothing to credit: the record does not move.
+        assertEq(vault.repaidJobs(alice), 0);
+        assertEq(vault.acceptedJobs(alice), 0);
+        assertEq(vault.advanceRate(alice), 5000);
+        assertEq(vault.idLimit(alice), 1.8e18);
     }
 
     function test_recordExpense_receiptRules() public {
@@ -137,59 +175,94 @@ contract FullPathTest is Base {
 
     function test_oneAdvancePerJob() public {
         bytes32 id = _funded(OP, CUST, 3e18);
-        _draw(id);
+        uint256 p = _draw(id);
+        assertEq(p, 1.5e18);
+
+        // No second ask, and nothing left to release.
         vm.prank(OP);
-        vm.expectRevert(FloatPool.DuplicateAdvance.selector);
-        pool.requestAdvance(id);
+        vm.expectRevert(JobVault.DuplicateAdvance.selector);
+        vault.requestAdvance(id, 0.1e18, bytes32(0));
+        vm.prank(CUST);
+        vm.expectRevert(JobVault.NoOpenAsk.selector);
+        vault.releaseAdvance(id, 1, 0.1e18, bytes32(0));
+
+        JobVault.AdvanceQuote memory q = vault.releasable(id);
+        assertEq(q.askBlocker, 4);
+        assertEq(q.releaseBlocker, 4);
+        assertEq(q.released, p);
+        assertEq(q.asks, 1);
+        assertEq(usdt.balanceOf(OP), p);
     }
 
-    function test_advanceIsMinOfRateHeadroomCapAndBudget() public {
-        // headroom binds: 50% of 4.00 = 2.00, starter limit 1.80
+    function test_advanceIsMinOfRateHeadroomAndBudget() public {
+        // rate binds: a new ID on a 3.00 job, min(1.50, 1.80, 3.00)
+        bytes32 r = _funded(CUST2, CUST, 3e18);
+        JobVault.AdvanceQuote memory q = vault.releasable(r);
+        assertEq(q.byRate, 1.5e18);
+        assertEq(q.headroom, 1.8e18);
+        assertEq(q.budget, 3e18);
+        assertEq(_draw(r), 1.5e18);
+
+        // headroom binds: 50% of 4.00 = 2.00 against the 1.80 starter limit
         bytes32 a = _funded(OP, CUST, 4e18);
+        q = vault.releasable(a);
+        assertEq(q.byRate, 2e18);
+        assertEq(q.headroom, 1.8e18);
         assertEq(_draw(a), 1.8e18);
 
         // budget binds
         bytes32 b = _create(OP2, CUST, 4e18, 0.5e18);
         _fund(b);
+        q = vault.releasable(b);
+        assertEq(q.byRate, 2e18);
+        assertEq(q.budget, 0.5e18);
         assertEq(_draw(b), 0.5e18);
 
-        // maxAdvance binds: an ID with history, 5.00 job, cap 2.00
-        pool.setHistory(_id("erin"), 6, 0, 0); // rate 80%, limit 4.80
+        // An ID with history: six credits give 80% and a 4.80 limit, so on a 5.00 job the
+        // rate binds at 4.00.
+        vault.setHistory(_id("erin"), 6, 0, 0);
         bytes32 c = _funded(CUST3, CUST, 5e18);
-        assertEq(_draw(c), 2e18);
+        q = vault.releasable(c);
+        assertEq(q.rateBps, 8000);
+        assertEq(q.headroom, 4.8e18);
+        assertEq(_draw(c), 4e18);
+
+        // The rate never passes 85%: at the 5 USDT launch job cap at most 4.25 is released early.
+        vault.setHistory(_id("frank"), 40, 0, 0);
+        bytes32 d = _funded(CUST_X, CUST, 5e18);
+        q = vault.releasable(d);
+        assertEq(q.rateBps, 8500);
+        assertEq(q.headroom, 10e18);
+        assertEq(_draw(d), 4.25e18);
     }
 
     function test_budgetBelowMinAdvance_reverts() public {
         bytes32 id = _create(OP, CUST, 3e18, 0.05e18);
         _fund(id);
-        vm.prank(OP);
-        vm.expectRevert(FloatPool.AdvanceTooSmall.selector);
-        pool.requestAdvance(id);
-        vm.expectRevert(FloatPool.AdvanceTooSmall.selector);
-        pool.quoteAdvance(id);
-    }
 
-    function test_perIdExposureCap() public {
-        // Shrink the pool to 10: one ID may hold at most 1.00 (10%).
-        vm.prank(SAFE);
-        pool.withdraw(90e18, SAFE, SAFE);
-        bytes32 id = _funded(OP, CUST, 3e18);
-        vm.prank(OP);
-        vm.expectRevert(FloatPool.CapExceeded.selector);
-        pool.requestAdvance(id);
+        // releasable never reverts: it names the reason instead.
+        JobVault.AdvanceQuote memory q = vault.releasable(id);
+        assertEq(q.cap, 0.05e18);
+        assertEq(q.askBlocker, 7);
+        assertEq(q.releaseBlocker, 8);
 
-        // With a 1.00 budget the same ID fits exactly.
-        bytes32 id2 = _create(OP, CUST, 3e18, 1e18);
-        _fund(id2);
-        assertEq(_draw(id2), 1e18);
-    }
-
-    function test_insufficientIdleCash() public {
-        vm.prank(SAFE);
-        pool.withdraw(99e18, SAFE, SAFE);
-        bytes32 id = _funded(OP, CUST, 3e18);
         vm.prank(OP);
-        vm.expectRevert(FloatPool.InsufficientLiquidity.selector);
-        pool.requestAdvance(id);
+        vm.expectRevert(JobVault.AdvanceTooSmall.selector);
+        vault.requestAdvance(id, 0.05e18, bytes32(0));
+        vm.prank(OP);
+        vm.expectRevert(abi.encodeWithSelector(JobVault.OverAdvanceCap.selector, 0.05e18));
+        vault.requestAdvance(id, 0.1e18, bytes32(0));
+
+        // A budget of 0 means no early release at all.
+        bytes32 zero = _create(OP, CUST2, 3e18, 0);
+        _fund(zero);
+        q = vault.releasable(zero);
+        assertEq(q.cap, 0);
+        assertEq(q.askBlocker, 7);
+
+        // The job itself still runs and settles in full.
+        _deliver(id);
+        _accept(id);
+        assertEq(usdt.balanceOf(OP), 3e18);
     }
 }
