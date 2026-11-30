@@ -53,7 +53,7 @@ export function Chip({ tone, children, className }: { tone: StatusTone; children
   return (
     <span
       className={cn(
-        "inline-flex h-6 items-center rounded-tag px-2 text-[12px] font-medium whitespace-nowrap",
+        "inline-flex h-6 items-center rounded-tag px-2 font-sans text-[12px] font-medium tracking-normal whitespace-nowrap",
         tone === "good" && "bg-good/12 text-good",
         tone === "danger" && "bg-danger/12 text-danger",
         tone === "open" && "bg-raised text-ink",
