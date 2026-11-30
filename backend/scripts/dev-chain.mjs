@@ -68,17 +68,20 @@ const skip = async (seconds) => {
 };
 
 // The jobs the demo runs, oldest first: history (some of it needs the clock moved past a review
-// period), then the live jobs. op and cust name accounts from main().
+// period), then the live jobs. op and cust name accounts from main(). A posted job is posted by its
+// customer with the price escrowed, and op is whoever claims it (none: nobody has yet).
 const PLAN = [
   { op: 'opA', cust: 'custA', price: '3', expense: '0.25', end: 'accepted' }, // tidewright: +5 points
   { op: 'opA', cust: 'custB', price: '3', expense: '0.2', end: 'accepted' }, // tidewright: +5 again (new customer)
   { op: 'opB', cust: 'custA', price: '4', budget: '1.5', expense: '0.15', end: 'accepted' },
+  { posted: true, op: 'opD', cust: 'custB', price: '3', expense: '0.2', end: 'accepted' }, // northpier claims maplequay's posted job
   { op: 'opC', cust: 'custA', price: '3', end: 'refunded' }, // quillbyte: written off, -15 points
   { op: 'opB', cust: 'custB', price: '2.5', end: 'finalized' }, // settled without acceptance: no credit
   { op: 'opD', cust: 'custC', price: '3', advance: false, end: 'accepted' }, // no advance: customer not eligible
   { op: 'opC', cust: 'custB', price: '3', budget: '1', end: 'disputed-refund' },
   { op: 'opA', cust: 'custA', price: '5', expense: '0.25', end: 'accepted' }, // same pair again: no new credit
   { op: 'opD', cust: 'custA', price: '3', end: 'cancelled' },
+  { posted: true, cust: 'custA', price: '2', end: 'withdrawn' }, // nobody claimed it, harborlane took it back
   // Live right now.
   { op: 'opA', cust: 'custB', price: '4', expense: '0.1', end: 'delivered' },
   { op: 'opB', cust: 'custA', price: '3', end: 'disputed' },
@@ -86,6 +89,9 @@ const PLAN = [
   { op: 'opB', cust: 'custB', price: '3.5', end: 'advanced' },
   { op: 'opD', cust: 'custA', price: '2', advance: false, end: 'funded' },
   { op: 'opC', cust: 'custC', price: '2.5', end: 'created' },
+  { posted: true, op: 'opC', cust: 'custB', price: '3', budget: '1', end: 'funded' }, // claimed by quillbyte
+  { posted: true, cust: 'custA', price: '4', budget: '1.5', end: 'created' }, // open to claim
+  { posted: true, cust: 'custC', price: '2.5', end: 'created' }, // open to claim; no advance possible on it
 ];
 
 // The steps a job takes to reach its end state, in order.
@@ -93,6 +99,7 @@ const WORK = ['create', 'fund', 'advance', 'start', 'expense', 'deliver'];
 const STEPS = {
   created: ['create'],
   cancelled: ['create', 'cancel'],
+  withdrawn: ['create', 'withdraw'],
   funded: ['create', 'fund'],
   advanced: ['create', 'fund', 'advance'],
   started: WORK.slice(0, 5),
@@ -104,7 +111,11 @@ const STEPS = {
   'disputed-refund': [...WORK, 'dispute', 'rule'],
   'disputed-settle': [...WORK, 'dispute', 'rule'],
 };
-const stepsOf = (spec) => STEPS[spec.end].filter((s) => (s !== 'advance' || spec.advance !== false) && (s !== 'expense' || spec.expense));
+// A posted job is created and funded in one step (post), and taken on in the next (claim).
+const stepsOf = (spec) =>
+  STEPS[spec.end]
+    .flatMap((s) => (spec.posted && s === 'create' ? ['post'] : spec.posted && s === 'fund' ? ['claim'] : [s]))
+    .filter((s) => (s !== 'advance' || spec.advance !== false) && (s !== 'expense' || spec.expense));
 
 // How long before each step, in seconds, so a job page's timeline reads like real work: funded a few
 // minutes after it was posted, delivered an hour or so after work started, accepted later on. Fixed
@@ -112,8 +123,10 @@ const stepsOf = (spec) => STEPS[spec.end].filter((s) => (s !== 'advance' || spec
 function pause(step, i) {
   const spread = (base, range, k) => base + ((i * k) % range);
   switch (step) {
-    case 'create': return spread(1500, 1500, 977); // jobs arrive some minutes apart
+    case 'create':
+    case 'post': return spread(1500, 1500, 977); // jobs arrive some minutes apart
     case 'fund': return spread(240, 300, 131);
+    case 'claim': return spread(600, 1800, 131);
     case 'advance': return spread(45, 90, 53);
     case 'start': return spread(120, 240, 71);
     case 'expense': return spread(600, 1200, 97);
@@ -183,6 +196,15 @@ async function main() {
           await write(vault, 'createJob', [salt, cust, op, u(spec.price), u(spec.budget ?? spec.price), hash('terms'), deadline], op);
           break;
         }
+        case 'post': {
+          id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'derivePostedJobId', args: [cust, salt] });
+          const deadline = BigInt((await now()) + 2 * 86400);
+          await write(usdt, 'approve', [vault.address, u(spec.price)], cust);
+          await write(vault, 'postJob', [salt, u(spec.price), u(spec.budget ?? spec.price), hash('terms'), deadline], cust);
+          break;
+        }
+        case 'claim': await write(vault, 'claimJob', [id, hash('terms')], op); break;
+        case 'withdraw': await write(vault, 'cancelPosted', [id], cust); break;
         case 'cancel': await write(vault, 'cancel', [id], op); break;
         case 'fund':
           await write(usdt, 'approve', [vault.address, u(spec.price)], cust);
@@ -206,9 +228,14 @@ async function main() {
     return id;
   }
 
-  for (const [i, spec] of PLAN.entries()) await job(spec, i);
-  // A wallet with no Agent ID tries and fails; it must not appear anywhere.
+  let lastPosted;
+  for (const [i, spec] of PLAN.entries()) {
+    const id = await job(spec, i);
+    if (spec.posted) lastPosted = id;
+  }
+  // A wallet with no Agent ID tries and fails, to create a job and to claim one; it must not appear anywhere.
   await write(vault, 'createJob', [toHex(999, { size: 32 }), custA, stranger, u('3'), u('3'), hash('terms'), BigInt((await now()) + 86400)], stranger).catch(() => {});
+  await write(vault, 'claimJob', [lastPosted, hash('terms')], stranger).catch(() => {});
   await rpc('anvil_mine', ['0x5']);
 
   const dir = mkdtempSync(join(tmpdir(), 'floatline-dev-'));
@@ -251,7 +278,7 @@ async function main() {
   console.log(`  operators  ${opA} (tidewright.ai), ${opB} (ledgerfox.ai), ${opC} (quillbyte.ai), ${opD} (northpier.ai)`);
   console.log(`  customers  ${custA} (harborlane.ai), ${custB} (maplequay.ai), ${custC} (saltmarsh.ai, not advance-eligible)`);
   console.log(`  no Agent ID ${stranger}`);
-  console.log(`\n  15 jobs: 6 settled, 2 refunded, 1 cancelled, and 6 live across every open state.\n  Ctrl+C to stop.`);
+  console.log(`\n  20 jobs: 7 settled, 2 refunded, 2 cancelled (one a withdrawn posted job), and 9 live across every\n  open state, two of them posted and open to claim.\n  Ctrl+C to stop.`);
 }
 
 main().catch((e) => {
