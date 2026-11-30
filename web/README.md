@@ -45,8 +45,11 @@ Set at build time; see [.env.example](.env.example).
 | Page | Shows |
 | --- | --- |
 | `/` | What Floatline is, live totals, one settled job followed transaction by transaction, the risks |
+| `/work/` | Posted jobs open to claim, each with its brief, price in escrow, time left and whether an advance is possible |
+| `/reports/` | Field reports: delivered answers, both parties, where the price went and the analyst's rate change |
+| `/report/?id=0x…` | One delivered answer, hashed in the browser against the delivery hash on chain before it is shown |
 | `/jobs/` | Every job with its status, price and parties |
-| `/job/?id=0x…` | The timeline of one job and its settlement receipt |
+| `/job/?id=0x…` | The timeline of one job, its brief and its settlement receipt |
 | `/credit/?address=0x…` | Rate, limit, headroom, repayments, write-offs and rate history of one Agent ID |
 | `/pool/` | Caps, outstanding advances, lifetime losses, eligible customers, the Safe, every admin power and the dispute policy |
 | `/join/` | The onboarding guide for holders |

@@ -122,7 +122,7 @@ pool: { capital, outstanding, lifetimeWrittenOff, reserve, lending, acceptingJob
 
 ### `GET /api/jobs?status=&party=&limit=&offset=`
 
-`status`: `open` or any job status. `party`: a 0x address (matches operator or customer).
+`status`: `open`, `posted` or any job status. `party`: a 0x address (matches operator or customer).
 Newest first; `limit` up to 200.
 
 ```
@@ -132,10 +132,16 @@ jobs: [{
   price, budget, expensesRecorded,
   termsHash, deliveryHash, deadline,
   createdAt, createdTx, createdTxUrl, deliveredAt, disputed, endedAt, endedTx, endedTxUrl,
+  posted, claimedAt, claimedTx, claimedTxUrl,
+  title,                      the brief's title once the terms file is published, else null
   advance: { status: "None" } | { status, principal, fee, rateBps },
   settlement: null | { poolRepaid, operatorNet, acceptedByCustomer, creditEarned }
 }]
 ```
+
+A posted job still waiting for a claim has status `Posted` and `operator: null`, and also
+carries `claimable` (its deadline has not passed), `advanceEligibleCustomer` and `brief`
+(below, or `null`).
 
 ### `GET /api/jobs/featured`
 
@@ -151,6 +157,11 @@ Everything above for one job, plus:
 ```
 operatorAgentIdHash, customerAgentIdHash
 creditChange: null | { beforeBps, afterBps }
+documents: {
+  terms: null | { hash, size, publishedAt, url },
+  delivery: null | { hash, size, publishedAt, url },
+  brief: null | { title, deliverable, acceptanceCriteria: [string], priceUSDT, budgetUSDT }
+}
 timeline: [{ event, contract, at, block, logIndex, tx, txUrl, args }]
 receipt: null | {
   kind: "settlement" | "refund", tx, txUrl, at,
@@ -221,6 +232,37 @@ points: [{ at, block, event, jobId, tx, txUrl, amount, capital, outstanding, wri
 `amount` is the deposit, the withdrawal or the advance principal. The running totals are
 replayed from the events alone, and the last point agrees with `/api/pool`.
 
+### `GET /api/reports?limit=`
+
+Field reports: jobs that are `Delivered`, `Accepted` or `Refunded` and whose delivered file is
+published, newest delivery first; `limit` up to 200.
+
+```
+total
+reports: [{ ...the job as in /api/jobs, brief, excerpt, creditChange }]
+```
+
+`excerpt` is the start of the file as plain text, from its `Answer` section when it has one.
+
+### `POST /api/documents`
+
+Publishes a job's terms file or delivered file. The body is the file's raw bytes, at most
+256 KB. It is kept only if its keccak256 equals a `termsHash` or `deliveryHash` on a job in
+the index (after one fresh sync); anything else is refused with `404 not_on_chain`, and a
+larger body with `413 too_large`. Rate limited per IP address (`PUBLISH_LIMIT_PER_MINUTE`,
+default 20).
+
+```
+ok, hash, kind: "terms" | "delivery", size, jobs: [jobId], alreadyPublished
+```
+
+### `GET /api/documents/:hash`
+
+The published file, byte for byte: `application/json` for a terms file, `text/plain` for a
+delivery, with `nosniff`, a sandboxing `Content-Security-Policy` and an immutable cache, so
+another party's file never runs as a page. `404 not_published` when nobody has published it.
+Readers should hash what they get; the website and the skill both do.
+
 ### `GET /api/gate`
 
 The 30-holder gate: distinct Agent ID holders that sent at least one successful transaction
@@ -256,11 +298,13 @@ src/server.mjs     routes
 src/merchant.mjs   payment check and dataset release
 src/indexer.mjs    event index: events, jobs, senders
 src/api.mjs        the read API
+src/documents.mjs  published terms and delivered files, kept only when a job carries their hash
 src/chain.mjs      RPC clients, the log-history check, formatting
 src/db.mjs         SQLite schema
 src/config.mjs     config.json + environment
 src/abi.mjs        the events and views the backend reads
-scripts/           gate-tracker.mjs, build-datasets.mjs, dev-chain.mjs (the local demo)
+scripts/           gate-tracker.mjs, build-datasets.mjs, dev-chain.mjs (the local demo),
+                   demo-reports.mjs (the demo's briefs and reports)
 datasets/          catalog.json and the dataset files
 test/e2e.mjs       the whole thing against a local chain
 ```
