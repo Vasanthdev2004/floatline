@@ -16,6 +16,7 @@ import {
   Scale,
   TriangleAlert,
   Undo2,
+  UserCheck,
   Vault,
   Waves,
   X,
@@ -52,7 +53,7 @@ import { cn, jobPriceMorph } from "@/lib/utils";
 const BACK = { href: "/jobs/", label: "All jobs" };
 const inline = "text-ink underline decoration-line-strong underline-offset-4 transition-colors duration-150 hover:decoration-ink";
 // Statuses that can still change: these refresh every 15 seconds.
-const OPEN = new Set(["Created", "Funded", "InProgress", "Delivered"]);
+const OPEN = new Set(["Posted", "Created", "Funded", "InProgress", "Delivered"]);
 
 /* ------------------------------------------------------------------ small helpers */
 
@@ -73,6 +74,7 @@ const zero = (v: unknown) => {
 };
 const words = (camel: string) => camel.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^(.)(.*)$/, (_, a: string, b: string) => a + b.toLowerCase());
 const nameOf = (p?: Who | null) => (p ? p.agentId || short(p.address) : "the other party");
+const unclaimed = (job: { status: string }) => (job.status === "Posted" ? "not claimed yet" : "never claimed");
 const wei = (a?: Amount | null) => {
   try {
     return a ? BigInt(a.wei) : 0n;
@@ -183,10 +185,20 @@ function say(e: TimelineEvent, c: Ctx, rich = false): ReactNode {
           Price {M("customerPayment")}, operating budget {M("maxOperatingBudget")}
         </>
       );
+    case "JobPosted":
+      return (
+        <>
+          {who.cust} posted the job and locked {M("customerPayment")} in escrow, operating budget {M("maxOperatingBudget")}
+        </>
+      );
+    case "JobClaimed":
+      return <>{who.op} claimed the job</>;
     case "JobIdentityBound":
       return "Both Agent IDs bound to the job";
     case "JobFunded":
-      return (
+      return c.job.posted ? (
+        "The job is funded from the escrow posted with it"
+      ) : (
         <>
           {who.cust} locked {M("amount")} in escrow
         </>
@@ -255,7 +267,7 @@ function say(e: TimelineEvent, c: Ctx, rich = false): ReactNode {
       if (a.explicitCustomerAcceptance) return <>{who.cust} accepted the delivery</>;
       return c.ruled ? "Settled on the Safe's ruling" : <>{who.op} finalized after the review period</>;
     case "JobCancelled":
-      return "Job cancelled before funding";
+      return c.job.posted ? <>Withdrawn before anyone claimed it; JobVault returned the price to {who.cust}</> : "Job cancelled before funding";
     default:
       return words(e.event);
   }
@@ -270,6 +282,13 @@ function headline(st: Step, c: Ctx): ReactNode {
     return (
       <>
         <Name p={c.job.operator} /> posted a <Money a={usdt(created.args.customerPayment)} /> job for <Name p={c.job.customer} />
+      </>
+    );
+  }
+  if (has("JobClaimed")) {
+    return (
+      <>
+        <Name p={c.job.operator} /> claimed the job and took it on
       </>
     );
   }
@@ -304,6 +323,7 @@ function headline(st: Step, c: Ctx): ReactNode {
 function waitingFor(c: Ctx): string | null {
   const { status, disputed } = c.job;
   const adv = c.job.advance.status !== "None";
+  if (status === "Posted") return "Waiting for an Agent ID holder to claim it";
   if (status === "Created") return `Waiting for ${c.cust} to fund the job`;
   if (status === "Funded") return adv ? `Waiting for ${c.op} to start work` : `Waiting for ${c.op} to start work, with or without an advance`;
   if (status === "InProgress") return `Waiting for ${c.op} to deliver`;
@@ -372,7 +392,32 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
     };
   }
   if (job.status === "Cancelled") {
+    if (job.posted) {
+      return {
+        tone: "ended",
+        icon: Ban,
+        lead: "Withdrawn.",
+        body: (
+          <>
+            Nobody claimed it, and {cust} got the full <Money a={job.price} /> back from escrow.
+          </>
+        ),
+      };
+    }
     return { tone: "ended", icon: Ban, lead: "Cancelled.", body: "The job was never funded, so no USDT moved." };
+  }
+  if (job.status === "Posted") {
+    return {
+      tone: "live",
+      icon: Hourglass,
+      lead: "Open to claim.",
+      body: (
+        <>
+          {cust} posted it with <Money a={job.price} /> already in escrow. Any other Agent ID holder can claim it and do the work.
+          {job.advanceEligibleCustomer === false ? " During the pilot no advance can be drawn on it: this customer is not approved for advances." : ""}
+        </>
+      ),
+    };
   }
   if (job.status === "Delivered" && job.disputed) {
     return {
@@ -455,6 +500,7 @@ const SR: Record<NodeState, string> = {
 // Every step has its own mark, so the track reads without its labels.
 const STEP_ICON: Record<string, LucideIcon> = {
   Posted: FilePlus2,
+  Claimed: UserCheck,
   Funded: LockKeyhole,
   Advanced: HandCoins,
   Advance: HandCoins,
@@ -468,6 +514,7 @@ const STEP_ICON: Record<string, LucideIcon> = {
   Settled: Check,
   Refunded: Undo2,
   Cancelled: Ban,
+  Withdrawn: Undo2,
   "Written off": CircleSlash,
 };
 
@@ -477,16 +524,18 @@ function trackOf(c: Ctx): TrackNode[] {
   const { job, ev } = c;
   const out: TrackNode[] = [at("Posted", "done", job.createdAt)];
   if (job.status === "Cancelled") {
-    out.push(at("Cancelled", "end", job.endedAt ?? ev("JobCancelled")?.at));
+    out.push(at(job.posted ? "Withdrawn" : "Cancelled", "end", job.endedAt ?? ev("JobCancelled")?.at));
     return out;
   }
-  const funded = ev("JobFunded");
-  out.push(funded ? at("Funded", "done", funded.at) : { label: "Funded", state: "now", note: "Customer to fund" });
+  // a posted job is in escrow from the start; its next step is a claim, not funding
+  const funded = job.posted ? ev("JobClaimed") : ev("JobFunded");
+  const fundLabel = job.posted ? "Claimed" : "Funded";
+  out.push(funded ? at(fundLabel, "done", funded.at) : { label: fundLabel, state: "now", note: job.posted ? "Any holder can claim" : "Customer to fund" });
 
   const adv = ev("AdvanceIssued");
   if (adv) out.push(at("Advanced", "done", adv.at));
   else if (job.status === "Funded") out.push({ label: "Advance", state: "now", note: "Optional" });
-  else if (job.status === "Created") out.push({ label: "Advanced", state: "next" });
+  else if (job.status === "Created" || job.status === "Posted") out.push({ label: "Advanced", state: "next" });
   else out.push({ label: "No advance", state: "skip", note: "None drawn" });
 
   const delivered = ev("DeliverySubmitted");
@@ -843,7 +892,7 @@ function ReceiptBody({ c, links }: { c: Ctx; links: boolean }) {
   }
 
   // the bar: where the price went, or where it would go
-  const opName = <Name p={job.operator} />;
+  const opName = job.operator ? <Name p={job.operator} /> : "Whoever claims it";
   const custName = <Name p={job.customer} />;
   let segs: Seg[] = [];
   if (r) {
@@ -858,8 +907,8 @@ function ReceiptBody({ c, links }: { c: Ctx; links: boolean }) {
     segs.push({ key: "op", who: opName, a: toOp });
   }
 
-  // an open job has no transfers yet: its lines are what is held and owed now
-  const funded = ev("JobFunded");
+  // an open job has no transfers yet: its lines are what is held and owed now (a posted job is in escrow from its first transaction)
+  const funded = ev("JobFunded") ?? ev("JobPosted");
   const pending: Line[] = [];
   if (!r) {
     pending.push(
@@ -1176,8 +1225,8 @@ function Fact({ label, children, wide, row }: { label: string; children: ReactNo
 }
 
 /** One party in the rail: its identicon, its Agent ID name, its address, and a link to its credit page. */
-function PartyFact({ p }: { p?: Who | null }) {
-  if (!p) return <span className="t-small text-faint">Not given</span>;
+function PartyFact({ p, empty = "Not given" }: { p?: Who | null; empty?: string }) {
+  if (!p) return <span className="t-small text-faint">{empty}</span>;
   return (
     <div className="flex min-w-0 items-start gap-3">
       <Identicon address={p.address} size={36} className="mt-0.5 rounded-ctl" />
@@ -1200,7 +1249,7 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
   const delivered = ev("DeliverySubmitted");
   const ended = job.status === "Accepted" ? "Settlement tx" : job.status === "Refunded" ? "Refund tx" : job.status === "Cancelled" ? "Cancel tx" : "Ended tx";
   // the deadline only governs a job until it is delivered; after that the review period does
-  const counting = ["Created", "Funded", "InProgress"].includes(job.status) ? left(job.deadline, now) : "";
+  const counting = ["Posted", "Created", "Funded", "InProgress"].includes(job.status) ? left(job.deadline, now) : "";
   const reviewing = job.status === "Delivered" && !job.disputed && reviewEnd ? `Review ends ${when(reviewEnd.toISOString())}` : "";
   return (
     <aside aria-labelledby="facts-h">
@@ -1210,7 +1259,7 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
         </h2>
         <dl className="grid grid-cols-2 gap-x-4">
           <Fact wide label="Operator">
-            <PartyFact p={job.operator} />
+            <PartyFact p={job.operator} empty={job.posted ? (job.status === "Posted" ? "Not claimed yet" : "Never claimed") : undefined} />
           </Fact>
           <Fact wide label="Customer">
             <PartyFact p={job.customer} />
@@ -1420,7 +1469,7 @@ export function JobView() {
 
   const job = (got as { state: "ok"; data: JobDetail }).data;
   const ev = (name: string) => job.timeline.find((e) => e.event === name);
-  const c: Ctx = { job, op: nameOf(job.operator), cust: nameOf(job.customer), ev, ruled: !!ev("DisputeResolved") };
+  const c: Ctx = { job, op: job.operator ? nameOf(job.operator) : "whoever claims it", cust: nameOf(job.customer), ev, ruled: !!ev("DisputeResolved") };
 
   const secs = poolGot && poolGot.state === "ok" ? poolGot.data.jobVault.reviewPeriodSeconds : null;
   const end = secs && job.deliveredAt ? new Date(Date.parse(job.deliveredAt) + secs * 1000) : null;
@@ -1455,7 +1504,7 @@ export function JobView() {
       />
       <p className="t-body mt-4 flex flex-col gap-x-3 gap-y-1.5 text-muted sm:flex-row sm:flex-wrap sm:items-center">
         <span>
-          Operator <Name p={job.operator} />
+          Operator {job.operator ? <Name p={job.operator} /> : <span className="text-faint">{unclaimed(job)}</span>}
         </span>
         <span aria-hidden className="text-faint max-sm:hidden">
           ·

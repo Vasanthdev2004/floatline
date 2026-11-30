@@ -16,7 +16,8 @@ export type Amount = { usdt: string; exact: string; wei: string };
 export type Party = { address: string; agentId: string | null; url: string };
 export type Meta = { indexedThrough?: number; lastSyncAt?: number | string; indexError?: string | null };
 
-export type JobStatus = "Created" | "Funded" | "InProgress" | "Delivered" | "Accepted" | "Refunded" | "Cancelled";
+// Posted: the customer posted the job with the price already in escrow, and no operator has claimed it yet.
+export type JobStatus = "Created" | "Funded" | "InProgress" | "Delivered" | "Accepted" | "Refunded" | "Cancelled" | "Posted";
 
 export type Advance =
   | { status: "None" }
@@ -26,7 +27,8 @@ export type Job = {
   jobId: string;
   status: JobStatus;
   customer?: Party;
-  operator?: Party;
+  // null on a posted job nobody has claimed yet
+  operator?: Party | null;
   price: Amount;
   budget: Amount;
   expensesRecorded: Amount;
@@ -43,6 +45,14 @@ export type Job = {
   endedTxUrl: string | null;
   advance: Advance;
   settlement: null | { poolRepaid: Amount; operatorNet: Amount; acceptedByCustomer: boolean; creditEarned: boolean };
+  // posted jobs: posted by the customer, then claimed by any other Agent ID holder
+  posted?: boolean;
+  claimedAt?: string | null;
+  claimedTx?: string | null;
+  claimedTxUrl?: string | null;
+  // only while the status is Posted: can it still be claimed, and can its operator draw an advance
+  claimable?: boolean;
+  advanceEligibleCustomer?: boolean | null;
 };
 
 export type TimelineEvent = {

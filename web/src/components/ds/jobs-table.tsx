@@ -15,8 +15,8 @@ import { advanceState, nextStep, StatusWord } from "./status";
 // card. `side` hides the party a list belongs to (the credit page).
 
 /** A party: the wallet's mark, the Agent ID name the chain gives, and the shortened address. */
-function Who({ p }: { p: Job["operator"] }) {
-  if (!p) return <span className="t-small text-faint">Not given</span>;
+function Who({ p, empty = "Not given" }: { p: Job["operator"]; empty?: string }) {
+  if (!p) return <span className="t-small text-faint">{empty}</span>;
   return (
     <span className="flex min-w-0 items-center gap-2.5">
       <Identicon address={p.address} size={24} />
@@ -29,8 +29,8 @@ function Who({ p }: { p: Job["operator"] }) {
 }
 
 /** The mark and the name on one line, for the phone card. */
-function WhoLine({ p }: { p: Job["operator"] }) {
-  if (!p) return <span className="t-small text-faint">Not given</span>;
+function WhoLine({ p, empty = "Not given" }: { p: Job["operator"]; empty?: string }) {
+  if (!p) return <span className="t-small text-faint">{empty}</span>;
   return (
     <span className="flex min-w-0 items-center gap-2">
       <Identicon address={p.address} size={24} />
@@ -38,6 +38,9 @@ function WhoLine({ p }: { p: Job["operator"] }) {
     </span>
   );
 }
+
+// A posted job's empty operator cell: still open to claim, or ended that way.
+const unclaimed = (job: Job) => (job.posted ? (job.status === "Posted" ? "Not claimed yet" : "Never claimed") : undefined);
 
 type Adv = Extract<Job["advance"], { principal: unknown }>;
 const advanceOf = (job: Job): Adv | null => ("principal" in job.advance ? job.advance : null);
@@ -120,7 +123,7 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
               </td>
               {showOperator ? (
                 <td className={cn(td, "max-w-[220px]")}>
-                  <Who p={job.operator} />
+                  <Who p={job.operator} empty={unclaimed(job)} />
                 </td>
               ) : null}
               {showCustomer ? (
@@ -182,7 +185,7 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
                   </span>
                 </span>
                 <span className="mt-2.5 flex min-w-0 items-center gap-2">
-                  {showOperator ? <WhoLine p={job.operator} /> : null}
+                  {showOperator ? <WhoLine p={job.operator} empty={unclaimed(job)} /> : null}
                   {showOperator && showCustomer ? <span className="t-small shrink-0 text-faint">for</span> : null}
                   {showCustomer ? <WhoLine p={job.customer} /> : null}
                 </span>

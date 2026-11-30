@@ -15,6 +15,7 @@ const JOB: Record<string, [string, StatusTone]> = {
   Accepted: ["Accepted", "good"],
   Refunded: ["Refunded", "ended"],
   Cancelled: ["Cancelled", "ended"],
+  Posted: ["Open to claim", "open"],
 };
 
 const ADVANCE: Record<string, [string, StatusTone]> = {
@@ -23,7 +24,7 @@ const ADVANCE: Record<string, [string, StatusTone]> = {
   WrittenOff: ["Written off", "danger"],
 };
 
-const OPEN = new Set(["Created", "Funded", "InProgress", "Delivered"]);
+const OPEN = new Set(["Posted", "Created", "Funded", "InProgress", "Delivered"]);
 
 /** The word and tone of a job status. A dispute on an open job is shown as "Disputed". */
 export function jobState(status: string, disputed?: boolean): [string, StatusTone] {
@@ -84,7 +85,7 @@ type Step = Pick<Job, "status" | "disputed" | "deadline" | "deliveredAt">;
 
 /**
  * Who has to act next on an open job, as JobVault's rules have it, and how long they have: "Customer
- * to fund", "Operator to deliver, due in 5h", "Customer to accept, 2d left". Null once the job has
+ * to fund", "2d left to claim", "Operator to deliver, due in 5h", "Customer to accept, 2d left". Null once the job has
  * ended. Before the clock has started (`now` 0) the time is left out.
  */
 export function nextStep(job: Step, now: number): string | null {
@@ -92,6 +93,9 @@ export function nextStep(job: Step, now: number): string | null {
   const late = now > 0 && Number.isFinite(due) && now >= due;
   const dueIn = now > 0 && Number.isFinite(due) && !late ? `, due in ${span(due - now)}` : "";
   switch (job.status) {
+    case "Posted":
+      if (late) return "Deadline passed, unclaimed";
+      return now > 0 && Number.isFinite(due) ? `${span(due - now)} left to claim` : "Any holder can claim";
     case "Created":
       return late ? "Deadline passed before funding" : "Customer to fund";
     case "Funded":

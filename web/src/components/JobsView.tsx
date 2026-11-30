@@ -31,10 +31,12 @@ const LIMIT = 50;
 type Tab = { id: string; label: string; onlyWhenPicked?: boolean };
 
 // The segmented control, in the order a job moves. Created and In progress are reachable by link
-// (?status=Created) and appear as a segment only while they are the filter.
+// (?status=Created) and appear as a segment only while they are the filter. "To claim" is the
+// posted jobs no operator has taken yet.
 const TABS: Tab[] = [
   { id: "", label: "All" },
   { id: "open", label: "Open" },
+  { id: "Posted", label: "To claim" },
   { id: "Created", label: "Created", onlyWhenPicked: true },
   { id: "Funded", label: "Funded" },
   { id: "InProgress", label: "In progress", onlyWhenPicked: true },
@@ -44,10 +46,11 @@ const TABS: Tab[] = [
   { id: "Cancelled", label: "Cancelled" },
 ];
 const ALL_IDS = TABS.map((t) => t.id);
-const OPEN_STATES: JobStatus[] = ["Created", "Funded", "InProgress", "Delivered"];
+const OPEN_STATES: JobStatus[] = ["Posted", "Created", "Funded", "InProgress", "Delivered"];
 // The state as a word inside a sentence ("no refunded jobs").
 const WORD: Record<string, string> = {
   open: "open",
+  Posted: "unclaimed",
   Created: "created",
   Funded: "funded",
   InProgress: "in-progress",
