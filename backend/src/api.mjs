@@ -7,7 +7,8 @@ import { VAULT_ABI, POOL_ABI, ERC20_ABI, REGISTRY_ABI } from './abi.mjs';
 import { lower, money, iso, ttlCache, mapLimit } from './chain.mjs';
 import { HttpError } from './merchant.mjs';
 
-const STATUSES = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled'];
+const STATUSES = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled', 'Posted'];
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const HOLDER_TTL_S = 600;
 const STARTING_RATE_BPS = 5000; // FloatPool.BASE_BPS
 
@@ -67,6 +68,11 @@ export function createApi({ cfg, db, client, indexer }) {
       createdAt: iso(r.created_ts),
       createdTx: r.created_tx,
       createdTxUrl: explorerTx(r.created_tx),
+      // Posted: the customer posted it already funded, for any other Agent ID holder to claim.
+      posted: r.posted === 1,
+      claimedAt: iso(r.claimed_ts),
+      claimedTx: r.claimed_tx ?? null,
+      claimedTxUrl: explorerTx(r.claimed_tx),
       deliveredAt: iso(r.delivered_ts),
       disputed: r.disputed === 1,
       endedAt: iso(r.ended_ts),
@@ -89,8 +95,15 @@ export function createApi({ cfg, db, client, indexer }) {
   }
 
   async function jobView(r) {
-    const [customer, operator] = await Promise.all([party(r.customer), party(r.operator)]);
-    return { ...jobBase(r), customer, operator };
+    const unclaimed = r.operator === ZERO_ADDRESS;
+    const [customer, operator] = await Promise.all([party(r.customer), unclaimed ? null : party(r.operator)]);
+    const view = { ...jobBase(r), customer, operator };
+    if (r.status !== 'Posted') return view;
+    // What an operator needs before claiming: can it still be claimed, and can it draw an advance.
+    const eligible = r.customer_id
+      ? await cache(`eligible:${r.customer_id}`, () => readPool('advanceEligibleCustomer', [BigInt(r.customer_id)])).catch(() => null)
+      : null;
+    return { ...view, claimable: r.deadline > Math.floor(Date.now() / 1000), advanceEligibleCustomer: eligible };
   }
 
   async function listJobs({ status, party: who, limit = 50, offset = 0 } = {}) {
@@ -102,7 +115,7 @@ export function createApi({ cfg, db, client, indexer }) {
         where.push('status = ?');
         params.push(s);
       } else if (String(status).toLowerCase() === 'open') {
-        where.push("status IN ('Created','Funded','InProgress','Delivered')");
+        where.push("status IN ('Posted','Created','Funded','InProgress','Delivered')");
       } else throw new HttpError(400, 'bad_status', `status must be one of: open, ${STATUSES.join(', ')}`);
     }
     if (who) {

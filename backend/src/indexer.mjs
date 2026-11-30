@@ -10,6 +10,8 @@ import { lower, plainArgs, mapLimit, logsServedAt } from './chain.mjs';
 
 // How far behind the head a range must be before its log history is checked.
 const CANARY_DEPTH = 2000n;
+// The operator of a posted job that nobody has claimed yet.
+export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 export class LogHistoryError extends Error {}
 
@@ -48,6 +50,17 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
            VALUES (?, ?, ?, ?, ?, ?, ?, 'Created', ?, ?, ?)`,
           id, lower(a.customer), lower(a.operator), a.customerPayment, a.maxOperatingBudget, a.termsHash, Number(a.deadline), e.block, e.ts, e.txHash,
         );
+        break;
+      case 'JobPosted':
+        // Posted by the customer, price already escrowed. No operator until someone claims it.
+        db.run(
+          `INSERT OR IGNORE INTO jobs (job_id, customer, operator, price, budget, terms_hash, deadline, status, customer_id, posted, created_block, created_ts, created_tx)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'Posted', ?, 1, ?, ?, ?)`,
+          id, lower(a.customer), ZERO_ADDRESS, a.customerPayment, a.maxOperatingBudget, a.termsHash, Number(a.deadline), a.customerId, e.block, e.ts, e.txHash,
+        );
+        break;
+      case 'JobClaimed':
+        db.run('UPDATE jobs SET operator = ?, claimed_ts = ?, claimed_tx = ? WHERE job_id = ?', lower(a.operator), e.ts, e.txHash, id);
         break;
       case 'JobIdentityBound':
         db.run('UPDATE jobs SET operator_id = ?, customer_id = ? WHERE job_id = ?', a.operatorId, a.customerId, id);

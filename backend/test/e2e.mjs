@@ -1,7 +1,7 @@
 // End-to-end test of the backend against a local anvil chain running the real contracts.
 //
 // It runs two jobs (one accepted with an advance and a dataset purchase, one refunded with an
-// open advance), then checks the merchant's payment rules and every API route against what
+// open advance), a posted job that another holder claims and one the customer withdraws, then checks the merchant's payment rules and every API route against what
 // actually happened on-chain. It also checks that the merchant's receipt hash equals the one
 // the skill's helper CLI computes.
 //
@@ -95,7 +95,7 @@ async function main() {
   let server;
   try {
     await waitForRpc();
-    const [admin, operator, customer, stranger, merchant] = (await wallet.getAddresses()).map((a) => getAddress(a));
+    const [admin, operator, customer, stranger, merchant, claimer] = (await wallet.getAddresses()).map((a) => getAddress(a));
 
     // ── deploy and configure ──
     const usdt = await deploy('MockUSDT', [], admin);
@@ -453,6 +453,59 @@ async function main() {
     assert.equal(lastRepaid.settlement.creditEarned, false);
     assert.equal(lastRepaid.creditChange, null);
     ok('featured receipt prefers a credited settlement and shows the rate change at acceptance');
+
+    // ── posted jobs: the customer posts and escrows in one step, another holder claims ──
+    await write(registry, 'setHandle', [claimer, 'erin'], admin);
+    const postedIdOf = (seq) => pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'derivePostedJobId', args: [customer, salt(seq)] });
+    await write(usdt, 'mint', [customer, u('5')], admin);
+    const claimed = await postedIdOf(20);
+    await write(usdt, 'approve', [vault.address, u('3')], customer);
+    await write(vault, 'postJob', [salt(20), u('3'), u('1'), terms, deadline], customer);
+    const withdrawn = await postedIdOf(21);
+    await write(usdt, 'approve', [vault.address, u('2')], customer);
+    await write(vault, 'postJob', [salt(21), u('2'), u('2'), terms, deadline], customer);
+    await built.indexer.sync();
+    const queue = (await get('/api/jobs?status=posted')).body;
+    assert.equal(queue.total, 2);
+    const waiting = queue.jobs.find((j) => j.jobId === claimed);
+    assert.equal(waiting.status, 'Posted');
+    assert.equal(waiting.posted, true);
+    assert.equal(waiting.operator, null);
+    assert.equal(waiting.customer.agentId, 'carol.ai');
+    assert.equal(waiting.claimable, true);
+    assert.equal(waiting.advanceEligibleCustomer, true);
+    assert.deepEqual([waiting.price.usdt, waiting.budget.usdt], ['3.00', '1.00']);
+    assert.equal((await get('/api/jobs?status=open')).body.total, 2); // live work includes posted jobs
+    assert.equal((await get('/api/stats')).body.jobs.byStatus.Posted, 2);
+
+    const claimTx = await write(vault, 'claimJob', [claimed, terms], claimer);
+    await write(pool, 'requestAdvance', [claimed], claimer);
+    await write(vault, 'startWork', [claimed], claimer);
+    await write(vault, 'submitDelivery', [claimed, terms], claimer);
+    await write(vault, 'acceptDelivery', [claimed], customer);
+    await write(vault, 'cancelPosted', [withdrawn], customer);
+    await built.indexer.sync();
+
+    const dp = (await get(`/api/jobs/${claimed}`)).body;
+    assert.equal(dp.status, 'Accepted');
+    assert.equal(dp.posted, true);
+    assert.equal(dp.operator.agentId, 'erin.ai');
+    assert.equal(dp.claimedTx, claimTx.transactionHash);
+    assert.deepEqual(dp.timeline.map((e) => e.event).slice(0, 5), ['JobPosted', 'JobClaimed', 'JobIdentityBound', 'JobFunded', 'AdvanceIssued']);
+    // erin is new: 50% of 3.00 is 1.50, the 1.00 budget binds. Pool gets 1.02 first, erin 1.98.
+    assert.deepEqual(
+      dp.receipt.transfers.map((t) => [t.fromLabel, t.toLabel, t.amount.usdt]),
+      [['JobVault', 'FloatPool', '1.02'], ['JobVault', 'Operator', '1.98']],
+    );
+    assert.equal(dp.receipt.poolPaidFirst, true);
+    assert.deepEqual(dp.creditChange, { beforeBps: 5000, afterBps: 5500 });
+    const dw = (await get(`/api/jobs/${withdrawn}`)).body;
+    assert.equal(dw.status, 'Cancelled');
+    assert.equal(dw.operator, null);
+    assert.equal((await get('/api/jobs?status=posted')).body.total, 0);
+    const postedGate = (await get('/api/gate')).body;
+    assert.ok(postedGate.holders.some((h) => h.address === claimer));
+    ok('posted jobs: queue, claim by another holder, pool paid first, credit moves, withdrawal');
 
     // ── before deployment: merchant works, API says so ──
     const bareConfig = join(dir, 'bare.json');

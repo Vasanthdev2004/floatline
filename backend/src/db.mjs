@@ -60,7 +60,10 @@ CREATE TABLE IF NOT EXISTS jobs (
   explicit_acceptance INTEGER,
   credited INTEGER,
   ended_ts INTEGER,
-  ended_tx TEXT
+  ended_tx TEXT,
+  posted INTEGER NOT NULL DEFAULT 0,
+  claimed_ts INTEGER,
+  claimed_tx TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_operator ON jobs (operator);
 CREATE INDEX IF NOT EXISTS jobs_customer ON jobs (customer);
@@ -104,6 +107,11 @@ export function openDb(path) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
   db.exec(SCHEMA);
+  // Columns added after the first schema: an index file from before them gains them here.
+  const have = new Set(db.prepare('PRAGMA table_info(jobs)').all().map((c) => c.name));
+  for (const [name, type] of [['posted', 'INTEGER NOT NULL DEFAULT 0'], ['claimed_ts', 'INTEGER'], ['claimed_tx', 'TEXT']]) {
+    if (!have.has(name)) db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${type}`);
+  }
 
   const getMeta = db.prepare('SELECT value FROM meta WHERE key = ?');
   const setMeta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
