@@ -551,7 +551,7 @@ export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | 
   return (
     <div className="overflow-hidden card rounded-card border border-line-strong bg-surface shadow-[var(--shadow-window)]">
       <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-line px-4 py-2 sm:px-5">
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-h-6 min-w-0 items-center gap-3">
           <Micro as="h2" className={isExample ? "text-muted" : undefined}>
             <span id="hero-jobs">{isExample ? "Example · not on chain" : (
               <><span className="lg:hidden">{view?.status === "Accepted" ? "Settled job" : "Job details"}</span><span className="hidden lg:inline">Live jobs</span></>
@@ -563,7 +563,14 @@ export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | 
       </div>
 
       <div className="grid lg:grid-cols-[minmax(0,372px)_minmax(0,1fr)]">
-        <div ref={detailPanel} tabIndex={-1} className="min-w-0 focus-visible:-outline-offset-2 lg:col-start-2 lg:row-start-1" aria-live="polite">
+        {/* The floor is the height of the featured settlement, so the window does not grow when the
+            loading placeholder gives way to it and the text under the hero stays put. */}
+        <div
+          ref={detailPanel}
+          tabIndex={-1}
+          className="min-h-[436px] min-w-0 focus-visible:-outline-offset-2 lg:col-start-2 lg:row-start-1 lg:min-h-[604px]"
+          aria-live="polite"
+        >
           {view && !loading ? (
             <Detail
               key={`${view.id}:${replays}`}
