@@ -6,13 +6,13 @@ import { ago, pct, share, short, useNow, when } from "@/lib/api";
 import { cn, jobPriceMorph } from "@/lib/utils";
 import { Identicon } from "./identicon";
 import { Money } from "./money";
-import { advanceState, StatusWord } from "./status";
+import { advanceState, nextStep, StatusWord } from "./status";
 
 // Jobs as a table: one row per job, the row is the only link (to the job page). Each party has its
-// wallet's pixel mark, the state has its own dot, and an advance shows how much of the price it is
-// as a small bar. Addresses are shortened, the price is right-aligned with tabular figures, the time
-// is relative. Below 1024px every row becomes a compact card. `side` hides the party a list belongs
-// to (the credit page).
+// wallet's pixel mark. Under an open job's state is who has to act next and how long they have. An
+// advance shows how much of the price it is as a small bar. Addresses are shortened, the price is
+// right-aligned with tabular figures, the time is relative. Below 1024px every row becomes a compact
+// card. `side` hides the party a list belongs to (the credit page).
 
 /** A party: the wallet's mark, the Agent ID name the chain gives, and the shortened address. */
 function Who({ p }: { p: Job["operator"] }) {
@@ -74,6 +74,13 @@ function AdvanceCell({ job }: { job: Job }) {
   );
 }
 
+/** Who has to act next, under the state of an open job. */
+function Next({ job, now, className }: { job: Job; now: number; className?: string }) {
+  const step = nextStep(job, now);
+  if (!step) return null;
+  return <span className={cn("text-[12px] leading-4 text-faint", className)}>{step}</span>;
+}
+
 export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?: "operator" | "customer"; label: string; className?: string }) {
   const now = useNow(15000);
   const showOperator = side !== "operator";
@@ -122,7 +129,10 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
                 </td>
               ) : null}
               <td className={td}>
-                <StatusWord status={job.status} disputed={job.disputed} />
+                <span className="flex flex-col">
+                  <StatusWord status={job.status} disputed={job.disputed} />
+                  <Next job={job} now={now} />
+                </span>
               </td>
               <td className={td}>
                 <AdvanceCell job={job} />
@@ -160,7 +170,10 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
                 className="group block px-4 py-4 transition-colors duration-150 hover:bg-surface focus-visible:-outline-offset-2 sm:px-5"
               >
                 <span className="flex items-center justify-between gap-3">
-                  <StatusWord status={job.status} disputed={job.disputed} />
+                  <span className="flex min-w-0 items-baseline gap-2">
+                    <StatusWord status={job.status} disputed={job.disputed} />
+                    <Next job={job} now={now} className="truncate" />
+                  </span>
                   <span className="flex items-center gap-1.5">
                     <span className="inline-block" style={jobPriceMorph(job.jobId)}>
                       <Money a={job.price} className="text-[15px]" />

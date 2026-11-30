@@ -21,9 +21,10 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-// /jobs: a compact title row, the stat strip, one control row (state filter and lookup), an optional
-// party chip, the shared jobs table and paging. Every filter lives in the address bar (?status=,
-// ?party=, ?page=), so a filtered list can be linked, and Back undoes a lookup or a page change.
+// /jobs: a compact title row, one control row (state filter and lookup), an optional party chip, the
+// shared jobs table and paging. Without the title row the view opens on the stat strip instead. Every
+// filter lives in the address bar (?status=, ?party=, ?page=), so a filtered list can be linked, and
+// Back undoes a lookup or a page change.
 
 const LIMIT = 50;
 
@@ -521,10 +522,11 @@ export function JobsView({ head = false }: { head?: boolean }) {
 
   return (
     <div>
-      {head ? <Head got={statsGot} party={!!party} /> : null}
-      <StatStrip got={statsGot} party={!!party} scope={!head} />
+      {/* With its own title row the page goes straight to the filters: the strip's counts repeat the
+          segment counts, and the pool's totals live on /pool. */}
+      {head ? <Head got={statsGot} party={!!party} /> : <StatStrip got={statsGot} party={!!party} scope />}
 
-      <div ref={top} className="mt-6 grid scroll-mt-24 gap-3 md:mt-8 xl:flex xl:items-start">
+      <div ref={top} className={cn("grid scroll-mt-24 gap-3 xl:flex xl:items-start", !head && "mt-6 md:mt-8")}>
         <div className="min-w-0 xl:shrink-0">
           <div
             ref={seg}
