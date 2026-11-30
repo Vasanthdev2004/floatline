@@ -16,7 +16,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { serve } from '@hono/node-server';
-import { createPublicClient, createWalletClient, http, parseUnits, getAddress } from 'viem';
+import { createPublicClient, createWalletClient, http, parseUnits, getAddress, keccak256, toBytes } from 'viem';
 import { loadConfig } from '../src/config.mjs';
 import { createApp } from '../src/server.mjs';
 
@@ -506,6 +506,80 @@ async function main() {
     const postedGate = (await get('/api/gate')).body;
     assert.ok(postedGate.holders.some((h) => h.address === claimer));
     ok('posted jobs: queue, claim by another holder, pool paid first, credit moves, withdrawal');
+
+    // ── field reports: the brief and the delivered work, published by the hash on chain ──
+    const briefFile = join(dir, 'brief.json');
+    const made = await viaApi('terms', '--out', briefFile, '--title', 'Which jobs settled with the pool paid first?', '--deliverable', 'A table of settled jobs and the order of their USDT transfers',
+      '--criteria', 'every settled job listed|transfer order taken from the receipts', '--posted', '--customer', customer, '--price', '3', '--budget', '1');
+    const briefHash = made.termsHash;
+    const reportBody = '# Settled jobs\n\nThree jobs settled. In each one the pool was paid first.\n\n| Job | Pool | Operator |\n|---|---|---|\n| 1 | 1.53 | 1.47 |\n';
+    const reportFile = join(dir, 'report.md');
+    writeFileSync(reportFile, reportBody);
+    const reportHash = keccak256(toBytes(reportBody));
+
+    // Nothing is accepted before a job carries the hash, and nothing unrelated ever.
+    const tooEarly = await viaApi('publish', '--file', briefFile);
+    assert.equal(tooEarly.ok, false);
+    assert.equal(tooEarly.error, 'not_on_chain');
+    const junk = await fetch(`${BASE}/api/documents`, { method: 'POST', body: 'hello' });
+    assert.equal(junk.status, 404);
+    const huge = await fetch(`${BASE}/api/documents`, { method: 'POST', body: new Uint8Array(300 * 1024) });
+    assert.equal(huge.status, 413);
+
+    await write(usdt, 'mint', [customer, u('3')], admin);
+    const reportJob = await postedIdOf(22);
+    await write(usdt, 'approve', [vault.address, u('3')], customer);
+    await write(vault, 'postJob', [salt(22), u('3'), u('1'), briefHash, deadline], customer);
+    const published = await viaApi('publish', '--file', briefFile);
+    assert.equal(published.ok, true);
+    assert.equal(published.kind, 'terms');
+    assert.deepEqual(published.jobs, [reportJob]);
+    assert.equal((await viaApi('publish', '--file', briefFile)).alreadyPublished, true);
+
+    // The served bytes are exactly the file, as inert text.
+    const served = await fetch(`${BASE}/api/documents/${briefHash}`);
+    assert.equal(served.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(served.headers.get('content-security-policy'), /sandbox/);
+    assert.equal(keccak256(new Uint8Array(await served.arrayBuffer())), briefHash);
+    assert.equal((await get(`/api/documents/0x${'12'.repeat(32)}`)).status, 404);
+
+    // An operator reads the brief from the board, checked against the chain, and claims with it.
+    const board = (await get('/api/jobs?status=posted')).body.jobs;
+    assert.equal(board.find((j) => j.jobId === reportJob).title, 'Which jobs settled with the pool paid first?');
+    const fetchedBrief = join(dir, 'fetched-brief.json');
+    const brief = await viaApi('brief', '--job', reportJob, '--out', fetchedBrief);
+    assert.equal(brief.ok, true);
+    assert.equal(brief.hashChecked, true);
+    assert.equal(brief.terms.title, 'Which jobs settled with the pool paid first?');
+    assert.equal(readFileSync(fetchedBrief, 'utf8'), readFileSync(briefFile, 'utf8'));
+    const claimData = await viaApi('calldata', 'claimJob', '--job', reportJob, '--terms-file', fetchedBrief, '--from', claimer);
+    assert.equal(claimData.simulation.ok, true);
+    await write(vault, 'claimJob', [reportJob, briefHash], claimer);
+    await write(vault, 'startWork', [reportJob], claimer);
+    assert.equal((await viaApi('report', '--job', reportJob)).error, 'not_delivered');
+    await write(vault, 'submitDelivery', [reportJob, reportHash], claimer);
+    assert.equal((await viaApi('report', '--job', reportJob)).error, 'not_published');
+    const delivered = await viaApi('publish', '--file', reportFile);
+    assert.equal(delivered.kind, 'delivery');
+    const fetchedReport = join(dir, 'fetched-report.md');
+    const report = await viaApi('report', '--job', reportJob, '--out', fetchedReport);
+    assert.equal(report.hashChecked, true);
+    assert.equal(readFileSync(fetchedReport, 'utf8'), reportBody);
+    await write(vault, 'acceptDelivery', [reportJob], customer);
+    await built.indexer.sync();
+
+    const rd = (await get(`/api/jobs/${reportJob}`)).body;
+    assert.equal(rd.documents.brief.title, 'Which jobs settled with the pool paid first?');
+    assert.deepEqual(rd.documents.brief.acceptanceCriteria, ['every settled job listed', 'transfer order taken from the receipts']);
+    assert.equal(rd.documents.terms.hash, briefHash);
+    assert.equal(rd.documents.delivery.hash, reportHash);
+    const reports = (await get('/api/reports')).body;
+    assert.equal(reports.total, 1);
+    assert.equal(reports.reports[0].jobId, reportJob);
+    assert.equal(reports.reports[0].status, 'Accepted');
+    assert.equal(reports.reports[0].brief.title, 'Which jobs settled with the pool paid first?');
+    assert.equal(reports.reports[0].excerpt, 'Three jobs settled. In each one the pool was paid first.');
+    ok('field reports: brief and report published only when a job carries their hash, served as checked bytes, listed with the job');
 
     // ── before deployment: merchant works, API says so ──
     const bareConfig = join(dir, 'bare.json');

@@ -12,8 +12,12 @@
 //   GET /api/pool/history                every pool event that moves money, with running totals
 //   GET /api/gate                        distinct Agent ID holders that have interacted
 //   GET /api/quote?operator=&price=&customer=&budget=  what FloatPool would advance on a job
+//   GET /api/reports                     delivered work whose file is published, with its receipts
+//   POST /api/documents                  publish a job's terms file or delivered file (raw body)
+//   GET /api/documents/:hash             the published file, byte for byte
 //
-// Every route is a GET and nothing here writes to the chain or holds a key.
+// Nothing here writes to the chain or holds a key. The one write is POST /api/documents, which
+// keeps a file only if a job on chain already carries its keccak256.
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
@@ -25,6 +29,7 @@ import { openDb } from './db.mjs';
 import { createIndexer } from './indexer.mjs';
 import { createMerchant, HttpError } from './merchant.mjs';
 import { createApi } from './api.mjs';
+import { createDocuments, MAX_DOCUMENT_BYTES } from './documents.mjs';
 
 function rateLimiter(perMinute) {
   const hits = new Map();
@@ -44,10 +49,11 @@ export function createApp(cfg, { log = () => {} } = {}) {
   const db = openDb(cfg.dbPath);
   const merchant = createMerchant({ cfg, db, client });
   const indexer = cfg.contractsDeployed ? createIndexer({ cfg, db, client, logsClient: createLogsClient(cfg), log }) : null;
-  const api = cfg.contractsDeployed ? createApi({ cfg, db, client, indexer }) : null;
+  const documents = cfg.contractsDeployed ? createDocuments({ db, indexer }) : null;
+  const api = cfg.contractsDeployed ? createApi({ cfg, db, client, indexer, documents }) : null;
 
   const app = new Hono();
-  app.use('*', cors({ origin: cfg.corsOrigin, allowMethods: ['GET', 'OPTIONS'] }));
+  app.use('*', cors({ origin: cfg.corsOrigin, allowMethods: ['GET', 'POST', 'OPTIONS'] }));
   app.use('*', rateLimiter(Number(process.env.RATE_LIMIT_PER_MINUTE ?? 240)));
 
   app.onError((err, c) => {
@@ -104,11 +110,35 @@ export function createApp(cfg, { log = () => {} } = {}) {
   app.get('/api/pool', async (c) => c.json(await api.poolInfo()));
   app.get('/api/pool/history', (c) => c.json(api.poolHistory()));
   app.get('/api/gate', async (c) => c.json(await api.gate()));
+  app.get('/api/reports', async (c) => c.json(await api.reports({ limit: c.req.query('limit') })));
+
+  // ── documents: files anchored by a job's on-chain hash ──
+  const publishLimit = rateLimiter(Number(process.env.PUBLISH_LIMIT_PER_MINUTE ?? 20));
+  app.post('/api/documents', publishLimit, async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const declared = Number(c.req.header('content-length') ?? 0);
+    if (declared > MAX_DOCUMENT_BYTES) throw new HttpError(413, 'too_large', `Files are limited to ${MAX_DOCUMENT_BYTES / 1024} KB.`);
+    const body = new Uint8Array(await c.req.arrayBuffer());
+    return c.json(await documents.publish(body));
+  });
+  app.get('/api/documents/:hash', (c) => {
+    const hash = c.req.param('hash');
+    if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new HttpError(400, 'bad_hash', 'A document is fetched by its 0x keccak256 hash.');
+    const doc = documents.get(hash);
+    if (!doc) throw new HttpError(404, 'not_published', 'Nobody has published the file with this hash yet.');
+    // Another party's file: served as inert text, never as a page.
+    c.header('Content-Type', doc.kind === 'terms' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Content-Security-Policy', "default-src 'none'; sandbox");
+    c.header('Cache-Control', 'public, max-age=31536000, immutable');
+    c.header('X-Floatline-Kind', doc.kind);
+    return c.body(new Uint8Array(doc.body));
+  });
   app.get('/api/quote', async (c) =>
     c.json(await api.quote({ operator: c.req.query('operator'), customer: c.req.query('customer'), price: c.req.query('price'), budget: c.req.query('budget') })),
   );
 
-  return { app, db, indexer, api, merchant, client };
+  return { app, db, indexer, api, merchant, client, documents };
 }
 
 export function start(cfg = loadConfig()) {

@@ -89,6 +89,16 @@ CREATE TABLE IF NOT EXISTS holders (
   fetched_at INTEGER NOT NULL
 );
 
+-- Files whose keccak256 is a job's terms hash or delivery hash: briefs and delivered reports.
+-- Only files anchored on chain are accepted, so this is a mirror of what jobs point at.
+CREATE TABLE IF NOT EXISTS documents (
+  hash TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  body BLOB NOT NULL,
+  size INTEGER NOT NULL,
+  uploaded_at INTEGER NOT NULL
+);
+
 -- Merchant: each USDT payment can release one dataset, once.
 CREATE TABLE IF NOT EXISTS redemptions (
   tx_hash TEXT NOT NULL,

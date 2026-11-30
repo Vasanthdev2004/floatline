@@ -12,7 +12,7 @@ const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const HOLDER_TTL_S = 600;
 const STARTING_RATE_BPS = 5000; // FloatPool.BASE_BPS
 
-export function createApi({ cfg, db, client, indexer }) {
+export function createApi({ cfg, db, client, indexer, documents }) {
   const cache = ttlCache(cfg.cacheMs);
   const receipts = new Map();
   const vault = lower(cfg.jobVault);
@@ -97,7 +97,8 @@ export function createApi({ cfg, db, client, indexer }) {
   async function jobView(r) {
     const unclaimed = r.operator === ZERO_ADDRESS;
     const [customer, operator] = await Promise.all([party(r.customer), unclaimed ? null : party(r.operator)]);
-    const view = { ...jobBase(r), customer, operator };
+    // The brief's title, when the terms file is published: lists read better with it.
+    const view = { ...jobBase(r), customer, operator, title: documents ? documents.titleOf(r.terms_hash) : null };
     if (r.status !== 'Posted') return view;
     // What an operator needs before claiming: can it still be claimed, and can it draw an advance.
     const eligible = r.customer_id
@@ -214,7 +215,40 @@ export function createApi({ cfg, db, client, indexer }) {
             : null,
       };
     }
-    return { ...view, operatorAgentIdHash: r.operator_id ? toHex(BigInt(r.operator_id), { size: 32 }) : null, customerAgentIdHash: r.customer_id ? toHex(BigInt(r.customer_id), { size: 32 }) : null, timeline, receipt, creditChange: settlementCreditChange(r, events), ...indexer.state() };
+    return {
+      ...view,
+      operatorAgentIdHash: r.operator_id ? toHex(BigInt(r.operator_id), { size: 32 }) : null,
+      customerAgentIdHash: r.customer_id ? toHex(BigInt(r.customer_id), { size: 32 }) : null,
+      timeline,
+      receipt,
+      creditChange: settlementCreditChange(r, events),
+      documents: documents ? documents.forJob(r) : { terms: null, delivery: null, brief: null },
+      ...indexer.state(),
+    };
+  }
+
+  /// Field reports: delivered work whose file is published, newest first. Settled ones carry
+  /// how the money moved and whether the analyst's credit moved with it.
+  async function reports({ limit = 50 } = {}) {
+    const lim = Math.max(1, Math.min(200, Number(limit) || 50));
+    const rows = db.all(
+      `SELECT j.* FROM jobs j JOIN documents d ON d.hash = j.delivery_hash
+       WHERE j.status IN ('Delivered', 'Accepted') ORDER BY j.delivered_ts DESC, j.job_id LIMIT ?`,
+      lim,
+    );
+    const out = await mapLimit(rows, 8, async (r) => {
+      const events = r.status === 'Accepted' ? db.all('SELECT * FROM events WHERE job_id = ? ORDER BY block, log_index', r.job_id) : [];
+      return {
+        ...(await jobView(r)),
+        brief: documents.forJob(r).brief,
+        excerpt: documents.excerpt(r.delivery_hash),
+        creditChange: settlementCreditChange(r, events),
+      };
+    });
+    const total = db.get(
+      "SELECT COUNT(*) AS n FROM jobs j JOIN documents d ON d.hash = j.delivery_hash WHERE j.status IN ('Delivered', 'Accepted')",
+    ).n;
+    return { total, reports: out, ...indexer.state() };
   }
 
   async function featuredSettlement() {
@@ -637,5 +671,5 @@ export function createApi({ cfg, db, client, indexer }) {
     };
   }
 
-  return { stats, listJobs, jobDetail, featuredSettlement, credit, poolInfo, poolHistory, gate, holder, quote };
+  return { stats, listJobs, jobDetail, featuredSettlement, reports, credit, poolInfo, poolHistory, gate, holder, quote };
 }
