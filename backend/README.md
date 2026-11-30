@@ -68,6 +68,44 @@ and runs `check:deployment` at each stage. It also expects the refusals (a seed 
 ceiling, a customer with no Agent ID, the wrong Safe, an unlimited or inexact approve) and a
 FAIL on a cap lowered on purpose. It stops its anvil when it exits.
 
+## Launch rehearsal on a BSC fork
+
+```
+npm run rehearse:fork    # needs Foundry (anvil and forge); about 30 seconds
+```
+
+It runs launch day, in runbook order, on a local anvil fork of BSC mainnet with the real USDT
+and the real Agent ID registry, and ends with a PASS / FAIL summary (exit 1 on any FAIL):
+
+1. Forks BSC 5 blocks behind the head on port 8570 (`REHEARSE_ANVIL_PORT`). Chain id stays 56.
+2. Gives an unused address code and impersonates it as the Safe, and funds anvil's first dev
+   account as the deployer.
+3. Runs the unmodified `contracts/script/Deploy.s.sol` with `forge script --broadcast
+   --unlocked`. Forge's broadcast, cache and build go to a temporary folder;
+   `contracts/broadcast/Deploy.s.sol/56/`, where the real deploy records its addresses, is
+   checked afterwards and put back if anything touched it.
+4. Gives the Safe 60 USDT by writing the token's balance slot.
+5. Picks two real Agent ID holders: `REHEARSE_CUSTOMER` and `REHEARSE_OPERATOR`, else the two
+   in `contracts/test/BscFork.t.sol`, else recent holders from the registry's logs.
+6. Writes both batches with `npm run safe:batches`, sends every transaction in each file from
+   the Safe, and runs `npm run check:deployment` with `--stage wired`, then `--stage live`.
+7. Runs one posted job: exact approve, `postJob`, `claimJob`, `requestAdvance`, `startWork`,
+   `submitDelivery`, `acceptDelivery` (the advance comes before `startWork`, because the pool
+   advances only on a Funded job). It checks that the pool's repayment comes before the
+   operator's payment in the settlement receipt, that the operator's rate and limit moved as
+   FloatPool's rules say, that every USDT allowance used is back to 0, and that a wallet with
+   no Agent ID gets `AgentIdRequired` from `postJob`, `createJob` and `requestAdvance`.
+8. Starts `src/server.mjs` on the fork on port 8571 (`REHEARSE_API_PORT`), with a temporary
+   config and database, and checks that `/api/gate` counts exactly the two holders and not the
+   Safe, that `/api/jobs` shows the job Accepted, and that its receipt has `poolPaidFirst: true`.
+
+`BSC_RPC_URL` picks the node to fork (default `https://bsc-rpc.publicnode.com`: the fork needs
+only recent state). BSC is only read, and no real key signs anything. The fork reads BSC
+through a small relay inside the script that answers transaction-hash lookups itself, because
+publicnode refuses a hash it does not know with HTTP 403 and anvil asks about its own
+transactions while it mines them. anvil, the API and the temporary folder are removed when the
+script exits, however it exits; `REHEARSE_KEEP_TEMP=1` keeps the folder.
+
 ## The RPC needs log history
 
 **Read this before deploying.** Many public BSC nodes keep event logs for only a few hours and
@@ -367,8 +405,9 @@ src/config.mjs     config.json + environment
 src/abi.mjs        the events and views the backend reads
 scripts/           gate-tracker.mjs, build-datasets.mjs, dev-chain.mjs (the local demo),
                    demo-reports.mjs (the demo's briefs and reports), safe-batches.mjs,
-                   check-deployment.mjs and check-batches-local.mjs (Safe setup), and
-                   setup-plan.mjs (the setup steps and numbers they share)
+                   check-deployment.mjs and check-batches-local.mjs (Safe setup),
+                   setup-plan.mjs (the setup steps and numbers they share), and
+                   rehearse-fork.mjs (launch day on a BSC fork)
 datasets/          catalog.json and the dataset files
 test/e2e.mjs       the whole thing against a local chain
 ```

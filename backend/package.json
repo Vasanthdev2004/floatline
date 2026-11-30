@@ -13,7 +13,8 @@
     "datasets:window": "node scripts/build-window-dataset.mjs",
     "safe:batches": "node scripts/safe-batches.mjs",
     "check:deployment": "node scripts/check-deployment.mjs",
-    "check:batches": "node scripts/check-batches-local.mjs"
+    "check:batches": "node scripts/check-batches-local.mjs",
+    "rehearse:fork": "node scripts/rehearse-fork.mjs"
   },
   "engines": { "node": ">=22.5" },
   "dependencies": {
