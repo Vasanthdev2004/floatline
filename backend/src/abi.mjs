@@ -142,10 +142,3 @@ export const REGISTRY_ABI = parseAbi([
   'function balanceOf(address owner) view returns (uint256)',
   'function handleOf(address owner) view returns (string)',
 ]);
-
-/**
- * @deprecated FloatPool is gone; JobVault is the only contract. This empty ABI is kept only so
- * scripts that still import the name (scripts/setup-plan.mjs) load until they are moved to the
- * single contract. Any read through it fails loudly (function not found on ABI). Remove it then.
- */
-export const POOL_ABI = Object.freeze([]);

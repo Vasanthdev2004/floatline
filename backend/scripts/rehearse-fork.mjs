@@ -903,7 +903,7 @@ async function main() {
   }
   if (health?.contractsDeployed === false) {
     throw new Abort(
-      `src/server.mjs answers contractsDeployed: false for a config with jobVault ${vault} and no floatPool: this backend/src does not read the single-contract config yet, so the API checks cannot run`,
+      `src/server.mjs answers contractsDeployed: false for a config with jobVault ${vault}: it did not read the vault from the config, so the API checks cannot run`,
     );
   }
   if (!(health?.index?.indexedThrough >= Number(settleBlock))) {

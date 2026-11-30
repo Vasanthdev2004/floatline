@@ -44,10 +44,11 @@ if (process.argv.includes('--json')) {
   console.log(`Contract: ${(gate.contracts ?? [cfg.jobVault]).filter(Boolean).join(', ')} (JobVault)`);
   console.log(`Indexed through block ${gate.indexedThrough}\n`);
   console.log(`Agent ID holders that interacted: ${gate.count} of ${gate.target}  ${gate.reached ? '(gate reached)' : `(${gate.target - gate.count} to go)`}`);
-  if (gate.sendersWithoutAgentId) console.log(`Senders without an Agent ID (not counted): ${gate.sendersWithoutAgentId}`);
-  if (gate.holderLookupUnavailable) {
-    console.log(`Senders the Agent ID registry could not be read for (in neither number, asked again next run): ${gate.holderLookupUnavailable}`);
+  if (gate.outsideTeam !== undefined) console.log(`Of these, outside TEAM_ADDRESSES: ${gate.outsideTeam}`);
+  if (gate.sendersNotCounted) {
+    console.log(`Direct senders not counted (no transaction that made JobVault check their Agent ID): ${gate.sendersNotCounted}`);
   }
+  if (gate.indirectCalls) console.log(`Transactions whose To was another contract (never counted): ${gate.indirectCalls}`);
   if (byDay.length) {
     console.log('\nCumulative by day (UTC):');
     for (const d of byDay) console.log(`  ${d.date}  ${d.count}`);
@@ -56,9 +57,9 @@ if (process.argv.includes('--json')) {
     console.log('\n  #  first interaction         txs  address                                     Agent ID');
     // Under each holder, its first qualifying transaction: on the explorer its From is the wallet.
     holders.forEach((h, i) => {
-      console.log(`${String(i + 1).padStart(3)}  ${h.firstInteraction}  ${String(h.transactions ?? '').padStart(3)}  ${h.address}  ${h.agentId ?? ''}`);
-      // What made it count: the event the new index names, else the contract the old one names.
-      const what = h.firstTxEvent ?? h.qualifyingEvent ?? h.firstEvent ?? h.firstTxContract ?? 'JobVault';
+      console.log(`${String(i + 1).padStart(3)}  ${h.firstInteraction}  ${String(h.transactions ?? '').padStart(3)}  ${h.address}  ${h.agentId ?? ''}${h.team ? '  (team)' : ''}`);
+      // What made it count: the JobVault event that checked this wallet's Agent ID.
+      const what = h.qualifiedBy ?? 'JobVault';
       console.log(`     first: ${h.firstTx} (${what}), block ${h.firstBlock}`);
     });
   }

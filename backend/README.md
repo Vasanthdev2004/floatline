@@ -74,9 +74,31 @@ no seed to deposit, no second contract to wire and no customer allow-list: any A
 holder can use JobVault, and every early release comes out of the customer's own escrow.
 
 `npm run safe:batches`, `npm run check:deployment` and `npm run check:batches` turn the setup
-into a Safe{Wallet} Transaction Builder file, read the result back from the chain, and prove
-both on a local chain. None of them signs or sends anything. `--help` on each lists its flags,
-and the mainnet runbook says when to run them.
+into Safe{Wallet} Transaction Builder files, read the result back from the chain, and prove
+both on a local chain. None of them signs or sends anything; the Safe owners confirm each
+transaction in their own wallets. `--help` on each lists its flags, and the mainnet runbook
+says when to run them.
+
+```
+npm run safe:batches -- --safe 0x.. --vault 0x..      # writes safe-batches/1-setMaxJobPayment.json
+                                                       #    and safe-batches/2-setPaused-false.json
+npm run check:deployment -- --vault 0x.. --safe 0x.. --stage deployed   # straight after the deploy
+npm run check:deployment -- --vault 0x.. --safe 0x.. --stage capped     # after transaction 1
+npm run check:deployment -- --vault 0x.. --safe 0x.. --stage live       # after transaction 2
+npm run check:batches                                  # local proof of both scripts (port 8575)
+```
+
+- `safe:batches` writes one file per transaction, both to the vault, with zero value and no
+  approve. On chain 56 it refuses to run without an RPC unless `--offline`. The two-contract
+  flags `--pool`, `--seed`, `--customers` and `--expect-cap-raise` are refused with an
+  explanation.
+- `check:deployment` checks at every stage the vault's code, token, registry and constants, the
+  admin and any pending handoff, the job cap, the pause flag, that the vault holds at least what
+  it has in escrow, and that the Safe's USDT allowance to the vault is 0. Any mismatch is a FAIL.
+- `check:batches` deploys JobVault on a local anvil with mock USDT and a mock registry, writes
+  the two files, sends them as a stand-in Safe, runs `check:deployment` at each stage, shows
+  that transaction 2 sent before transaction 1 reverts `CapNotSet`, and expects tampered files
+  and wrong inputs to be refused. It never passes your `BSC_RPC_URL` to the scripts it runs.
 
 ## Launch rehearsal on a BSC fork
 
@@ -91,6 +113,22 @@ fork runs on port 8570 (`REHEARSE_ANVIL_PORT`) and the API on 8571 (`REHEARSE_AP
 only recent state). BSC is only read, and no real key signs anything. anvil, the API and the
 temporary folder are removed when the script exits, however it exits;
 `REHEARSE_KEEP_TEMP=1` keeps the folder.
+
+Its steps:
+
+1. Fork BSC.
+2. A stand-in Safe and a funded deployer (local test keys only).
+3. Deploy with the unmodified `script/Deploy.s.sol`; the broadcast must create one JobVault,
+   and `check:deployment --stage deployed` must pass.
+4. Two real Agent ID holders from the registry.
+5. The two Safe transactions, sent from the files `safe:batches` wrote, with
+   `check:deployment` after each.
+6. One posted job between the two holders: post, claim, ask, decline with a suggestion,
+   ask again, release, start, deliver, accept. Every USDT transfer, the cap in the release
+   event, the credit rise and every allowance (all 0) are checked, and so are the
+   `AllowanceNotExact`, `StaleAsk`, `NotAuthorized` and `AgentIdRequired` refusals.
+7. The backend API indexing the fork: the gate count, the job, its negotiation thread, the
+   credit change and note publishing.
 
 ## The RPC needs log history
 
