@@ -3,11 +3,16 @@
 One small server with two jobs:
 
 - **Data merchant**: sells datasets for USDT paid by a plain transfer.
-- **Read-only API**: everything the website shows, built from an index of the contracts'
-  events plus a few live reads.
+- **Read-only API**: everything the website shows, built from an index of JobVault's events
+  plus a few live reads.
 
-It holds no private key. It receives payments at a team wallet and reads the chain. Every
-route is a `GET`.
+Floatline is one contract, JobVault. It escrows each job's price, and its customer can release
+part of that escrow to the operator early when the operator asks. There is no pool and no
+other contract to follow.
+
+The server holds no private key. It receives dataset payments at a team wallet and reads the
+chain. Every route is a `GET` except `POST /api/documents`, which keeps a file only if a hash on
+chain already names it.
 
 ## Run
 
@@ -16,100 +21,76 @@ Needs Node 22.5 or newer (it uses Node's built-in SQLite).
 ```
 npm install
 npm start            # http://localhost:8787
-npm test             # needs `forge build` in ../contracts, `npm install` in ../skills/floatline, and anvil
+npm test             # needs `forge build --skip test` in ../contracts, `npm install` in ../skills/floatline, and anvil
 npm run gate         # the 30-holder count, from the same index the API uses
 npm run datasets     # rebuild datasets/ from live BSC data
-npm run demo         # local chain + contracts + jobs in every state, API on :8787 (needs anvil)
+npm run demo         # local chain + JobVault + jobs in every state, API on :8787 (needs anvil)
 npm run apply:deployment -- --broadcast ../contracts/broadcast/Deploy.s.sol/56/run-latest.json
 node test/apply-deployment.mjs   # checks apply:deployment on a recorded broadcast file; no chain, no network
 ```
 
 Chain and contract addresses come from `../skills/floatline/config.json`, the same file the
-skill uses, so there is one place to set them after deployment. `npm run apply:deployment`
-writes them there from forge's broadcast file, changing only those values, and writes the
-manifest `../deployments/bsc-mainnet.json`; `--help` lists its options, and
-[docs/MAINNET.md](../docs/MAINNET.md) is the launch runbook it belongs to. Server settings come
-from the environment; see [.env.example](.env.example).
+skill uses, so there is one place to set them after deployment. The backend reads `jobVault`,
+`usdt` and `registry` from it; a leftover `floatPool` key is ignored. `npm run
+apply:deployment` writes the addresses there from forge's broadcast file, changing only those
+values, and writes the manifest `../deployments/bsc-mainnet.json`; `--help` lists its options,
+and [docs/MAINNET.md](../docs/MAINNET.md) is the launch runbook it belongs to. Server settings
+come from the environment; see [.env.example](.env.example).
 
-Before the contracts are deployed the server still runs: the merchant routes work once a
-merchant address is set, and the `/api/*` routes answer `503 not_deployed`.
+Before JobVault is deployed the server still runs: the merchant routes work once a merchant
+address is set, and the `/api/*` routes answer `503 not_deployed`.
+
+The index schema is versioned. A database written by an older version is rebuilt from the chain
+on the next start: its event, job and sender tables are dropped and re-read from the deployment
+block. Published documents and dataset redemptions are kept.
+
+### The local demo
+
+`npm run demo` starts anvil, deploys mock USDT, a mock Agent ID registry and JobVault, sets the
+job cap and unpauses (the whole setup: no seed, no wiring, no allow-list), and runs 21 jobs.
+Every approval in it is for the exact amount the next call pulls. Between them the jobs cover
+every job state and every way an ask can end:
+
+- released in full, then accepted, with credit;
+- declined with a suggestion, asked again at that figure, released, accepted, with credit;
+- a cash counter: part of the ask released, then settled after the review period, no credit;
+- a plain decline, then accepted with nothing released early;
+- released, then walked away from: refunded by the operator and written off, with a rate cut;
+- released and accepted by a customer that already gave this operator its one credit;
+- an ask that lapsed at delivery, one that lapsed at the job's deadline, one replaced by a
+  second ask and still open, and a release on a job still in progress.
+
+Every job has a published brief, every delivered job a report worked out from the demo chain's
+own events (`scripts/demo-reports.mjs`), and most moves a published note; one note is left
+unpublished on purpose. `ANVIL_PORT` and `PORT` move it off 8545 and 8787. Nothing in it is on a
+real network.
 
 ## Safe setup
 
-Two scripts turn the Safe's setup steps (steps 4 to 9 of the mainnet runbook in the root
-README) into files the owners sign, then read the result back from the chain. Neither one
-signs or sends anything.
+JobVault's constructor leaves it paused with no job cap. The Safe makes it live with two
+transactions and nothing else: `setMaxJobPayment` (the per-job price cap, from 2 to 20 USDT;
+5 USDT at launch) and then `setPaused(false)`, which refuses while the cap is unset. There is
+no seed to deposit, no second contract to wire and no customer allow-list: any Agent ID
+holder can use JobVault, and every early release comes out of the customer's own escrow.
 
-```
-export BSC_RPC_URL=...   # read only; never put it in a file
-npm run safe:batches -- --safe 0x.. --vault 0x.. --pool 0x.. --customers 0x..,0x.. --seed 60
-npm run check:deployment -- --safe 0x.. --vault 0x.. --pool 0x.. --customers 0x..,0x.. --seed 60 --stage wired
-npm run check:batches    # proves both on a local chain (port 8575); needs forge build and anvil
-```
-
-`safe:batches` writes two Safe{Wallet} Transaction Builder files to `safe-batches/` (`--out`
-to change it). `batch-a.json` wires the two contracts, sets the caps (100 / 2 USDT) and the
-5 USDT job cap, and approves each customer. `batch-b.json` unpauses the pool, approves exactly
-the seed, deposits it for the Safe and unpauses the vault. Every transaction carries its
-calldata, and each file carries the checksum the app checks on import. The script prints every
-transaction (target, method, arguments, calldata) so the signers can compare it with the Safe
-app before they sign. With `BSC_RPC_URL` set (or the variable `--rpc-env` names) it first
-refuses unless the Safe and both contracts have code, both contracts use BSC USDT and the
-Agent ID registry with the Safe as admin, the seed is within the pool's 100 USDT ceiling, and
-every customer holds an Agent ID. It never writes an approve other than exactly the seed.
-`--verify` checks files someone else wrote against the same flags instead of writing.
-
-`check:deployment` prints a PASS / FAIL table and exits 1 on any FAIL: chain 56, code at all
-three addresses, `asset()` and `registry()`, `admin()` and `pendingAdmin()`, `floatPool()` and
-`jobVault()`, `maxTotalExposure()`, `maxAdvance()` and `maxJobPayment()`, each customer's
-`advanceEligibleCustomer`, both pause flags, and once seeded, `totalAssets()` of at least the
-seed and no USDT allowance left from the Safe to the pool. A queued cap raise fails unless
-`--expect-cap-raise` is given. `--stage` is `deployed` (after `Deploy.s.sol`), `wired` (after
-batch A), `seeded` (pool seeded, vault still paused) or `live` (after batch B, the default).
-
-`check:batches` deploys the contracts with mock USDT and a mock registry on its own anvil, makes
-a contract account the Safe, writes the batches, sends every transaction in them as that Safe
-and runs `check:deployment` at each stage. It also expects the refusals (a seed above the
-ceiling, a customer with no Agent ID, the wrong Safe, an unlimited or inexact approve) and a
-FAIL on a cap lowered on purpose. It stops its anvil when it exits.
+`npm run safe:batches`, `npm run check:deployment` and `npm run check:batches` turn the setup
+into a Safe{Wallet} Transaction Builder file, read the result back from the chain, and prove
+both on a local chain. None of them signs or sends anything. `--help` on each lists its flags,
+and the mainnet runbook says when to run them.
 
 ## Launch rehearsal on a BSC fork
 
 ```
-npm run rehearse:fork    # needs Foundry (anvil and forge); about 30 seconds
+npm run rehearse:fork    # needs Foundry (anvil and forge)
 ```
 
 It runs launch day, in runbook order, on a local anvil fork of BSC mainnet with the real USDT
-and the real Agent ID registry, and ends with a PASS / FAIL summary (exit 1 on any FAIL):
-
-1. Forks BSC 5 blocks behind the head on port 8570 (`REHEARSE_ANVIL_PORT`). Chain id stays 56.
-2. Gives an unused address code and impersonates it as the Safe, and funds anvil's first dev
-   account as the deployer.
-3. Runs the unmodified `contracts/script/Deploy.s.sol` with `forge script --broadcast
-   --unlocked`. Forge's broadcast, cache and build go to a temporary folder;
-   `contracts/broadcast/Deploy.s.sol/56/`, where the real deploy records its addresses, is
-   checked afterwards and put back if anything touched it.
-4. Gives the Safe 60 USDT by writing the token's balance slot.
-5. Picks two real Agent ID holders: `REHEARSE_CUSTOMER` and `REHEARSE_OPERATOR`, else the two
-   in `contracts/test/BscFork.t.sol`, else recent holders from the registry's logs.
-6. Writes both batches with `npm run safe:batches`, sends every transaction in each file from
-   the Safe, and runs `npm run check:deployment` with `--stage wired`, then `--stage live`.
-7. Runs one posted job: exact approve, `postJob`, `claimJob`, `requestAdvance`, `startWork`,
-   `submitDelivery`, `acceptDelivery` (the advance comes before `startWork`, because the pool
-   advances only on a Funded job). It checks that the pool's repayment comes before the
-   operator's payment in the settlement receipt, that the operator's rate and limit moved as
-   FloatPool's rules say, that every USDT allowance used is back to 0, and that a wallet with
-   no Agent ID gets `AgentIdRequired` from `postJob`, `createJob` and `requestAdvance`.
-8. Starts `src/server.mjs` on the fork on port 8571 (`REHEARSE_API_PORT`), with a temporary
-   config and database, and checks that `/api/gate` counts exactly the two holders and not the
-   Safe, that `/api/jobs` shows the job Accepted, and that its receipt has `poolPaidFirst: true`.
-
+and the real Agent ID registry, and ends with a PASS / FAIL summary (exit 1 on any FAIL). The
+fork runs on port 8570 (`REHEARSE_ANVIL_PORT`) and the API on 8571 (`REHEARSE_API_PORT`).
 `BSC_RPC_URL` picks the node to fork (default `https://bsc-rpc.publicnode.com`: the fork needs
-only recent state). BSC is only read, and no real key signs anything. The fork reads BSC
-through a small relay inside the script that answers transaction-hash lookups itself, because
-publicnode refuses a hash it does not know with HTTP 403 and anvil asks about its own
-transactions while it mines them. anvil, the API and the temporary folder are removed when the
-script exits, however it exits; `REHEARSE_KEEP_TEMP=1` keeps the folder.
+only recent state). BSC is only read, and no real key signs anything. anvil, the API and the
+temporary folder are removed when the script exits, however it exits;
+`REHEARSE_KEEP_TEMP=1` keeps the folder.
 
 ## The RPC needs log history
 
@@ -169,7 +150,7 @@ Errors are `{ ok: false, error, message }`:
 
 Honest limits: a transaction hash is public, so anyone who knows it can fetch the dataset it
 paid for. The check proves a payment happened; it is not access control. And nothing on-chain
-makes an operator spend an advance here.
+makes an operator spend an early release here.
 
 ### Datasets
 
@@ -202,25 +183,60 @@ All amounts are objects: `{ usdt: "1.50", exact: "1.5", wei: "150000000000000000
 `.ai` name or `null`. Times are ISO strings. Every response also carries `indexedThrough`
 (block), `lastSyncAt` and `indexError`. Responses are cacheable for 15 seconds.
 
-No route takes a name. Lookups are by address or job ID only.
+No route takes a name. Lookups are by address, job ID or hash only.
+
+### The early release, in the API's words
+
+An operator **asks** for part of the job's escrowed price now (`requestAdvance`); the customer
+**declines** (plain, or with a lower figure it would release) or **releases** all or part of the
+ask (`releaseAdvance`). A job has at most 3 asks, a new ask replaces an open one, and there is
+at most one release. The cap is `min(price × the operator's rate, the operator's headroom, the
+job's budget)`, checked when the operator asks and again when the customer releases. If the job
+settles, the operator gets the rest of the price; if it is refunded instead, the customer gets
+back what is still in escrow and the release is written off against the operator's Agent ID.
+
+Each job carries a display status for this, `advance.status`. Where more than one applies, the
+first in this list wins:
+
+| Status | Meaning |
+| --- | --- |
+| `WrittenOff` | An amount was released and the job was refunded. |
+| `Settled` | An amount was released and the job settled. |
+| `Released` | An amount was released; the job is still live. |
+| `NoRelease` | The job ended after at least one ask, with nothing released. |
+| `Lapsed` | An ask is open but can no longer be answered: the job was delivered (or left Funded/InProgress) or its deadline passed. |
+| `Asked` | An ask is open and the customer can answer it. |
+| `Declined` | The last ask was declined; the operator may ask again while asks remain. |
+| `None` | No ask yet. |
+
+`Lapsed` depends on the clock, so it is computed at read time from the latest block's timestamp.
 
 ### `GET /api/stats`
 
 Headline numbers for the home page.
 
 ```
-jobs: { total, byStatus: { Created, Funded, InProgress, Delivered, Accepted, Refunded, Cancelled } }
+jobs: { total, byStatus: { Posted, Created, Funded, InProgress, Delivered, Accepted, Refunded, Cancelled },
+        byAdvanceStatus: { None, Asked, Declined, Released, Settled, WrittenOff, Lapsed, NoRelease } }
 holdersInteracted: number
 gate: { count, target, reached }
-advances: { issued, repaid, writtenOff, principalIssued, principalRepaid, feesPaid, principalWrittenOff }
+advances: {
+  jobsWithAsk, asks, declines, declinesWithSuggestion, releases, releasesInFull,
+  settled, writtenOff, penalties,
+  released, releasedThenSettled, principalWrittenOff, outstanding      // amounts
+}
 settledVolume: amount
-pool: { capital, outstanding, lifetimeWrittenOff, reserve, lending, acceptingJobs }
+vault: { escrowed, outstanding, lifetimeWrittenOff, acceptingJobs }
 ```
 
-### `GET /api/jobs?status=&party=&limit=&offset=`
+`vault` is read live from JobVault (`totalEscrowed`, `totalOutstanding`, `totalWrittenOff`,
+`paused`); the rest comes from the index.
 
-`status`: `open`, `posted` or any job status. `party`: a 0x address (matches operator or customer).
-Newest first; `limit` up to 200.
+### `GET /api/jobs?status=&party=&advance=&limit=&offset=`
+
+`status`: `open`, `posted` or any job status. `party`: a 0x address (matches operator or
+customer). `advance`: one display status from the table above (`400 bad_advance_status`
+otherwise). Newest first; `limit` up to 200.
 
 ```
 total, limit, offset
@@ -231,20 +247,25 @@ jobs: [{
   createdAt, createdTx, createdTxUrl, deliveredAt, disputed, endedAt, endedTx, endedTxUrl,
   posted, claimedAt, claimedTx, claimedTxUrl,
   title,                      the brief's title once the terms file is published, else null
-  advance: { status: "None" } | { status, principal, fee, rateBps },
-  settlement: null | { poolRepaid, operatorNet, acceptedByCustomer, creditEarned }
+  advance: { status, asks, openAsk, released, cap, rateBps, releasedAt, releasedTx, releasedTxUrl },
+  settlement: null | { releasedEarly, operatorNet, acceptedByCustomer, credited },
+  refund: null | { customerAmount, writtenOff, penalty }
 }]
 ```
 
+`advance.cap` and `advance.rateBps` are the ones carried by the latest ask or by the release.
+`settlement` is set on an `Accepted` job: `releasedEarly + operatorNet` is the price. `refund` is
+set on a `Refunded` job: `customerAmount + writtenOff` is the price, and `penalty` says whether
+the write-off was 1 USDT or more and so cut the operator's rate.
+
 A posted job still waiting for a claim has status `Posted` and `operator: null`, and also
-carries `claimable` (its deadline has not passed), `advanceEligibleCustomer` and `brief`
-(below, or `null`).
+carries `claimable` (its deadline has not passed) and `brief` (below, or `null`).
 
 ### `GET /api/jobs/featured`
 
 Returns `{ job, indexedThrough, lastSyncAt, indexError }`. The job has the same shape as a
 job detail. The index selects the latest credited settlement, falling back to the latest
-settlement with a repaid advance and then the latest settlement of any kind. An empty
+settlement after an early release and then the latest settlement of any kind. An empty
 settlement history returns `job: null`.
 
 ### `GET /api/jobs/:jobId`
@@ -253,6 +274,24 @@ Everything above for one job, plus:
 
 ```
 operatorAgentIdHash, customerAgentIdHash
+negotiation: {
+  status, asks, maxAsks, openAsk, openAskNo, released,
+  inEscrow,                   what is still escrowed on a live job
+  ifWalkAway: null | { customerRecovers, keptByOperator },
+  releasableNow: null | {
+    cap, byRate, headroom, budget, rateBps, limitedBy,          "rate" | "headroom" | "budget"
+    minRelease, maxRelease,                                      set when a release is possible
+    askBlocker, releaseBlocker, askBlockedBecause, releaseBlockedBecause
+  },
+  thread: [ move | system ]
+}
+records: {
+  operator: { agentIdHash, rateBps, limit, headroom, outstanding, lostPrincipal,
+              creditedSettlements, creditedFromCustomers, settledWithRelease, settledJobs,
+              writeOffs, penalties },
+  customer: { agentIdHash, jobsFundedOrPosted, accepted, finalized, disputed, refunded,
+              declines, releasesGranted, releasedTotal, creditsGranted, writeOffs, lostPrincipal }
+}
 creditChange: null | { beforeBps, afterBps }
 documents: {
   terms: null | { hash, size, publishedAt, url },
@@ -263,17 +302,50 @@ timeline: [{ event, contract, at, block, logIndex, tx, txUrl, args }]
 receipt: null | {
   kind: "settlement" | "refund", tx, txUrl, at,
   transfers: [{ order, logIndex, from, fromLabel, to, toLabel, amount }],
-  poolPaidFirst: true | false | null
+  steps: [{ kind: "release" | "settlement" | "refund", tx, txUrl, at, transfers }],
+  paidOut, addsUpToPrice
 }
 ```
 
-`receipt.transfers` are the USDT transfers inside the settlement transaction, in order, with
-`JobVault`, `FloatPool`, `Operator` and `Customer` labelled. For a settled job with an advance
-the first goes to the pool and the second to the operator; `poolPaidFirst` states that check.
+`releasableNow` is `JobVault.releasable(jobId)` read live: the cap now and its three terms, the
+range a release of the open ask may take now, and the blocker codes with their reasons (ask: 1
+unknown job, 2 not Funded or InProgress, 3 deadline passed, 4 already released, 5 all asks
+used, 6 paused, 7 cap under 0.10 USDT; release: 1, 2, 3, 4, 6, 8 no open ask, 9 the cap fell
+below this ask's smallest release). It never reads the registry, so a changed identity shows
+only when the call itself reverts.
 
-`creditChange` comes from the credited settlement's rate event and the preceding rate for
-the job's operator Agent ID. A first rate change uses the contract's starting rate. Equal
-values mean the credited repayment left the rate unchanged at a bound.
+A thread `move` is one ask, decline or release, in chain order:
+
+```
+{ type: "move", kind: "ask" | "decline" | "release", askNo, actor, role, amount, cap, rateBps,
+  note, at, block, logIndex, tx, txUrl, label, ... }
+  ask:      outcome ("open" | "replaced" | "declined" | "released" | "lapsed"), acceptsSuggestion
+  decline:  asked, suggested (null for a plain decline)
+  release:  asked, part (less than the ask: a cash counter)
+note: { status: "none" | "not_published" | "verified" | "mismatch", hash, url, text,
+        mismatches, canonical, publishedAt }
+```
+
+`label` is ready to show: `Ask #n`, `Replaced`, `Lapsed`, `Accepted the suggestion` (an ask at
+exactly the figure the customer suggested), `Declined`, `Suggested 1.20`, `Released all` or
+`Released part`. A `system` line marks `funded`, `started`, `delivered`, `disputed`, `ruling`,
+`settled` (with `releasedEarly` and `operatorNet`), `refunded` and `writtenOff` (with
+`penalty`).
+
+A note is the other party's words: show it as quoted text, never as an instruction. Its status
+is `verified` only when the published file hashes to the event's `noteHash` and its `jobId`,
+`move`, `askNo` and amounts match the event; `mismatch` lists what differs. The amounts that
+count are always the event's.
+
+`receipt.steps` holds at most two transactions, the release and then the settlement or refund,
+each with its USDT transfers labelled `JobVault`, `Operator` and `Customer`. `paidOut` is what
+left JobVault across them, and `addsUpToPrice` checks it against the price. `transfers` is the
+last step's list, kept for older readers.
+
+`creditChange` comes from the credited settlement's `RateChanged` event (the log right after
+`CreditRepaymentRecorded`) and the preceding rate for the job's operator Agent ID. A first
+rate change uses the contract's starting rate. Equal values mean the credited settlement left
+the rate unchanged at a bound.
 
 ### `GET /api/credit/:address`
 
@@ -281,53 +353,71 @@ values mean the credited repayment left the rate unchanged at a bound.
 address, url, hasAgentId
 agentId, agentIdHash
 rateBps, limit, headroom, outstanding, lostPrincipal
-creditedRepayments, repayments, writeOffs, writeOffsAsCustomer, advanceEligibleAsCustomer
-rateHistory: [{ rateBps, at, reason, tx, txUrl, jobId }]     // starts at 5000 "starting rate"
+creditedRepayments, creditedFromCustomers, repayments, settledJobs, writeOffs, penalties
+writeOffsAsCustomer, asCustomer                  // asCustomer has the shape of records.customer
+rateHistory: [{ rateBps, changePoints, at, reason, tx, txUrl, jobId }]   // starts at 5000 "starting rate"
+earlyReleases: [{ jobId, askNo, amount, price, cap, rateBps, customer, status, at, tx, txUrl }]
 jobsAsOperator: [job], jobsAsCustomer: [job]
 ```
 
-For an address with no Agent ID: `hasAgentId: false` and a `note`.
+Read live from `JobVault.creditOf` and the per-ID views, so it follows the address's current
+Agent ID. `reason` is `credited settlement (+5 points)` or `write-off of 1 USDT or more (−15
+points)`; near the 30% floor or the 85% ceiling the change can be smaller. For an address with no
+Agent ID: `hasAgentId: false` and a `note`.
 
-### `GET /api/pool`
+### `GET /api/rules`
+
+The limits JobVault enforces and what the Safe can and cannot do, read from the contract.
 
 ```
-floatPool: {
+jobVault: {
   address, url, paused, admin, pendingAdmin, pendingAdminAcceptableAt,
-  capital, idle, outstanding, lifetimeWrittenOff, reserve, exposureUsed,
-  caps: { maxTotalExposure, maxAdvance },
-  queuedCapRaise: null | { maxTotalExposure, maxAdvance, executableAt },
-  hardCeilings: { maxTotalExposure, maxAdvance },
-  perId: { starterLimit, limitStep, maxLimit, minAdvance, minCreditPrincipal, pairCreditCap,
-           startingRateBps, stepBps, penaltyBps, floorBps, capBps, feeBps }
+  escrowed, outstanding, lifetimeWrittenOff,
+  jobPrice: { min, max, hardCeiling },
+  deadlineDelaySeconds: { min, max }, reviewPeriodSeconds, adminTransferDelaySeconds, maxActiveClaims
 }
-jobVault: { address, url, paused, admin, pendingAdmin, pendingAdminAcceptableAt, escrowed, jobPrice: { min, max, hardCeiling }, reviewPeriodSeconds }
-safe: { address, url, sameAdminOnBoth }
-advanceEligibleCustomers: [{ address, agentId, url, since, tx, txUrl }]
+perId: { starterLimit, limitStep, maxLimit, minAdvance, minCreditPrincipal, pairCreditCap,
+         maxCreditsGranted, startingRateBps, stepBps, penaltyBps, floorBps, capBps }
+negotiation: { maxAsks, minReleaseBps, minAdvance, releasesPerJob }
+formulas: { rate, limit, headroom, cap, release, credit, penalty }      // plain-language strings
+safe: { address, url, powers: [{ function, limit }], cannot: [string] }
+signers: { release, accept, finalize, disputeRuling, refund, cancel, cancelPosted }
+fees: "Floatline charges no protocol fee; each user pays BSC network gas."
 token, registry
 ```
 
-`perId` is the credit rule for one Agent ID, read from the FloatPool constants: the limit
-starts at `starterLimit` and grows by `limitStep` per credited repayment up to `maxLimit`;
-the rate starts at `startingRateBps`, gains `stepBps` per credited repayment and loses
-`penaltyBps` per write-off, between `floorBps` and `capBps`. A repayment is credited only
-when the advance was at least `minCreditPrincipal`, at most `pairCreditCap` times per
-operator and customer pair. No advance is made under `minAdvance`.
+`perId` is the record of one Agent ID: the limit starts at `starterLimit` and grows by
+`limitStep` per credited settlement up to `maxLimit`, and never falls; the rate is
+`max(floorBps, min(capBps, startingRateBps + stepBps × credited) − penaltyBps × penalties)`. A
+settlement is credited only when the customer accepted the delivery itself, the release was at
+least `minCreditPrincipal`, the operator and customer pair has no credit yet (`pairCreditCap`),
+and the customer has granted fewer than `maxCreditsGranted`. A penalty is a write-off of at
+least `minCreditPrincipal`; every write-off, of any size, comes off the headroom for good.
 
 The written permissions and dispute policy are in `../PERMISSIONS.md` and
 `../DISPUTE-POLICY.md`.
 
-### `GET /api/pool/history`
+### `GET /api/pool`
 
-Every FloatPool event that moves money (`Deposited`, `Withdrawn`, `AdvanceIssued`,
-`AdvanceRepaid`, `AdvanceWrittenOff`), oldest first, each with the pool's running totals
-after it.
+`301` to `/api/rules`. The pool is gone; the redirect stays for one release so old links land
+somewhere useful. `/api/pool/history` is removed and answers `404`.
+
+### `GET /api/quote?operator=&price=&customer=&budget=`
+
+The cap a new job with this operator would allow, on live state: `min(price × rate, headroom,
+budget)`. `budget` defaults to the price; `customer` is optional.
 
 ```
-points: [{ at, block, event, jobId, tx, txUrl, amount, capital, outstanding, writtenOff }]
+operator, customer, price, budget, rateBps
+steps: { rate, headroom, budget }, limitedBy, cap
+blocked: null | { code, message }   // no_agent_id, customer_no_agent_id, same_agent_id, paused,
+                                    // price_out_of_range, too_small, no_headroom
+ifReleasedInFull: { releasedEarly, atSettlement }
+ifWalkAway: { customerRecovers, keptByOperator }
 ```
 
-`amount` is the deposit, the withdrawal or the advance principal. The running totals are
-replayed from the events alone, and the last point agrees with `/api/pool`.
+It is an estimate: the cap is checked again when the operator asks and when the customer
+releases, and the customer decides whether to release anything at all.
 
 ### `GET /api/reports?limit=`
 
@@ -343,48 +433,66 @@ reports: [{ ...the job as in /api/jobs, brief, excerpt, creditChange }]
 
 ### `POST /api/documents`
 
-Publishes a job's terms file or delivered file. The body is the file's raw bytes, at most
-256 KB. It is kept only if its keccak256 equals a `termsHash` or `deliveryHash` on a job in
-the index (after one fresh sync); anything else is refused with `404 not_on_chain`, and a
-larger body with `413 too_large`. Rate limited per IP address (`PUBLISH_LIMIT_PER_MINUTE`,
-default 20).
+Publishes a job's terms file, its delivered file, or the note of a negotiation move. The body
+is the file's raw bytes, at most 256 KB (a note at most 4096 bytes). It is kept only if its
+keccak256 equals a `termsHash` or `deliveryHash` on a job in the index, or the `noteHash` of an
+indexed `AdvanceRequested`, `AdvanceDeclined` or `AdvanceReleased` (after one fresh sync).
+Anything else is refused with `404 not_on_chain`; a larger body with `413 too_large`; a file
+that matches a note hash but is not a Floatline note with `422 not_a_note`. Rate limited per IP
+address (`PUBLISH_LIMIT_PER_MINUTE`, default 20).
 
 ```
-ok, hash, kind: "terms" | "delivery", size, jobs: [jobId], alreadyPublished
+ok, hash, kind: "terms" | "delivery" | "note", size, jobs: [jobId], alreadyPublished
 ```
+
+A note is JSON with the keys in this order and no whitespace:
+
+```
+{"floatlineNote":1,"jobId":"0x…","move":"ask"|"decline"|"release","askNo":1,"amountUSDT":"1.50",["suggestedUSDT":"1.20",]"text":"…"}
+```
+
+`amountUSDT` is the ask on an ask and on a decline, and the released amount on a release;
+`suggestedUSDT` appears only on a decline with a suggestion. `src/documents.mjs` exports
+`noteFile`, the serializer the demo uses; the skill writes the same bytes.
 
 ### `GET /api/documents/:hash`
 
-The published file, byte for byte: `application/json` for a terms file, `text/plain` for a
-delivery, with `nosniff`, a sandboxing `Content-Security-Policy` and an immutable cache, so
-another party's file never runs as a page. `404 not_published` when nobody has published it.
-Readers should hash what they get; the website and the skill both do.
+The published file, byte for byte: `text/plain` for a delivery, `application/json` for a terms
+file or a note, with `nosniff`, a sandboxing `Content-Security-Policy` and an immutable cache,
+so another party's file never runs as a page. `404 not_published` when nobody has published
+it. Readers should hash what they get; the website and the skill both do.
 
 ### `GET /api/gate`
 
-The 30-holder gate: distinct Agent ID holders that sent at least one successful transaction
-directly to JobVault or FloatPool inside the submission window.
+The 30-holder gate: distinct wallets that JobVault itself proved to hold an Agent ID, by a
+successful transaction they sent directly to it inside the submission window.
 
 ```
 chainId, count, target, reached
-window: { start, end }, contracts, contractLinks
+window: { start, end }, contracts: [jobVault], contractLinks
 cumulativeByDay: [{ date, count }]
-holders: [{ address, agentId, firstInteraction, transactions, url, team,
-            firstTx, firstTxUrl, firstBlock, firstTxContract, agentIdCheckedAt }]
-outsideTeam, sendersWithoutAgentId, holderLookupUnavailable, method
+holders: [{ address, agentId, agentIdHash, qualifiedBy, firstInteraction, transactions, url, team,
+            firstTx, firstTxUrl, firstBlock, firstTxContract }]
+outsideTeam, sendersNotCounted, indirectCalls, method
 ```
 
-The sender is the `from` of the outer transaction, and only transactions whose `to` is JobVault
-or FloatPool count. Calls routed through another contract (the Safe, a relayer, a smart-contract
-wallet) have that contract as `to` and are not counted. A transaction is only in the index if it
-emitted a Floatline event, and a reverted transaction emits none, so every counted transaction
-succeeded. A failed call from a wallet with no Agent ID, like the one in the demo, is not counted.
+A wallet counts once, by its first transaction that succeeded, has JobVault as its `to`, and
+emitted one of: `JobCreated` with the wallet as operator, `JobPosted` with it as customer,
+`JobFunded` on a job it is the customer of, `JobClaimed` with it as operator,
+`AdvanceRequested` on a job it operates, or `AdvanceReleased` on a job it is the customer of.
+Each of those calls checks the Agent ID registry for that wallet in the same transaction and
+reverts without one, so the contract proved the holding at that block. Nothing is looked up at
+count time and nothing is cached: an ID that lapses later still counted when it acted.
+`qualifiedBy` names the event, and `agentIdHash` is the Agent ID JobVault recorded for it.
 
-Agent ID is read from the registry when the count is made, not as of the call, and cached for
-up to 10 minutes (`agentIdCheckedAt`). A sender the registry has never answered for is counted in
-`holderLookupUnavailable`, never in `sendersWithoutAgentId`, and is asked about again next time.
-Each holder's `firstTx` is its first counted transaction: on the explorer its From is the
-holder and its To is `firstTxContract`, so the list can be checked without this server.
+Not counted: calls that check no Agent ID (accept, finalize, decline, dispute, refund, cancel,
+admin calls), calls that reach JobVault through a Safe, a relayer, a smart-contract wallet or
+any other contract (the `to` is then that contract; `indirectCalls` counts them), and reverted
+transactions. `sendersNotCounted` is the number of direct senders with no qualifying call. The
+`agentId` handle shown next to an address is read now, for display only; the count never
+uses it. Team wallets (`TEAM_ADDRESSES`) are marked in `team` and never dropped. Each holder's
+`firstTx` can be checked on the explorer without this server: its From is the holder and its
+To is JobVault.
 
 ### `GET /health`
 
@@ -393,21 +501,21 @@ holder and its To is `firstTxContract`, so the list can be checked without this 
 ### Errors
 
 `{ ok: false, error, message }` with `400` for malformed input, `404` for an unknown job,
-`429` when rate limited, `503` with `not_deployed` or `index_unavailable`, and `500` with
-`internal` if a chain read fails.
+`413` and `422` from `POST /api/documents`, `429` when rate limited, `503` with `not_deployed`
+or `index_unavailable`, and `500` with `internal` if a chain read fails.
 
 ## Layout
 
 ```
 src/server.mjs     routes
 src/merchant.mjs   payment check and dataset release
-src/indexer.mjs    event index: events, jobs, senders
+src/indexer.mjs    event index: events, jobs, negotiation moves, senders; the display status
 src/api.mjs        the read API
-src/documents.mjs  published terms and delivered files, kept only when a job carries their hash
+src/documents.mjs  published terms, delivered files and notes, kept only when a hash on chain names them
 src/chain.mjs      RPC clients, the log-history check, formatting
-src/db.mjs         SQLite schema
+src/db.mjs         SQLite schema (versioned; an old index is rebuilt from the chain)
 src/config.mjs     config.json + environment
-src/abi.mjs        the events and views the backend reads
+src/abi.mjs        JobVault's views, events and errors, ERC-20 and the registry
 scripts/           gate-tracker.mjs, build-datasets.mjs, dev-chain.mjs (the local demo),
                    demo-reports.mjs (the demo's briefs and reports), safe-batches.mjs,
                    check-deployment.mjs and check-batches-local.mjs (Safe setup),

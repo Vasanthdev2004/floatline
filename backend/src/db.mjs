@@ -1,19 +1,28 @@
 // SQLite storage, using Node's built-in driver (no native module to compile).
 //
-// Most of this is a cache of public chain data. The indexer rebuilds events, jobs and txs
-// from the deployment block, but only through a node that keeps logs back that far
-// (logsRpcUrls); on BSC it stops rather than skip a range it cannot verify. Holder lookups
-// are read again from the registry when they are next needed.
+// Most of this is a cache of public chain data. The indexer rebuilds events, jobs, advance
+// moves and txs from the deployment block, but only through a node that keeps logs back that
+// far (logsRpcUrls); on BSC it stops rather than skip a range it cannot verify. Handles shown
+// next to addresses are read again from the registry when they are next needed.
 //
 // Two tables are not on chain, and deleting the file loses them:
 // - redemptions: which payments already released a dataset. Without it a payment could be
 //   redeemed again.
-// - documents: the published terms and delivered files. The chain keeps only their hashes, so
-//   each file has to be published again by someone who still has it.
+// - documents: the published terms, delivered files and negotiation notes. The chain keeps
+//   only their hashes, so each file has to be published again by someone who still has it.
+//
+// The chain-derived tables carry a schema version. A file written by an older version (the
+// two-contract index) has its chain-derived tables dropped and rebuilt from the chain on the
+// next sync; redemptions and documents are kept.
 
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+
+export const SCHEMA_VERSION = '3-jobvault';
+
+// Rebuilt from the chain whenever the schema version changes.
+const CHAIN_TABLES = ['events', 'jobs', 'advance_moves', 'txs', 'holders'];
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -21,7 +30,7 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 );
 
--- Every JobVault / FloatPool log, decoded.
+-- Every JobVault log, decoded.
 CREATE TABLE IF NOT EXISTS events (
   block INTEGER NOT NULL,
   log_index INTEGER NOT NULL,
@@ -39,7 +48,9 @@ CREATE INDEX IF NOT EXISTS events_tx ON events (tx_hash);
 CREATE INDEX IF NOT EXISTS events_operator_rates ON events (json_extract(args, '$.agentId'), block, log_index)
   WHERE name = 'RateChanged';
 
--- Current state of each job, folded from its events.
+-- Current state of each job, folded from its events. Amounts are decimal strings in wei.
+-- advance_status is the display status as far as events alone give it; the API adds the
+-- clock (an open ask past the deadline shows as Lapsed).
 CREATE TABLE IF NOT EXISTS jobs (
   job_id TEXT PRIMARY KEY,
   customer TEXT NOT NULL,
@@ -58,11 +69,16 @@ CREATE TABLE IF NOT EXISTS jobs (
   delivery_hash TEXT,
   delivered_ts INTEGER,
   disputed INTEGER NOT NULL DEFAULT 0,
-  advance_status TEXT NOT NULL DEFAULT 'None',
-  advance_principal TEXT,
-  advance_fee TEXT,
+  advance_open_ask TEXT NOT NULL DEFAULT '0',
+  advance_released TEXT NOT NULL DEFAULT '0',
+  advance_asks INTEGER NOT NULL DEFAULT 0,
+  advance_cap TEXT,
   advance_rate_bps INTEGER,
-  advance_repaid TEXT,
+  advance_released_tx TEXT,
+  advance_released_ts INTEGER,
+  advance_last_move TEXT,
+  advance_penalty INTEGER,
+  advance_status TEXT NOT NULL DEFAULT 'None',
   operator_net TEXT,
   explicit_acceptance INTEGER,
   credited INTEGER,
@@ -74,21 +90,49 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_operator ON jobs (operator);
 CREATE INDEX IF NOT EXISTS jobs_customer ON jobs (customer);
+CREATE INDEX IF NOT EXISTS jobs_operator_id ON jobs (operator_id);
+CREATE INDEX IF NOT EXISTS jobs_customer_id ON jobs (customer_id);
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs (created_block DESC);
 
--- One row per transaction that emitted a Floatline event: who sent it and to which contract.
--- This is what the 30-holder gate is counted from.
+-- The negotiation: one row per ask, decline or release, in chain order. actor is the job's
+-- operator (ask) or customer (decline, release); the contract allows no one else. amount is the
+-- ask, the declined ask, or the released amount. cap and rate_bps are what the event carried
+-- (a decline carries none). outcome, on an ask only: replaced, declined or released once
+-- answered; NULL while open (the API shows an unanswered ask past its window as lapsed).
+CREATE TABLE IF NOT EXISTS advance_moves (
+  job_id TEXT NOT NULL,
+  ask_no INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('ask', 'decline', 'release')),
+  actor TEXT NOT NULL,
+  amount TEXT NOT NULL,
+  suggested TEXT,
+  cap TEXT,
+  rate_bps INTEGER,
+  note_hash TEXT,
+  outcome TEXT,
+  tx_hash TEXT NOT NULL,
+  block INTEGER NOT NULL,
+  log_index INTEGER NOT NULL,
+  ts INTEGER NOT NULL,
+  PRIMARY KEY (block, log_index)
+);
+CREATE INDEX IF NOT EXISTS advance_moves_job ON advance_moves (job_id, block, log_index);
+CREATE INDEX IF NOT EXISTS advance_moves_note ON advance_moves (note_hash) WHERE note_hash IS NOT NULL;
+
+-- One row per transaction that emitted a JobVault event: who signed it, what it called
+-- directly (to_addr) and whether it succeeded. The 30-holder gate is counted from this.
 CREATE TABLE IF NOT EXISTS txs (
   tx_hash TEXT PRIMARY KEY,
   sender TEXT NOT NULL,
   to_addr TEXT,
+  status INTEGER NOT NULL,
   block INTEGER NOT NULL,
   ts INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS txs_sender ON txs (sender);
 
--- Agent ID lookups for addresses that appear on jobs. Address -> handle only; there is no
--- lookup by name anywhere.
+-- Handles for addresses that appear on jobs, for display only. Address -> handle; there is no
+-- lookup by name anywhere, and nothing is counted from this table.
 CREATE TABLE IF NOT EXISTS holders (
   address TEXT PRIMARY KEY,
   handle TEXT NOT NULL,
@@ -96,8 +140,9 @@ CREATE TABLE IF NOT EXISTS holders (
   fetched_at INTEGER NOT NULL
 );
 
--- Files whose keccak256 is a job's terms hash or delivery hash: briefs and delivered reports.
--- Only files anchored on chain are accepted, so this is a mirror of what jobs point at.
+-- Files whose keccak256 is on chain: a job's terms hash or delivery hash, or the note hash of
+-- an ask, decline or release. Only anchored files are accepted, so this mirrors what the chain
+-- points at. kind is terms, delivery or note.
 CREATE TABLE IF NOT EXISTS documents (
   hash TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -123,12 +168,15 @@ export function openDb(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
-  db.exec(SCHEMA);
-  // Columns added after the first schema: an index file from before them gains them here.
-  const have = new Set(db.prepare('PRAGMA table_info(jobs)').all().map((c) => c.name));
-  for (const [name, type] of [['posted', 'INTEGER NOT NULL DEFAULT 0'], ['claimed_ts', 'INTEGER'], ['claimed_tx', 'TEXT']]) {
-    if (!have.has(name)) db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${type}`);
+  db.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  const version = db.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get()?.value ?? null;
+  if (version !== SCHEMA_VERSION) {
+    // An index from an older schema: drop what the chain can rebuild, keep the rest.
+    for (const t of CHAIN_TABLES) db.exec(`DROP TABLE IF EXISTS ${t}`);
+    db.exec("DELETE FROM meta WHERE key IN ('lastBlock', 'lastSyncAt')");
   }
+  db.exec(SCHEMA);
+  db.prepare("INSERT INTO meta (key, value) VALUES ('schemaVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(SCHEMA_VERSION);
 
   const getMeta = db.prepare('SELECT value FROM meta WHERE key = ?');
   const setMeta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');

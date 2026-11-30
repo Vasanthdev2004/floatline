@@ -1,5 +1,6 @@
 // Configuration: the same config.json the skill uses is the single source of chain and
 // contract addresses. Environment variables only add what is specific to running a server.
+// Floatline is one contract, JobVault; a leftover floatPool key in an old config is ignored.
 
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -30,7 +31,6 @@ export function loadConfig(overrides = {}) {
     logsRpcUrls: env.FLOATLINE_LOGS_RPC_URL ? env.FLOATLINE_LOGS_RPC_URL.split(',').map((s) => s.trim()) : file.logsRpcUrls || [],
     explorer: (file.explorer || '').replace(/\/$/, ''),
     jobVault: address(file.jobVault),
-    floatPool: address(file.floatPool),
     usdt: address(file.usdt),
     registry: address(file.registry),
     deploymentBlock: BigInt(file.deploymentBlock || 0),
@@ -52,7 +52,7 @@ export function loadConfig(overrides = {}) {
     windowEnd: Math.floor(Date.parse(env.WINDOW_END || '2026-12-09T08:00:00Z') / 1000),
     gateTarget: Number(env.GATE_TARGET ?? 30),
     // Wallets of team members, comma separated. They are still counted, and flagged as team on
-    // the proof page, next to the depositors and approved customers the chain already shows.
+    // the proof page.
     teamAddresses: (env.TEAM_ADDRESSES || '').split(',').map((s) => address(s.trim())).filter(Boolean),
     // Refuse to index a range the node cannot prove it has logs for (see chain.mjs). On by
     // default on BSC mainnet, where USDT is the canary; off on local test chains.
@@ -64,6 +64,6 @@ export function loadConfig(overrides = {}) {
   if (cfg.rpcUrls.length === 0) throw new Error('config: no RPC URL');
   if (!cfg.usdt) throw new Error('config: usdt address missing');
   if (!cfg.registry) throw new Error('config: registry address missing');
-  cfg.contractsDeployed = Boolean(cfg.jobVault && cfg.floatPool);
+  cfg.contractsDeployed = Boolean(cfg.jobVault);
   return cfg;
 }

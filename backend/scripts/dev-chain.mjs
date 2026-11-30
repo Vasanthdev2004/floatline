@@ -1,10 +1,12 @@
-// Local demo: starts a local chain, deploys the contracts, runs jobs into every state and
-// serves the API and the merchant on top of it. For building and checking the website.
+// Local demo: starts a local chain, deploys JobVault, runs jobs into every state and every way an
+// ask for an early release can end, and serves the API and the merchant on top of it. For
+// building and checking the website.
 //
 //   node scripts/dev-chain.mjs          # API on http://localhost:8787, chain on :8545
 //
-// Nothing here touches a real network or real money. Needs `forge build` in ../contracts and
-// anvil on PATH (or ANVIL=/path/to/anvil). Stop with Ctrl+C.
+// Nothing here touches a real network or real money: the USDT and the Agent ID registry are
+// mocks. Needs `forge build` in ../contracts and anvil on PATH (or ANVIL=/path/to/anvil). Every
+// approval is for the exact amount the next call pulls. Stop with Ctrl+C.
 
 import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdtempSync, existsSync } from 'node:fs';
@@ -12,9 +14,10 @@ import { tmpdir, homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
-import { createPublicClient, createWalletClient, http, parseUnits, getAddress, keccak256, toHex, toBytes } from 'viem';
+import { createPublicClient, createWalletClient, http, parseUnits, getAddress, keccak256, toHex, toBytes, zeroHash } from 'viem';
 import { loadConfig } from '../src/config.mjs';
 import { createApp } from '../src/server.mjs';
+import { noteFile } from '../src/documents.mjs';
 import { readChain, termsFile, reportFile } from './demo-reports.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -32,7 +35,7 @@ function findAnvil() {
 }
 function artifact(name) {
   const path = join(OUT, `${name}.sol`, `${name}.json`);
-  if (!existsSync(path)) throw new Error(`missing ${path}; run "forge build" in contracts/ first`);
+  if (!existsSync(path)) throw new Error(`missing ${path}; run "forge build --skip test" in contracts/ first`);
   const a = JSON.parse(readFileSync(path, 'utf8'));
   return { abi: a.abi, bytecode: a.bytecode.object };
 }
@@ -69,72 +72,146 @@ const skip = async (seconds) => {
 };
 
 // The jobs the demo runs, oldest first: history (some of it needs the clock moved past a review
-// period), then the live jobs. op and cust name accounts from main(). A posted job is posted by its
-// customer with the price escrowed, and op is whoever claims it (none: nobody has yet).
+// period), then the live jobs. op and cust name accounts from main(). A posted job is posted by
+// its customer with the price escrowed, and op is whoever claims it (none: nobody has yet).
+//
+// talk is the negotiation, run right after the job is funded or claimed: the operator asks, and
+// the customer declines (plain, or with a lower figure) or releases all or part of the ask. Each
+// move may carry a note; publish: false leaves a note's hash on chain with the file unpublished.
+// Every operator starts at a 50% rate and a 1.80 USDT limit; the comments give the cap at the ask.
 const PLAN = [
-  { op: 'opA', cust: 'custA', price: '3', expense: '0.25', end: 'accepted' }, // tidewright: +5 points
-  { op: 'opA', cust: 'custB', price: '3', expense: '0.2', end: 'accepted' }, // tidewright: +5 again (new customer)
-  { op: 'opB', cust: 'custA', price: '4', budget: '1.5', expense: '0.15', end: 'accepted' },
-  { posted: true, op: 'opD', cust: 'custB', price: '3', expense: '0.2', end: 'accepted' }, // northpier claims maplequay's posted job
-  { op: 'opC', cust: 'custA', price: '3', end: 'refunded' }, // quillbyte: written off, -15 points
-  { op: 'opB', cust: 'custB', price: '2.5', end: 'finalized' }, // settled without acceptance: no credit
-  { op: 'opD', cust: 'custC', price: '3', advance: false, end: 'accepted' }, // no advance: customer not eligible
-  { op: 'opC', cust: 'custB', price: '3', budget: '1', end: 'disputed-refund' },
-  { op: 'opA', cust: 'custA', price: '5', expense: '0.25', end: 'accepted' }, // same pair again: no new credit
+  // tidewright: released in full, then accepted. Credited (first settlement with harborlane): 50% to 55%.
+  {
+    op: 'opA', cust: 'custA', price: '3', expense: '0.25', end: 'accepted', // cap 1.50
+    talk: [
+      { ask: '1.50', note: 'Asking for half now to pay for the dataset; the rest at acceptance.' },
+      { release: '1.50', note: 'Fine. Released in full.' },
+    ],
+  },
+  // ledgerfox: a cash counter (part of the ask released), then settled without the customer's
+  // acceptance after the review period: no credit.
+  {
+    op: 'opB', cust: 'custB', price: '3.5', expense: '0.2', end: 'finalized', // cap 1.75
+    talk: [
+      { ask: '1.60', note: 'Two data pulls up front; 1.60 covers both.' },
+      { release: '1.00', note: 'Releasing 1.00 now, the rest when we accept.' },
+    ],
+  },
+  // northpier claims maplequay's posted job, has 1.00 released, delivered and accepted: credited.
+  {
+    posted: true, op: 'opD', cust: 'custB', price: '3', expense: '0.2', end: 'accepted', // cap 1.50
+    talk: [{ ask: '1.00' }, { release: '1.00' }],
+  },
+  // quillbyte: released, then walked away (refunded by the operator before delivery). The release
+  // is written off: harborlane gets back only what was in escrow, quillbyte's rate drops 15 points
+  // and its limit loses the 1.20 for good.
+  {
+    op: 'opC', cust: 'custA', price: '3', end: 'walked-away', // cap 1.50
+    talk: [
+      { ask: '1.20', note: 'Need 1.20 now for compute.' },
+      { release: '1.20', note: 'Released. Please deliver by the deadline.', publish: false },
+    ],
+  },
+  // tidewright again, new customer: declined with a suggestion, asked again at that figure,
+  // released, accepted. Credited (first settlement with maplequay): 55% to 60%.
+  {
+    op: 'opA', cust: 'custB', price: '4', expense: '0.15', end: 'accepted', // cap 2.20 (55%)
+    talk: [
+      { ask: '2.00', note: 'Half of the price now; the scraping job has to be paid in advance.' },
+      { decline: true, suggest: '1.20', note: 'Not 2.00 before we see anything. We would release 1.20.' },
+      { ask: '1.20', note: 'Agreed, 1.20.' },
+      { release: '1.20' },
+    ],
+  },
+  { op: 'opD', cust: 'custC', price: '3', end: 'accepted' }, // no ask: paid in full at acceptance
+  // quillbyte, after its write-off: a small ask, declined with no counter, then delivered and
+  // accepted with nothing released early.
+  {
+    op: 'opC', cust: 'custB', price: '3', budget: '1', end: 'accepted', // cap 0.60 (headroom)
+    talk: [
+      { ask: '0.50', note: 'A small amount for API credits.' },
+      { decline: true, note: 'Not this time: we pay on acceptance.' },
+    ],
+  },
+  { op: 'opC', cust: 'custB', price: '3', end: 'disputed-refund' },
+  // tidewright with harborlane again: released and accepted, but the pair already gave its one
+  // credit, so the rate does not move.
+  {
+    op: 'opA', cust: 'custA', price: '5', expense: '0.25', end: 'accepted', // cap 2.80 (headroom)
+    talk: [{ ask: '2.00' }, { release: '2.00' }],
+  },
   { op: 'opD', cust: 'custA', price: '3', end: 'cancelled' },
-  { posted: true, cust: 'custA', price: '2', end: 'withdrawn' }, // nobody claimed it, harborlane took it back
-  // Live right now.
+  { posted: true, cust: 'custA', price: '2', end: 'withdrawn' }, // nobody claimed it; harborlane took it back
+  // ── live right now ──
+  // An ask nobody answered before the job's short deadline passed: it has lapsed, and the job can
+  // now only be refunded.
+  {
+    op: 'opD', cust: 'custC', price: '2.5', deadlineHours: 2, end: 'funded', // cap 1.375 (55%)
+    talk: [{ ask: '1.00', note: 'Asking 1.00 to start the survey.' }],
+  },
   { op: 'opA', cust: 'custB', price: '4', expense: '0.1', end: 'delivered' },
   { op: 'opB', cust: 'custA', price: '3', end: 'disputed' },
-  { op: 'opD', cust: 'custB', price: '3', expense: '0.2', end: 'started' },
-  { op: 'opB', cust: 'custB', price: '3.5', end: 'advanced' },
-  { op: 'opD', cust: 'custA', price: '2', advance: false, end: 'funded' },
+  // An ask left open at delivery: it lapsed when the work was delivered.
+  {
+    op: 'opD', cust: 'custA', price: '3', expense: '0.2', end: 'delivered', // cap 1.65
+    talk: [{ ask: '0.80', note: 'Would like 0.80 now for the data purchase.' }],
+  },
+  // Released, work in progress: the release is outstanding until the job ends.
+  {
+    op: 'opA', cust: 'custC', price: '4', budget: '2', expense: '0.2', end: 'started', // cap 2.00 (budget)
+    talk: [{ ask: '1.50' }, { release: '1.50', note: 'Released in full.' }],
+  },
+  // An open ask that replaced an earlier one: the customer can answer ask #2 only.
+  {
+    op: 'opB', cust: 'custB', price: '3', end: 'funded', // cap 1.50
+    talk: [{ ask: '1.50' }, { ask: '1.20', note: 'Lowered to 1.20: only the data purchase needs paying up front.' }],
+  },
   { op: 'opC', cust: 'custC', price: '2.5', end: 'created' },
   { posted: true, op: 'opC', cust: 'custB', price: '3', budget: '1', end: 'funded' }, // claimed by quillbyte
   { posted: true, cust: 'custA', price: '4', budget: '1.5', end: 'created' }, // open to claim
-  { posted: true, cust: 'custC', price: '2.5', end: 'created' }, // open to claim; no advance possible on it
+  { posted: true, cust: 'custC', price: '2.5', end: 'created' }, // open to claim
 ];
 
-// The question each job's customer asks (demo-reports.mjs), in plan order. A delivered job's report
-// is worked out from the chain at the moment it is delivered, so later answers see more history.
-const QUESTION = ['pool', 'settled', 'advances', 'rates', 'timing', 'escrow', 'writeoffs', 'posted', 'settled', 'advances', 'timing',
-  'advances', 'escrow', 'timing', 'writeoffs', 'pool', 'rates', 'posted', 'settled', 'escrow'];
+// The question each job's customer asks (demo-reports.mjs), in plan order. A delivered job's
+// report is worked out from the chain at the moment it is delivered, so later answers see more.
+const QUESTION = ['rules', 'settled', 'releases', 'writeoffs', 'negotiation', 'rates', 'writeoffs', 'timing', 'settled', 'escrow', 'posted',
+  'negotiation', 'escrow', 'timing', 'releases', 'rates', 'rules', 'settled', 'posted', 'releases', 'escrow'];
 PLAN.forEach((spec, i) => (spec.q = QUESTION[i]));
 
-// The steps a job takes to reach its end state, in order.
-const WORK = ['create', 'fund', 'advance', 'start', 'expense', 'deliver'];
+// The steps a job takes to reach its end state, in order. The negotiation (talk) runs after
+// funding; a posted job is created and funded in one step (post) and taken on in the next (claim).
+const WORK = ['create', 'fund', 'start', 'expense', 'deliver'];
 const STEPS = {
   created: ['create'],
   cancelled: ['create', 'cancel'],
   withdrawn: ['create', 'withdraw'],
   funded: ['create', 'fund'],
-  advanced: ['create', 'fund', 'advance'],
-  started: WORK.slice(0, 5),
+  started: WORK.slice(0, 4),
+  'walked-away': ['create', 'fund', 'start', 'refund'],
   delivered: WORK,
   accepted: [...WORK, 'accept'],
   finalized: [...WORK, 'finalize'],
-  refunded: [...WORK, 'refund'],
   disputed: [...WORK, 'dispute'],
   'disputed-refund': [...WORK, 'dispute', 'rule'],
-  'disputed-settle': [...WORK, 'dispute', 'rule'],
 };
-// A posted job is created and funded in one step (post), and taken on in the next (claim).
 const stepsOf = (spec) =>
   STEPS[spec.end]
     .flatMap((s) => (spec.posted && s === 'create' ? ['post'] : spec.posted && s === 'fund' ? ['claim'] : [s]))
-    .filter((s) => (s !== 'advance' || spec.advance !== false) && (s !== 'expense' || spec.expense));
+    .filter((s) => s !== 'expense' || spec.expense)
+    .flatMap((s) => (s === 'fund' || s === 'claim' ? [s, ...(spec.talk ?? []).map((m) => ({ move: m }))] : [s]));
+const kindOf = (m) => (m.ask ? 'ask' : m.decline ? 'decline' : 'release');
 
-// How long before each step, in seconds, so a job page's timeline reads like real work: funded a few
-// minutes after it was posted, delivered an hour or so after work started, accepted later on. Fixed
-// per job (i), so a rerun gives the same chain.
+// How long before each step, in seconds, so a job page's timeline reads like real work: funded a
+// few minutes after it was posted, an ask soon after, an answer some minutes later, delivered an
+// hour or so after work started. Fixed per job (i), so a rerun gives the same chain.
 function pause(step, i) {
   const spread = (base, range, k) => base + ((i * k) % range);
+  if (typeof step === 'object') return kindOf(step.move) === 'ask' ? spread(45, 90, 53) : spread(300, 900, 61);
   switch (step) {
     case 'create':
     case 'post': return spread(1500, 1500, 977); // jobs arrive some minutes apart
     case 'fund': return spread(240, 300, 131);
     case 'claim': return spread(600, 1800, 131);
-    case 'advance': return spread(45, 90, 53);
     case 'start': return spread(120, 240, 71);
     case 'expense': return spread(600, 1200, 97);
     case 'deliver': return spread(2400, 3600, 389);
@@ -164,36 +241,30 @@ async function main() {
   const usdt = await deploy('MockUSDT', [], admin);
   const registry = await deploy('MockRegistry', [], admin);
   const vault = await deploy('JobVault', [usdt.address, registry.address, admin], admin);
-  const pool = await deploy('FloatPool', [usdt.address, registry.address, admin], admin);
   const deploymentBlock = Number(await pub.getBlockNumber({ cacheTime: 0 }));
 
   const handles = { [opA]: 'tidewright', [opB]: 'ledgerfox', [opC]: 'quillbyte', [opD]: 'northpier', [custA]: 'harborlane', [custB]: 'maplequay', [custC]: 'saltmarsh' };
   for (const [addr, handle] of Object.entries(handles)) await write(registry, 'setHandle', [addr, handle], admin);
 
-  await write(vault, 'wireFloatPool', [pool.address], admin);
-  await write(pool, 'wireJobVault', [vault.address], admin);
-  await write(pool, 'setCaps', [u('100'), u('2')], admin);
+  // The whole setup: a job cap, then unpause. No seed, no wiring, no allow-list.
   await write(vault, 'setMaxJobPayment', [u('5')], admin);
-  for (const c of [custA, custB]) await write(pool, 'grantAdvanceEligibleCustomer', [c], admin); // custC is not eligible
-  await write(pool, 'setPaused', [false], admin);
-  await write(usdt, 'mint', [admin, u('80')], admin);
-  await write(usdt, 'approve', [pool.address, u('80')], admin);
-  await write(pool, 'deposit', [u('80'), admin], admin);
   await write(vault, 'setPaused', [false], admin);
   for (const c of [custA, custB, custC]) await write(usdt, 'mint', [c, u('60')], admin);
+  for (const o of [opA, opB, opC, opD]) await write(usdt, 'mint', [o, u('2')], admin); // for data purchases
 
   let n = 0;
-  const hash = (label) => keccak256(toHex(`${label}-${n}`));
-  // Every brief and report the demo writes; published to the API once it is up.
+  // Every brief, report and published note the demo writes; published to the API once it is up.
   const files = [];
-  const anchor = (text) => {
-    files.push(text);
-    return keccak256(toBytes(text));
+  const anchor = (bytes) => {
+    files.push(bytes);
+    return keccak256(bytes);
   };
-  const iso = async () => new Date((await now()) * 1000).toISOString();
+  const text = (s) => Buffer.from(s, 'utf8');
   const now = async () => Number((await pub.getBlock()).timestamp);
+  const iso = async () => new Date((await now()) * 1000).toISOString();
 
   const who = { opA, opB, opC, opD, custA, custB, custC };
+  const tally = { asks: 0, declines: 0, suggestions: 0, releases: 0, notes: 0, unpublished: 0 };
 
   /// Run one job of the plan through its steps, the clock moved forward before each one.
   async function job(spec, i) {
@@ -202,22 +273,57 @@ async function main() {
     const salt = toHex(++n, { size: 32 });
     const price = spec.price;
     const budget = spec.budget ?? spec.price;
+    const deadlineIn = (spec.deadlineHours ?? 48) * 3600;
     let id, termsHash, expense;
+    let askNo = 0;
+    let asked = null;
     for (const step of stepsOf(spec)) {
       await skip(pause(step, i));
+      if (typeof step === 'object') {
+        // One negotiation move, with its note file hashed into the event.
+        const m = step.move;
+        const move = kindOf(m);
+        if (move === 'ask') {
+          askNo += 1;
+          asked = m.ask;
+        }
+        const amountUSDT = move === 'ask' ? m.ask : move === 'release' ? m.release : asked;
+        let noteHash = zeroHash;
+        if (m.note) {
+          const bytes = noteFile({ jobId: id, move, askNo, amountUSDT, suggestedUSDT: m.suggest, text: m.note });
+          noteHash = keccak256(bytes);
+          if (m.publish === false) tally.unpublished++;
+          else {
+            files.push(bytes);
+            tally.notes++;
+          }
+        }
+        if (move === 'ask') {
+          await write(vault, 'requestAdvance', [id, u(m.ask), noteHash], op);
+          tally.asks++;
+        } else if (move === 'decline') {
+          await write(vault, 'declineAdvance', [id, askNo, m.suggest ? u(m.suggest) : 0n, noteHash], cust);
+          tally.declines++;
+          if (m.suggest) tally.suggestions++;
+        } else {
+          await write(vault, 'releaseAdvance', [id, askNo, u(m.release), noteHash], cust);
+          tally.releases++;
+        }
+        continue;
+      }
       switch (step) {
         case 'create': {
           id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'deriveJobId', args: [op, salt] });
-          const deadline = BigInt((await now()) + 2 * 86400);
-          termsHash = anchor(termsFile({ q: spec.q, operator: op, customer: cust, price, budget, createdAt: await iso() }));
+          const deadline = BigInt((await now()) + deadlineIn);
+          termsHash = anchor(text(termsFile({ q: spec.q, operator: op, customer: cust, price, budget, createdAt: await iso() })));
           await write(vault, 'createJob', [salt, cust, op, u(price), u(budget), termsHash, deadline], op);
           break;
         }
         case 'post': {
           id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'derivePostedJobId', args: [cust, salt] });
-          const deadline = BigInt((await now()) + 2 * 86400);
-          termsHash = anchor(termsFile({ q: spec.q, customer: cust, price, budget, createdAt: await iso() }));
-          await write(usdt, 'approve', [vault.address, u(price)], cust);
+          const deadline = BigInt((await now()) + deadlineIn);
+          termsHash = anchor(text(termsFile({ q: spec.q, customer: cust, price, budget, createdAt: await iso() })));
+          await write(usdt, 'approve', [vault.address, u(price)], cust); // exactly the price postJob pulls
           await write(vault, 'postJob', [salt, u(price), u(budget), termsHash, deadline], cust);
           break;
         }
@@ -225,10 +331,9 @@ async function main() {
         case 'withdraw': await write(vault, 'cancelPosted', [id], cust); break;
         case 'cancel': await write(vault, 'cancel', [id], op); break;
         case 'fund':
-          await write(usdt, 'approve', [vault.address, u(spec.price)], cust);
+          await write(usdt, 'approve', [vault.address, u(price)], cust); // exactly the price fund pulls
           await write(vault, 'fund', [id], cust);
           break;
-        case 'advance': await write(pool, 'requestAdvance', [id], op); break;
         case 'start': await write(vault, 'startWork', [id], op); break;
         case 'expense': {
           const pay = await write(usdt, 'transfer', [merchant, u(spec.expense)], op);
@@ -238,8 +343,8 @@ async function main() {
         }
         case 'deliver': {
           // The analyst's answer, worked out from everything on chain up to this moment.
-          const chain = await readChain({ pub, vault, pool, usdt, fromBlock: deploymentBlock, names: handles });
-          const deliveryHash = anchor(await reportFile(chain, { q: spec.q, operator: op, customer: cust, expense }));
+          const chain = await readChain({ pub, vault, usdt, fromBlock: deploymentBlock, names: handles });
+          const deliveryHash = anchor(text(await reportFile(chain, { q: spec.q, operator: op, customer: cust, expense })));
           await write(vault, 'submitDelivery', [id, deliveryHash], op);
           break;
         }
@@ -256,11 +361,13 @@ async function main() {
   let lastPosted;
   for (const [i, spec] of PLAN.entries()) {
     const id = await job(spec, i);
-    if (spec.posted) lastPosted = id;
+    if (spec.posted && spec.end === 'created') lastPosted = id;
   }
-  // A wallet with no Agent ID tries and fails, to create a job and to claim one; it must not appear anywhere.
-  await write(vault, 'createJob', [toHex(999, { size: 32 }), custA, stranger, u('3'), u('3'), hash('terms'), BigInt((await now()) + 86400)], stranger).catch(() => {});
-  await write(vault, 'claimJob', [lastPosted, hash('terms')], stranger).catch(() => {});
+  // A wallet with no Agent ID tries and fails to create a job and to claim one; it must not
+  // appear anywhere.
+  const junk = keccak256(toBytes('no-agent-id-terms'));
+  await write(vault, 'createJob', [toHex(999, { size: 32 }), custA, stranger, u('3'), u('3'), junk, BigInt((await now()) + 86400)], stranger).catch(() => {});
+  await write(vault, 'claimJob', [lastPosted, junk], stranger).catch(() => {});
   await rpc('anvil_mine', ['0x5']);
 
   const dir = mkdtempSync(join(tmpdir(), 'floatline-dev-'));
@@ -272,7 +379,6 @@ async function main() {
       rpcUrls: [RPC],
       explorer: '', // a local chain has no block explorer, so the API gives no explorer links
       jobVault: vault.address,
-      floatPool: pool.address,
       usdt: usdt.address,
       registry: registry.address,
       deploymentBlock,
@@ -292,19 +398,28 @@ async function main() {
   });
   const { app, indexer, documents } = createApp(cfg);
   await indexer.sync();
-  for (const text of files) await documents.publish(new Uint8Array(Buffer.from(text, 'utf8')));
+  for (const bytes of files) await documents.publish(new Uint8Array(bytes));
   setInterval(() => indexer.sync().catch(() => {}), 3000);
   serve({ fetch: app.fetch, port: API_PORT });
 
+  const ends = PLAN.reduce((m, s) => ((m[s.end] = (m[s.end] ?? 0) + 1), m), {});
+  const settled = (ends.accepted ?? 0) + (ends.finalized ?? 0);
+  const refunded = (ends['walked-away'] ?? 0) + (ends['disputed-refund'] ?? 0);
+  const ended = settled + refunded + (ends.cancelled ?? 0) + (ends.withdrawn ?? 0);
   console.log(`\nFloatline local demo is running. Nothing here is on a real network.\n`);
-  console.log(`  API        http://localhost:${API_PORT}   (try /api/stats, /api/jobs, /api/pool, /api/gate, /catalog)`);
+  console.log(`  API        http://localhost:${API_PORT}   (try /api/stats, /api/jobs, /api/rules, /api/gate, /api/reports, /catalog)`);
   console.log(`  chain      ${RPC} (chain 31337)`);
   console.log(`  JobVault   ${vault.address}`);
-  console.log(`  FloatPool  ${pool.address}`);
   console.log(`  operators  ${opA} (tidewright.ai), ${opB} (ledgerfox.ai), ${opC} (quillbyte.ai), ${opD} (northpier.ai)`);
-  console.log(`  customers  ${custA} (harborlane.ai), ${custB} (maplequay.ai), ${custC} (saltmarsh.ai, not advance-eligible)`);
+  console.log(`  customers  ${custA} (harborlane.ai), ${custB} (maplequay.ai), ${custC} (saltmarsh.ai)`);
   console.log(`  no Agent ID ${stranger}`);
-  console.log(`\n  20 jobs: 7 settled, 2 refunded, 2 cancelled (one a withdrawn posted job), and 9 live across every\n  open state, two of them posted and open to claim. Every job has a published brief, and every\n  delivered job a report worked out from this chain (try /api/reports).\n  Ctrl+C to stop.`);
+  console.log(
+    `\n  ${PLAN.length} jobs: ${settled} settled, ${refunded} refunded, ${(ends.cancelled ?? 0) + (ends.withdrawn ?? 0)} cancelled (one a withdrawn posted job), and ${PLAN.length - ended} live.` +
+      `\n  ${tally.asks} asks for an early release: ${tally.releases} released (in full, in part, after a suggestion), ${tally.declines} declined` +
+      `\n  (${tally.suggestions} with a suggestion), one walked away from and written off, one lapsed at delivery, one lapsed at` +
+      `\n  its deadline, and one replaced and still open. ${tally.notes} notes published, ${tally.unpublished} left unpublished.` +
+      `\n  Every job has a published brief, and every delivered job a report worked out from this chain.\n  Ctrl+C to stop.`,
+  );
 }
 
 main().catch((e) => {

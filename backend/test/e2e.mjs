@@ -1,9 +1,13 @@
-// End-to-end test of the backend against a local anvil chain running the real contracts.
+// End-to-end test of the backend against a local anvil chain running the real contract.
 //
-// It runs two jobs (one accepted with an advance and a dataset purchase, one refunded with an
-// open advance), a posted job that another holder claims and one the customer withdraws, then checks the merchant's payment rules and every API route against what
-// actually happened on-chain. It also checks that the merchant's receipt hash equals the one
-// the skill's helper CLI computes.
+// One contract, JobVault. It negotiates an early release with hash-checked notes (ask, decline
+// with a suggestion, re-ask, release, settle with credit), runs a replaced ask and a cash
+// counter into a walk-away write-off, a plain decline with an ask that lapses at delivery, an
+// ask that lapses at the deadline, a posted job another holder claims, and a call that reaches
+// JobVault through another contract. It checks the merchant's payment rules and every API route
+// against what actually happened on chain: the thread, both records, what can be released now,
+// the display statuses, the stats, the rules, and the holder gate's counting rules. It also
+// checks that the merchant's receipt hash equals the one the skill's helper CLI computes.
 //
 // Needs `forge build` in ../contracts, `npm install` in ../skills/floatline, and anvil.
 //   node test/e2e.mjs
@@ -16,9 +20,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { serve } from '@hono/node-server';
-import { createPublicClient, createWalletClient, http, parseUnits, getAddress, keccak256, toBytes } from 'viem';
+import { createPublicClient, createWalletClient, http, parseUnits, getAddress, keccak256, toBytes, toHex, concat, encodeFunctionData } from 'viem';
 import { loadConfig } from '../src/config.mjs';
 import { createApp } from '../src/server.mjs';
+import { createApi } from '../src/api.mjs';
+import { VAULT_ABI } from '../src/abi.mjs';
+import { noteFile, MAX_NOTE_BYTES } from '../src/documents.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const OUT = resolve(here, '..', '..', 'contracts', 'out');
@@ -28,8 +35,16 @@ const API_PORT = 8561;
 const RPC = `http://127.0.0.1:${ANVIL_PORT}`;
 const BASE = `http://127.0.0.1:${API_PORT}`;
 const CHAIN = { id: 31337, name: 'anvil', nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 }, rpcUrls: { default: { http: [RPC] } } };
+const ZERO_HASH = `0x${'0'.repeat(64)}`;
 const u = (s) => parseUnits(s, 18);
 const execFileAsync = promisify(execFile);
+
+// A forwarder: calldata is the target address (20 bytes) followed by the call to make. It calls
+// the target with the rest and bubbles up a revert. Used to reach JobVault through a contract.
+//   init:    PUSH1 0x2a PUSH1 0x0c PUSH1 0 CODECOPY PUSH1 0x2a PUSH1 0 RETURN
+//   runtime: copy calldata[20:] to memory 0; CALL(gas, calldata[0:20], 0, 0, len, 0, 0);
+//            on failure RETURNDATACOPY and REVERT, else STOP
+const FORWARDER_BYTECODE = '0x602a600c600039602a6000f3601436038060146000376000600082600060006000356060' + '1c5af16028573d600060003e3d6000fd5b00';
 
 /// Run the skill CLI without blocking this process: the CLI calls the server that lives here.
 async function skillCli(configPath, args) {
@@ -80,11 +95,37 @@ async function deploy(name, args, from) {
   return { address: getAddress(r.contractAddress), abi };
 }
 const write = async (c, functionName, args, from) => mined(await wallet.writeContract({ address: c.address, abi: c.abi, functionName, args, account: from }));
-const mine = (n) => pub.request({ method: 'anvil_mine', params: [`0x${n.toString(16)}`] });
+const rpc = (method, params = []) => pub.request({ method, params });
+const mine = (n) => rpc('anvil_mine', [`0x${n.toString(16)}`]);
+const chainNow = async () => Number((await pub.getBlock({ blockTag: 'latest' })).timestamp);
+const skip = async (seconds) => {
+  await rpc('evm_increaseTime', [seconds]);
+  await rpc('evm_mine');
+};
 
 async function get(path) {
   const res = await fetch(`${BASE}${path}`);
   return { status: res.status, body: await res.json() };
+}
+async function publish(bytes) {
+  const res = await fetch(`${BASE}/api/documents`, { method: 'POST', body: bytes });
+  return { status: res.status, body: await res.json() };
+}
+
+/// Every view, event and error the backend decodes must exist in the compiled JobVault with the
+/// same types, so a contract change cannot silently break the index.
+function checkAbi(compiled) {
+  const ty = (p) => (p.type.startsWith('tuple') ? `(${p.components.map(ty).join(',')})${p.type.slice(5)}` : p.type);
+  const sig = (x) =>
+    `${x.type} ${x.name}(${(x.inputs ?? []).map((i) => ty(i) + (i.indexed ? ' indexed' : '')).join(',')})` +
+    (x.outputs ? `->(${x.outputs.map(ty).join(',')})` : '') +
+    (x.stateMutability ? ` ${x.stateMutability}` : '');
+  for (const item of VAULT_ABI) {
+    const twin = compiled.find((x) => x.type === item.type && x.name === item.name);
+    assert.ok(twin, `JobVault has no ${item.type} ${item.name}`);
+    assert.equal(sig(item), sig(twin));
+  }
+  return VAULT_ABI.length;
 }
 
 let step = 0;
@@ -95,45 +136,41 @@ async function main() {
   let server;
   try {
     await waitForRpc();
-    const [admin, operator, customer, stranger, merchant, claimer] = (await wallet.getAddresses()).map((a) => getAddress(a));
+    const [admin, operator, customer, stranger, merchant, claimer, dora, relayer, frank, grace] = (await wallet.getAddresses()).map((a) => getAddress(a));
 
-    // ── deploy and configure ──
+    // ── deploy and configure: one contract, no seed ──
     const usdt = await deploy('MockUSDT', [], admin);
     const registry = await deploy('MockRegistry', [], admin);
     const vault = await deploy('JobVault', [usdt.address, registry.address, admin], admin);
-    const pool = await deploy('FloatPool', [usdt.address, registry.address, admin], admin);
     const deploymentBlock = Number(await pub.getBlockNumber());
-    await write(registry, 'setHandle', [operator, 'alice'], admin);
-    await write(registry, 'setHandle', [customer, 'carol'], admin);
-    await write(vault, 'wireFloatPool', [pool.address], admin);
-    await write(pool, 'wireJobVault', [vault.address], admin);
-    await write(pool, 'setCaps', [u('100'), u('2')], admin);
+    assert.ok(checkAbi(vault.abi) > 100);
+    for (const [who, handle] of [[operator, 'alice'], [customer, 'carol'], [frank, 'frank'], [claimer, 'erin'], [dora, 'dora'], [grace, 'grace'], [relayer, 'relay'], [admin, 'safeco']]) {
+      await write(registry, 'setHandle', [who, handle], admin);
+    }
     await write(vault, 'setMaxJobPayment', [u('5')], admin);
-    await write(pool, 'grantAdvanceEligibleCustomer', [customer], admin);
-    await write(pool, 'setPaused', [false], admin);
-    await write(usdt, 'mint', [admin, u('100')], admin);
-    await write(usdt, 'approve', [pool.address, u('100')], admin);
-    await write(pool, 'deposit', [u('100'), admin], admin);
     await write(vault, 'setPaused', [false], admin);
-    await write(usdt, 'mint', [customer, u('10')], admin);
-    await write(usdt, 'mint', [stranger, u('1')], admin);
+    for (const [who, amount] of [[customer, '40'], [frank, '5'], [grace, '5'], [stranger, '1']]) await write(usdt, 'mint', [who, u(amount)], admin);
 
     const terms = `0x${'ab'.repeat(32)}`;
-    const deadline = BigInt(Math.floor(Date.now() / 1000) + 86400);
-    const jobIdOf = (salt) => pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'deriveJobId', args: [operator, salt] });
     const salt = (n) => `0x${n.toString(16).padStart(64, '0')}`;
+    const jobIdOf = (op, s) => pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'deriveJobId', args: [op, s] });
+    const postedIdOf = (cust, s) => pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'derivePostedJobId', args: [cust, s] });
+    const deadlineIn = async (seconds) => BigInt((await chainNow()) + seconds);
+    /// The operator creates, the customer approves exactly the price and funds.
+    async function fundedJob(n, op, cust, price, budget = price, deadline = null) {
+      const id = await jobIdOf(op, salt(n));
+      const created = await write(vault, 'createJob', [salt(n), cust, op, u(price), u(budget), terms, deadline ?? (await deadlineIn(86400))], op);
+      await write(usdt, 'approve', [vault.address, u(price)], cust);
+      const funded = await write(vault, 'fund', [id], cust);
+      return { id, created, funded };
+    }
+    const ask = (id, amount, note = ZERO_HASH, from = operator) => write(vault, 'requestAdvance', [id, u(amount), note], from);
+    const decline = (id, askNo, suggested, note = ZERO_HASH, from = customer) => write(vault, 'declineAdvance', [id, askNo, u(suggested), note], from);
+    const release = (id, askNo, amount, note = ZERO_HASH, from = customer) => write(vault, 'releaseAdvance', [id, askNo, u(amount), note], from);
 
-    // ── job 1: advance, dataset purchase, delivery, acceptance ──
-    const job1 = await jobIdOf(salt(1));
-    const operatorFirst = await write(vault, 'createJob', [salt(1), customer, operator, u('3'), u('3'), terms, deadline], operator);
-    await write(usdt, 'approve', [vault.address, u('3')], customer);
-    const customerFirst = await write(vault, 'fund', [job1], customer); // the approve went to USDT, so it is not a gate call
-    await write(pool, 'requestAdvance', [job1], operator);
-    await write(vault, 'startWork', [job1], operator);
-    const pay = await write(usdt, 'transfer', [merchant, u('0.25')], operator); // paid, redeemed below
-    const smallPay = await write(usdt, 'transfer', [merchant, u('0.05')], operator);
+    // ── job 1: funded; the server starts ──
+    const { id: job1, created: operatorFirst, funded: customerFirst } = await fundedJob(1, operator, customer, '3');
 
-    // ── set up the server ──
     const dir = mkdtempSync(join(tmpdir(), 'floatline-backend-e2e-'));
     writeFileSync(join(dir, 'a.json'), JSON.stringify({ id: 'set-a', rows: [1, 2, 3] }));
     writeFileSync(join(dir, 'b.json'), JSON.stringify({ id: 'set-b', rows: [4] }));
@@ -150,7 +187,6 @@ async function main() {
       rpcUrls: [RPC],
       explorer: 'https://explorer.example',
       jobVault: vault.address,
-      floatPool: pool.address,
       usdt: usdt.address,
       registry: registry.address,
       deploymentBlock,
@@ -170,11 +206,87 @@ async function main() {
       windowStart: 0,
       windowEnd: 99_999_999_999,
     });
+    assert.equal(cfg.contractsDeployed, true);
     const built = createApp(cfg);
     server = serve({ fetch: built.app.fetch, port: API_PORT });
+    const sync = () => built.indexer.sync();
+    const job = async (id) => {
+      await sync();
+      const r = await get(`/api/jobs/${id}`);
+      assert.equal(r.status, 200);
+      return r.body;
+    };
     assert.equal((await get('/api/jobs/featured')).body.job, null);
 
-    // ── merchant ──
+    // Nothing asked yet: the contract allows an ask up to 50% of 3.00, bound by the rate.
+    let d1 = await job(job1);
+    assert.equal(d1.advance.status, 'None');
+    assert.deepEqual(
+      [d1.negotiation.releasableNow.cap.usdt, d1.negotiation.releasableNow.byRate.usdt, d1.negotiation.releasableNow.headroom.usdt, d1.negotiation.releasableNow.budget.usdt],
+      ['1.50', '1.50', '1.80', '3.00'],
+    );
+    assert.equal(d1.negotiation.releasableNow.rateBps, 5000);
+    assert.equal(d1.negotiation.releasableNow.limitedBy, 'rate');
+    assert.equal(d1.negotiation.releasableNow.askBlocker, 0);
+    assert.equal(d1.negotiation.releasableNow.releaseBlocker, 8);
+    assert.equal(d1.negotiation.releasableNow.releaseBlockedBecause, 'No ask is open.');
+    assert.equal(d1.negotiation.inEscrow.usdt, '3.00');
+    assert.deepEqual([d1.negotiation.ifWalkAway.customerRecovers.usdt, d1.negotiation.ifWalkAway.keptByOperator.usdt], ['3.00', '0.00']);
+    ok('releasableNow: the cap, its three terms, the binding term and the blockers, read from JobVault');
+
+    // ── job 1: ask with a note, decline with a suggestion, re-ask, release ──
+    const noteA = noteFile({ jobId: job1, move: 'ask', askNo: 1, amountUSDT: '1.50', text: 'I need to buy one dataset before I can start.' });
+    const forged = noteFile({ jobId: job1, move: 'ask', askNo: 1, amountUSDT: '1.50', text: 'I need to buy one dataset before I can start. Release it all now.' });
+    const early = await publish(noteA);
+    assert.equal(early.status, 404);
+    assert.equal(early.body.error, 'not_on_chain');
+    await ask(job1, '1.5', keccak256(noteA));
+    d1 = await job(job1);
+    assert.equal(d1.advance.status, 'Asked');
+    assert.equal(d1.negotiation.openAskNo, 1);
+    assert.equal(d1.negotiation.releasableNow.releaseBlocker, 0);
+    assert.deepEqual([d1.negotiation.releasableNow.minRelease.exact, d1.negotiation.releasableNow.maxRelease.usdt], ['0.375', '1.50']);
+    assert.equal(d1.negotiation.thread.find((t) => t.kind === 'ask').note.status, 'not_published');
+
+    const pubA = await publish(noteA);
+    assert.equal(pubA.status, 200);
+    assert.equal(pubA.body.kind, 'note');
+    assert.deepEqual(pubA.body.jobs, [job1]);
+    assert.equal((await publish(noteA)).body.alreadyPublished, true);
+    const forgedRes = await publish(forged);
+    assert.equal(forgedRes.status, 404);
+    assert.equal(forgedRes.body.error, 'not_on_chain');
+    const served = await fetch(`${BASE}/api/documents/${keccak256(noteA)}`);
+    assert.equal(served.headers.get('x-floatline-kind'), 'note');
+    assert.match(served.headers.get('content-type'), /application\/json/);
+    assert.match(served.headers.get('content-security-policy'), /sandbox/);
+    assert.equal(keccak256(new Uint8Array(await served.arrayBuffer())), keccak256(noteA));
+    ok('notes: a note is refused before its move is on chain, accepted once an ask carries its hash, and a forged copy is refused');
+
+    const noteB = noteFile({ jobId: job1, move: 'decline', askNo: 1, amountUSDT: '1.50', suggestedUSDT: '1.00', text: 'I can release 1.00 now.' });
+    await decline(job1, 1, '1', keccak256(noteB));
+    assert.equal((await publish(noteB)).body.kind, 'note');
+    d1 = await job(job1);
+    assert.equal(d1.advance.status, 'Declined');
+    assert.equal(d1.negotiation.openAskNo, null);
+    // The re-ask's note misstates the amount: it is accepted (the chain carries its hash) but flagged.
+    const noteC = noteFile({ jobId: job1, move: 'ask', askNo: 2, amountUSDT: '1.20', text: 'Taking your suggestion.' });
+    await ask(job1, '1', keccak256(noteC));
+    assert.equal((await publish(noteC)).status, 200);
+    await release(job1, 2, '1');
+    d1 = await job(job1);
+    assert.equal(d1.advance.status, 'Released');
+    assert.equal(d1.advance.released.usdt, '1.00');
+    assert.equal(d1.negotiation.inEscrow.usdt, '2.00');
+    assert.deepEqual([d1.negotiation.ifWalkAway.customerRecovers.usdt, d1.negotiation.ifWalkAway.keptByOperator.usdt], ['2.00', '1.00']);
+    assert.deepEqual([d1.negotiation.releasableNow.askBlocker, d1.negotiation.releasableNow.releaseBlocker], [4, 4]);
+    ok('display status moves None -> Asked -> Declined -> Released with the negotiation');
+
+    // ── merchant: the operator spends part of the release on a dataset ──
+    await write(vault, 'startWork', [job1], operator);
+    const pay = await write(usdt, 'transfer', [merchant, u('0.25')], operator); // paid, redeemed below
+    const smallPay = await write(usdt, 'transfer', [merchant, u('0.05')], operator);
+
     const catalog = await get('/catalog');
     assert.equal(catalog.status, 200);
     assert.equal(catalog.body.payTo, merchant);
@@ -182,11 +294,10 @@ async function main() {
     ok('catalog lists datasets, prices and the pay-to address');
 
     const q = (tx, payer) => `?tx=${tx}&payer=${payer}`;
-    const early = await get(`/dataset/set-a${q(smallPay.transactionHash, operator)}`);
-    assert.equal(early.status, 402);
-    assert.equal(early.body.error, 'underpaid');
-    const tooSoon = await get(`/dataset/set-b${q(smallPay.transactionHash, operator)}`); // 0.05 < 0.10
-    assert.equal(tooSoon.body.error, 'underpaid');
+    const under = await get(`/dataset/set-a${q(smallPay.transactionHash, operator)}`);
+    assert.equal(under.status, 402);
+    assert.equal(under.body.error, 'underpaid');
+    assert.equal((await get(`/dataset/set-b${q(smallPay.transactionHash, operator)}`)).body.error, 'underpaid'); // 0.05 < 0.10
     ok('a payment below the price is refused');
 
     // The 0.25 payment is 2 blocks deep (itself + the 0.05 transfer): not enough yet.
@@ -209,7 +320,6 @@ async function main() {
     assert.deepEqual(redeemed.body.dataset, { id: 'set-a', rows: [1, 2, 3] });
     assert.equal(redeemed.body.paidUSDT, '0.25');
     assert.equal(redeemed.body.repeat, false);
-
     const cliReceipt = JSON.parse(
       execFileSync(process.execPath, [SKILL_CLI, 'receipt', '--tx', pay.transactionHash, '--payer', operator], {
         env: { ...process.env, FLOATLINE_CONFIG: configPath },
@@ -217,9 +327,8 @@ async function main() {
       }),
     );
     assert.equal(redeemed.body.receiptHash, cliReceipt.receiptHash);
-    ok('a confirmed payment releases the dataset; receipt hash equals the skill CLI\'s');
+    ok("a confirmed payment releases the dataset; receipt hash equals the skill CLI's");
 
-    // The skill's own merchant commands, against this server.
     const skill = (...args) => skillCli(configPath, args);
     const skillCatalog = await skill('merchant', 'catalog');
     assert.equal(skillCatalog.ok, true);
@@ -244,383 +353,440 @@ async function main() {
     assert.equal(other.body.error, 'already_redeemed');
     ok('the same payment returns the same dataset again, but cannot buy a second one');
 
-    // ── finish job 1 using the merchant's receipt hash; run job 2 to a refund ──
+    // ── job 1 settles: the customer accepts, the release was 1.00, the pair is new: credited ──
     await write(vault, 'recordExpense', [job1, u('0.25'), redeemed.body.receiptHash], operator);
     await write(vault, 'submitDelivery', [job1, `0x${'cd'.repeat(32)}`], operator);
-    const settle = await write(vault, 'acceptDelivery', [job1], customer);
-
-    const job2 = await jobIdOf(salt(2));
-    await write(vault, 'createJob', [salt(2), customer, operator, u('3'), u('3'), terms, deadline], operator);
-    await write(usdt, 'approve', [vault.address, u('3')], customer);
-    await write(vault, 'fund', [job2], customer);
-    await write(pool, 'requestAdvance', [job2], operator);
-    const refund = await write(vault, 'refund', [job2], operator);
-
-    // A wallet with no Agent ID tries and fails: it must not be counted anywhere.
-    await assert.rejects(write(vault, 'createJob', [salt(9), customer, stranger, u('3'), u('3'), terms, deadline], stranger));
-
-    // ── API ──
-    await built.indexer.sync();
-    const stats = await get('/api/stats');
-    assert.equal(stats.status, 200);
-    assert.equal(stats.body.jobs.total, 2);
-    assert.equal(stats.body.jobs.byStatus.Accepted, 1);
-    assert.equal(stats.body.jobs.byStatus.Refunded, 1);
-    assert.equal(stats.body.advances.issued, 2);
-    assert.equal(stats.body.advances.repaid, 1);
-    assert.equal(stats.body.advances.writtenOff, 1);
-    assert.equal(stats.body.advances.principalRepaid.usdt, '1.50');
-    assert.equal(stats.body.advances.feesPaid.usdt, '0.03');
-    assert.equal(stats.body.advances.principalWrittenOff.usdt, '1.65');
-    assert.equal(stats.body.settledVolume.usdt, '3.00');
-    assert.equal(stats.body.holdersInteracted, 2);
-    ok('stats: job counts, advances, repaid and written-off totals');
-
-    const jobs = await get('/api/jobs');
-    assert.equal(jobs.body.total, 2);
-    assert.equal(jobs.body.jobs[0].jobId, job2); // newest first
-    assert.equal(jobs.body.jobs[0].operator.agentId, 'alice.ai');
-    assert.equal(jobs.body.jobs[0].customer.agentId, 'carol.ai');
-    assert.equal((await get('/api/jobs?status=open')).body.total, 0);
-    assert.equal((await get('/api/jobs?status=accepted')).body.total, 1);
-    assert.equal((await get(`/api/jobs?party=${customer}`)).body.total, 2);
-    assert.equal((await get(`/api/jobs?party=${stranger}`)).body.total, 0);
-    assert.equal((await get('/api/jobs?status=bogus')).status, 400);
-    assert.equal((await get('/api/jobs?party=carol.ai')).status, 400);
-    ok('jobs: listing, filters by status and by address, names refused');
-
-    const d1 = (await get(`/api/jobs/${job1}`)).body;
+    const settle1 = await write(vault, 'acceptDelivery', [job1], customer);
+    d1 = await job(job1);
     assert.equal(d1.status, 'Accepted');
-    assert.equal(d1.price.usdt, '3.00');
+    assert.equal(d1.advance.status, 'Settled');
     assert.equal(d1.expensesRecorded.usdt, '0.25');
-    assert.equal(d1.advance.status, 'Repaid');
+    assert.deepEqual([d1.settlement.releasedEarly.usdt, d1.settlement.operatorNet.usdt], ['1.00', '2.00']);
     assert.equal(d1.settlement.acceptedByCustomer, true);
-    assert.equal(d1.settlement.creditEarned, true);
+    assert.equal(d1.settlement.credited, true);
     assert.deepEqual(d1.creditChange, { beforeBps: 5000, afterBps: 5500 });
-    const firstFeatured = await get('/api/jobs/featured');
-    assert.equal(firstFeatured.status, 200);
-    assert.equal(firstFeatured.body.job.jobId, job1);
-    assert.deepEqual(firstFeatured.body.job.receipt, d1.receipt);
+    assert.deepEqual([d1.negotiation.releasableNow.askBlocker, d1.negotiation.releasableNow.limitedBy], [2, null]);
+    assert.equal(d1.negotiation.inEscrow.usdt, '0.00');
+    assert.equal(d1.negotiation.ifWalkAway, null);
+
+    const t1 = d1.negotiation.thread;
+    assert.deepEqual(
+      t1.map((t) => (t.type === 'move' ? t.label : t.kind)),
+      ['funded', 'Ask #1', 'Suggested 1.00', 'Accepted the suggestion', 'Released all', 'started', 'delivered', 'settled'],
+    );
+    const [ask1, dec1, ask2, rel2] = t1.filter((t) => t.type === 'move');
+    assert.deepEqual([ask1.role, ask1.actor.address, ask1.actor.agentId, ask1.askNo, ask1.amount.usdt, ask1.cap.usdt, ask1.rateBps, ask1.outcome], ['operator', operator, 'alice.ai', 1, '1.50', '1.50', 5000, 'declined']);
+    assert.deepEqual([ask1.note.status, ask1.note.text, ask1.note.canonical], ['verified', 'I need to buy one dataset before I can start.', true]);
+    assert.deepEqual([dec1.role, dec1.actor.agentId, dec1.asked.usdt, dec1.suggested.usdt, dec1.cap, dec1.rateBps], ['customer', 'carol.ai', '1.50', '1.00', null, null]);
+    assert.deepEqual([dec1.note.status, dec1.note.text], ['verified', 'I can release 1.00 now.']);
+    assert.deepEqual([ask2.acceptsSuggestion, ask2.outcome, ask2.amount.usdt], [true, 'released', '1.00']);
+    assert.deepEqual([ask2.note.status, ask2.note.mismatches], ['mismatch', ['amountUSDT']]);
+    assert.deepEqual([rel2.part, rel2.amount.usdt, rel2.asked.usdt, rel2.cap.usdt, rel2.rateBps, rel2.note.status], [false, '1.00', '1.00', '1.50', 5000, 'none']);
+    assert.equal(rel2.txUrl, `https://explorer.example/tx/${d1.advance.releasedTx}`);
+    ok('thread: every move with its party, amounts, the cap it carried and its note checked against the event; system lines in place');
+
+    // Two-step receipt: the release, then the settlement; what left JobVault adds up to the price.
+    assert.equal(d1.receipt.kind, 'settlement');
+    assert.equal(d1.receipt.tx, settle1.transactionHash);
+    assert.deepEqual(
+      d1.receipt.steps.map((s) => [s.kind, s.transfers.map((t) => [t.fromLabel, t.toLabel, t.amount.usdt])]),
+      [['release', [['JobVault', 'Operator', '1.00']]], ['settlement', [['JobVault', 'Operator', '2.00']]]],
+    );
+    assert.equal(d1.receipt.addsUpToPrice, true);
     assert.deepEqual(
       d1.timeline.map((e) => e.event),
-      ['JobCreated', 'JobIdentityBound', 'JobFunded', 'AdvanceIssued', 'WorkStarted', 'ExpenseRecorded', 'DeliverySubmitted',
-        'AdvanceRepaid', 'CreditRepaymentRecorded', 'RateChanged', 'JobSettled', 'SettlementRecorded'].filter((n) => n !== 'RateChanged'),
+      ['JobCreated', 'JobIdentityBound', 'JobFunded', 'AdvanceRequested', 'AdvanceDeclined', 'AdvanceRequested', 'AdvanceReleased', 'WorkStarted', 'ExpenseRecorded',
+        'DeliverySubmitted', 'AdvanceSettled', 'CreditRepaymentRecorded', 'JobSettled', 'SettlementRecorded'], // RateChanged is keyed by Agent ID, not job
     );
-    assert.equal(d1.receipt.kind, 'settlement');
-    assert.equal(d1.receipt.tx, settle.transactionHash);
-    assert.equal(d1.receipt.txUrl, `https://explorer.example/tx/${settle.transactionHash}`);
+    const op1 = d1.records.operator;
     assert.deepEqual(
-      d1.receipt.transfers.map((t) => [t.fromLabel, t.toLabel, t.amount.usdt]),
-      [['JobVault', 'FloatPool', '1.53'], ['JobVault', 'Operator', '1.47']],
+      [op1.rateBps, op1.limit.usdt, op1.headroom.usdt, op1.outstanding.usdt, op1.lostPrincipal.usdt, op1.creditedSettlements, op1.creditedFromCustomers, op1.settledWithRelease, op1.settledJobs, op1.writeOffs, op1.penalties],
+      [5500, '2.30', '2.30', '0.00', '0.00', 1, 1, 1, 1, 0, 0],
     );
-    assert.equal(d1.receipt.poolPaidFirst, true);
-    ok('job detail: timeline in order, settlement receipt shows the pool paid before the operator');
+    assert.equal(op1.agentIdHash, keccak256(toBytes('alice')));
+    const cu1 = d1.records.customer;
+    assert.deepEqual(
+      [cu1.jobsFundedOrPosted, cu1.accepted, cu1.finalized, cu1.disputed, cu1.declines, cu1.releasesGranted, cu1.releasedTotal.usdt, cu1.creditsGranted, cu1.writeOffs, cu1.lostPrincipal.usdt],
+      [1, 1, 0, 0, 1, 1, '1.00', 1, 0, '0.00'],
+    );
+    ok("both records: the operator's Agent ID record and the customer's side, after a credited settlement");
 
-    const d2 = (await get(`/api/jobs/${job2}`)).body;
-    assert.equal(d2.status, 'Refunded');
+    // ── job X (frank) holds a release while job 2 is written off; then job X settles ──
+    const { id: jobX } = await fundedJob(2, operator, frank, '3');
+    await ask(jobX, '1');
+    await release(jobX, 1, '1', ZERO_HASH, frank);
+
+    // ── job 2: a replaced ask, a cash counter, then the operator walks away ──
+    const { id: job2 } = await fundedJob(3, operator, customer, '3');
+    let d2 = await job(job2);
+    // 55% of 3.00 is 1.65, but 1.00 of the 2.30 limit is out on job X: headroom binds.
+    assert.deepEqual([d2.negotiation.releasableNow.cap.usdt, d2.negotiation.releasableNow.limitedBy], ['1.30', 'headroom']);
+    await ask(job2, '1.3');
+    await ask(job2, '1.25'); // replaces ask #1, whose number goes stale
+    await assert.rejects(release(job2, 1, '1.25'));
+    await release(job2, 2, '1.2'); // part of the ask, paid now
+    d2 = await job(job2);
+    assert.equal(d2.advance.status, 'Released');
+    await write(vault, 'refund', [job2], operator);
+    d2 = await job(job2);
     assert.equal(d2.advance.status, 'WrittenOff');
+    assert.deepEqual([d2.refund.customerAmount.usdt, d2.refund.writtenOff.usdt, d2.refund.penalty], ['1.80', '1.20', true]);
+    assert.deepEqual(
+      d2.negotiation.thread.map((t) => (t.type === 'move' ? t.label : t.kind)),
+      ['funded', 'Replaced', 'Ask #2', 'Released part', 'refunded', 'writtenOff'],
+    );
+    const rel22 = d2.negotiation.thread.find((t) => t.kind === 'release');
+    assert.deepEqual([rel22.part, rel22.asked.usdt, rel22.amount.usdt], [true, '1.25', '1.20']);
+    assert.deepEqual(
+      d2.receipt.steps.map((s) => [s.kind, s.transfers.map((t) => [t.fromLabel, t.toLabel, t.amount.usdt])]),
+      [['release', [['JobVault', 'Operator', '1.20']]], ['refund', [['JobVault', 'Customer', '1.80']]]],
+    );
+    assert.equal(d2.receipt.addsUpToPrice, true);
     assert.equal(d2.creditChange, null);
-    assert.equal(d2.receipt.kind, 'refund');
-    assert.equal(d2.receipt.tx, refund.transactionHash);
-    assert.deepEqual(d2.receipt.transfers.map((t) => [t.fromLabel, t.toLabel, t.amount.usdt]), [['JobVault', 'Customer', '3.00']]);
-    assert.equal((await get(`/api/jobs/0x${'11'.repeat(32)}`)).status, 404);
-    assert.equal((await get('/api/jobs/nonsense')).status, 400);
-    ok('refunded job: customer repaid in full, advance written off');
+    ok('replaced ask, cash counter and walk-away: the customer gets back what is left in escrow, the release is written off');
 
-    const credit = (await get(`/api/credit/${operator}`)).body;
-    assert.equal(credit.hasAgentId, true);
-    assert.equal(credit.agentId, 'alice.ai');
-    assert.equal(credit.rateBps, 4000); // 50 + 5 − 15
-    assert.equal(credit.creditedRepayments, 1);
-    assert.equal(credit.writeOffs, 1);
-    assert.equal(credit.lostPrincipal.usdt, '1.65');
-    assert.equal(credit.limit.usdt, '2.30');
-    assert.deepEqual(credit.rateHistory.map((h) => h.rateBps), [5000, 5500, 4000]);
-    assert.equal(credit.rateHistory[1].jobId, job1);
-    assert.equal(credit.rateHistory[2].jobId, job2);
-    assert.equal(credit.jobsAsOperator.length, 2);
-    const custCredit = (await get(`/api/credit/${customer}`)).body;
-    assert.equal(custCredit.advanceEligibleAsCustomer, true);
-    assert.equal(custCredit.writeOffsAsCustomer, 1);
-    assert.equal(custCredit.jobsAsCustomer.length, 2);
-    assert.equal((await get(`/api/credit/${stranger}`)).body.hasAgentId, false);
-    assert.equal((await get('/api/credit/alice.ai')).status, 400);
-    ok('credit: rate, limit, losses and the rate history with the job behind each change');
+    await write(vault, 'startWork', [jobX], operator);
+    await write(vault, 'submitDelivery', [jobX, `0x${'ce'.repeat(32)}`], operator);
+    await write(vault, 'acceptDelivery', [jobX], frank);
+    await sync();
+    const featured = (await get('/api/jobs/featured')).body.job;
+    assert.equal(featured.jobId, jobX);
+    assert.equal(featured.advance.rateBps, 5500); // the rate when frank released
+    assert.deepEqual(featured.creditChange, { beforeBps: 4000, afterBps: 4500 }); // the penalty came in between
+    ok('featured receipt: the latest credited settlement, with the rate change measured at acceptance');
 
-    // alice: 40% rate, 2.30 limit, 1.65 lost for good, nothing out: 0.65 headroom.
-    const quote = (await get(`/api/quote?operator=${operator}&customer=${customer}&price=3`)).body;
-    assert.equal(quote.blocked, null);
-    assert.equal(quote.steps.rate.usdt, '1.20');
-    assert.equal(quote.limitedBy, 'headroom');
-    assert.equal(quote.principal.usdt, '0.65');
-    assert.equal(quote.fee.exact, '0.013');
-    assert.equal(quote.atSettlement.operatorNet.exact, '2.337');
-    assert.equal((await get(`/api/quote?operator=${stranger}&price=3`)).body.blocked.code, 'no_agent_id');
-    assert.equal((await get(`/api/quote?operator=${operator}&customer=${operator}&price=3`)).body.blocked.code, 'same_agent_id');
-    assert.equal((await get(`/api/quote?operator=${operator}&price=9`)).body.blocked.code, 'price_out_of_range');
-    assert.equal((await get(`/api/quote?operator=${operator}&price=abc`)).status, 400);
-    ok('quote: the advance a new job would draw, the rule that sets it, and why there would be none');
+    // ── job 3: a plain decline, then an ask that lapses at delivery; settles with no release ──
+    const { id: job3 } = await fundedJob(4, operator, customer, '2');
+    const notNote = toBytes('just some words');
+    const oversized = noteFile({ jobId: job3, move: 'ask', askNo: 2, amountUSDT: '0.40', text: 'x'.repeat(MAX_NOTE_BYTES) });
+    assert.ok(oversized.length > MAX_NOTE_BYTES);
+    await ask(job3, '0.5', keccak256(notNote));
+    await decline(job3, 1, '0');
+    let d3 = await job(job3);
+    assert.equal(d3.advance.status, 'Declined');
+    assert.equal(d3.negotiation.thread.find((t) => t.kind === 'decline').label, 'Declined');
+    await ask(job3, '0.4', keccak256(oversized));
+    const big = await publish(oversized);
+    assert.equal(big.status, 413);
+    assert.equal(big.body.error, 'too_large');
+    const junkNote = await publish(notNote);
+    assert.equal(junkNote.status, 422);
+    assert.equal(junkNote.body.error, 'not_a_note');
+    assert.equal((await fetch(`${BASE}/api/documents/${keccak256(oversized)}`)).status, 404);
+    ok('notes: an anchored note over 4096 bytes and an anchored file that is not a note are both refused');
 
-    const p = (await get('/api/pool')).body;
-    assert.equal(p.safe.address, admin);
-    assert.equal(p.safe.sameAdminOnBoth, true);
-    assert.equal(p.floatPool.caps.maxAdvance.usdt, '2.00');
-    assert.equal(p.floatPool.hardCeilings.maxTotalExposure.usdt, '100.00');
-    assert.equal(p.floatPool.lifetimeWrittenOff.usdt, '1.65');
-    assert.equal(p.floatPool.outstanding.usdt, '0.00');
-    assert.equal(p.jobVault.jobPrice.max.usdt, '5.00');
-    assert.deepEqual(
-      [p.floatPool.perId.starterLimit.usdt, p.floatPool.perId.limitStep.usdt, p.floatPool.perId.maxLimit.usdt],
-      ['1.80', '0.50', '10.00'],
-    );
-    assert.deepEqual(
-      [p.floatPool.perId.minAdvance.usdt, p.floatPool.perId.minCreditPrincipal.usdt, p.floatPool.perId.pairCreditCap],
-      ['0.10', '1.00', 1],
-    );
-    const { startingRateBps, stepBps, penaltyBps, floorBps, capBps, feeBps } = p.floatPool.perId;
-    assert.deepEqual([startingRateBps, stepBps, penaltyBps, floorBps, capBps, feeBps], [5000, 500, 1500, 3000, 8500, 200]);
-    assert.equal(p.jobVault.paused, false);
-    assert.deepEqual(p.advanceEligibleCustomers.map((c) => [c.address, c.agentId]), [[customer, 'carol.ai']]);
-    ok('pool: caps, hard ceilings, credit rules, losses, admin and eligible customers');
+    await write(vault, 'startWork', [job3], operator);
+    await write(vault, 'submitDelivery', [job3, `0x${'cf'.repeat(32)}`], operator);
+    d3 = await job(job3);
+    assert.equal(d3.advance.status, 'Lapsed'); // delivery closed the asking window
+    assert.deepEqual(d3.negotiation.thread.filter((t) => t.kind === 'ask').map((t) => t.outcome), ['declined', 'lapsed']);
+    await write(vault, 'acceptDelivery', [job3], customer);
+    d3 = await job(job3);
+    assert.equal(d3.advance.status, 'NoRelease');
+    assert.deepEqual([d3.settlement.releasedEarly.usdt, d3.settlement.credited], ['0.00', false]);
+    ok('display status: Declined, then Lapsed when delivery closes an open ask, then NoRelease');
 
-    // The history replays the pool's events; its last point must agree with what the contract reports now.
-    const history = (await get('/api/pool/history')).body;
-    const count = (name) => history.points.filter((point) => point.event === name).length;
-    assert.ok(count('Deposited') >= 1);
-    assert.equal(count('AdvanceIssued'), 2);
-    assert.equal(count('AdvanceRepaid'), 1);
-    assert.equal(count('AdvanceWrittenOff'), 1);
-    assert.ok(history.points.every((point, i, all) => i === 0 || point.block >= all[i - 1].block));
-    const writeOff = history.points.find((point) => point.event === 'AdvanceWrittenOff');
-    assert.equal(writeOff.jobId, job2);
-    assert.equal(writeOff.amount.usdt, '1.65');
-    const latest = history.points.at(-1);
-    assert.equal(latest.outstanding.usdt, p.floatPool.outstanding.usdt);
-    assert.equal(latest.writtenOff.usdt, p.floatPool.lifetimeWrittenOff.usdt);
-    assert.equal(latest.capital.usdt, p.floatPool.capital.usdt);
-    ok('pool history: every money event in order, ending on the totals the contract reports');
-
-    const gate = (await get('/api/gate')).body;
-    assert.equal(gate.chainId, 31337);
-    assert.equal(gate.count, 2);
-    assert.deepEqual(gate.holders.map((h) => h.address).sort(), [operator, customer].sort());
-    assert.equal(gate.sendersWithoutAgentId, 1); // the admin's own configuration calls
-    assert.equal(gate.reached, false);
-    assert.ok(!gate.holders.some((h) => h.address === stranger));
-    assert.equal(gate.holderLookupUnavailable, 0);
-    ok('gate: counts the two Agent ID holders, not the admin and not the failed non-holder');
-
-    // Each holder carries its first counted transaction, so the count can be checked on the
-    // explorer alone: From is the holder, To is the contract named, in the block given.
-    assert.deepEqual(gate.holders.map((h) => h.address), [operator, customer]); // in order of first call
-    assert.deepEqual(gate.holders.map((h) => h.firstTx), [operatorFirst.transactionHash, customerFirst.transactionHash]);
-    assert.deepEqual(gate.holders.map((h) => h.transactions), [8, 3]);
-    for (const h of gate.holders) {
-      const tx = await pub.getTransaction({ hash: h.firstTx });
-      assert.equal(getAddress(tx.from), h.address);
-      assert.equal(h.firstTxContract, 'JobVault');
-      assert.equal(getAddress(tx.to), vault.address);
-      assert.equal(Number(tx.blockNumber), h.firstBlock);
-      assert.equal(h.firstTxUrl, `https://explorer.example/tx/${h.firstTx}`);
-      assert.ok(h.agentIdCheckedAt);
-    }
-    assert.match(gate.method, /From of the outer transaction/);
-    ok('gate: each holder carries its first transaction, block and explorer link, matching the chain');
-
-    // The registry is down and nothing was read before for two senders: the admin (no Agent ID)
-    // and the customer (a holder). Neither is called a sender without an Agent ID; both are
-    // reported apart, nothing is stored for them, and the next count asks the registry again.
-    const unread = [admin.toLowerCase(), customer.toLowerCase()];
-    built.db.run('DELETE FROM holders WHERE address IN (?, ?)', ...unread);
-    await write(registry, 'setBroken', [true], admin);
-    const down = (await get('/api/gate')).body;
-    assert.deepEqual(down.holders.map((h) => h.address), [operator]); // read before, so still known
-    assert.equal(down.count, 1);
-    assert.equal(down.sendersWithoutAgentId, 0);
-    assert.equal(down.holderLookupUnavailable, 2);
-    assert.equal(built.db.get('SELECT COUNT(*) AS n FROM holders WHERE address IN (?, ?)', ...unread).n, 0);
-    await write(registry, 'setBroken', [false], admin);
-    const back = (await get('/api/gate')).body;
-    assert.equal(back.count, 2);
-    assert.equal(back.sendersWithoutAgentId, 1);
-    assert.equal(back.holderLookupUnavailable, 0);
-    ok('gate: an Agent ID lookup that fails with no earlier answer is reported apart, never as "without Agent ID", and retried');
-
-    // ── the skill lists jobs through the API when config.apiUrl is set ──
-    const apiConfig = join(dir, 'config-api.json');
-    writeFileSync(apiConfig, JSON.stringify({ ...fileConfig, apiUrl: BASE }));
-    const viaApi = (...args) => skillCli(apiConfig, args);
-    const listed = await viaApi('jobs', '--mine', operator);
-    assert.equal(listed.source, 'api');
-    assert.equal(listed.total, 2);
-    assert.deepEqual(listed.jobs.map((j) => j.status), ['Refunded', 'Accepted']);
-    assert.equal((await viaApi('jobs', '--open')).total, 0);
-    assert.equal((await viaApi('jobs', '--customer', customer, '--status', 'accepted')).total, 1);
-    assert.equal((await viaApi('jobs', '--operator', customer)).total, 0);
-    ok('skill CLI: jobs come from the API when apiUrl is configured');
-
-    // A new operator draws two advances at 50%. Its second job is written off before the first
-    // settles, so the first settlement takes the rate from 35% to 40%, even though it drew at 50%.
-    await write(registry, 'setHandle', [stranger, 'bob'], admin);
-    async function fundedAdvance(seq, budget) {
-      const id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'deriveJobId', args: [stranger, salt(seq)] });
-      await write(vault, 'createJob', [salt(seq), customer, stranger, u('2'), u(budget), terms, deadline], stranger);
-      await write(usdt, 'approve', [vault.address, u('2')], customer);
-      await write(vault, 'fund', [id], customer);
-      await write(pool, 'requestAdvance', [id], stranger);
-      return id;
-    }
-    async function accept(id) {
-      await write(vault, 'startWork', [id], stranger);
-      await write(vault, 'submitDelivery', [id, terms], stranger);
-      await write(vault, 'acceptDelivery', [id], customer);
-    }
-    const concurrent = await fundedAdvance(3, '1');
-    const lost = await fundedAdvance(4, '0.5');
-    await write(vault, 'refund', [lost], stranger);
-    await accept(concurrent);
-    const repeat = await fundedAdvance(5, '1');
-    await accept(repeat);
-    await built.indexer.sync();
-    const latestCredited = (await get('/api/jobs/featured')).body.job;
-    assert.equal(latestCredited.jobId, concurrent);
-    assert.equal(latestCredited.advance.rateBps, 5000);
-    assert.deepEqual(latestCredited.creditChange, { beforeBps: 3500, afterBps: 4000 });
-    const lastRepaid = (await get(`/api/jobs/${repeat}`)).body;
-    assert.equal(lastRepaid.settlement.creditEarned, false);
-    assert.equal(lastRepaid.creditChange, null);
-    ok('featured receipt prefers a credited settlement and shows the rate change at acceptance');
+    // ── job 4: an ask lapses at the deadline; a decline still works after it ──
+    const { id: job4 } = await fundedJob(5, operator, customer, '2', '2', await deadlineIn(3600 + 60));
+    await ask(job4, '0.3');
+    assert.equal((await job(job4)).advance.status, 'Asked');
+    await skip(3700);
+    let d4 = await job(job4);
+    assert.equal(d4.advance.status, 'Lapsed');
+    assert.deepEqual([d4.negotiation.releasableNow.askBlocker, d4.negotiation.releasableNow.releaseBlocker], [3, 3]);
+    assert.equal(d4.negotiation.thread.find((t) => t.kind === 'ask').label, 'Lapsed');
+    assert.deepEqual((await get('/api/jobs?advance=lapsed')).body.jobs.map((j) => j.jobId), [job4]);
+    await assert.rejects(release(job4, 1, '0.3'));
+    await decline(job4, 1, '0');
+    assert.equal((await job(job4)).advance.status, 'Declined');
+    await write(vault, 'refund', [job4], customer); // undelivered after the deadline: the customer takes the escrow back
+    d4 = await job(job4);
+    assert.equal(d4.advance.status, 'NoRelease');
+    assert.deepEqual([d4.refund.customerAmount.usdt, d4.refund.writtenOff.usdt], ['2.00', '0.00']);
+    ok('display status: Lapsed at the deadline (release refused), a decline still works, then NoRelease');
 
     // ── posted jobs: the customer posts and escrows in one step, another holder claims ──
-    await write(registry, 'setHandle', [claimer, 'erin'], admin);
-    const postedIdOf = (seq) => pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'derivePostedJobId', args: [customer, salt(seq)] });
-    await write(usdt, 'mint', [customer, u('5')], admin);
-    const claimed = await postedIdOf(20);
+    const claimed = await postedIdOf(customer, salt(20));
     await write(usdt, 'approve', [vault.address, u('3')], customer);
-    await write(vault, 'postJob', [salt(20), u('3'), u('1'), terms, deadline], customer);
-    const withdrawn = await postedIdOf(21);
+    await write(vault, 'postJob', [salt(20), u('3'), u('1'), terms, await deadlineIn(86400)], customer);
+    const withdrawn = await postedIdOf(customer, salt(21));
     await write(usdt, 'approve', [vault.address, u('2')], customer);
-    await write(vault, 'postJob', [salt(21), u('2'), u('2'), terms, deadline], customer);
-    await built.indexer.sync();
+    await write(vault, 'postJob', [salt(21), u('2'), u('2'), terms, await deadlineIn(86400)], customer);
+    await sync();
     const queue = (await get('/api/jobs?status=posted')).body;
     assert.equal(queue.total, 2);
     const waiting = queue.jobs.find((j) => j.jobId === claimed);
-    assert.equal(waiting.status, 'Posted');
-    assert.equal(waiting.posted, true);
-    assert.equal(waiting.operator, null);
-    assert.equal(waiting.customer.agentId, 'carol.ai');
-    assert.equal(waiting.claimable, true);
-    assert.equal(waiting.advanceEligibleCustomer, true);
-    assert.deepEqual([waiting.price.usdt, waiting.budget.usdt], ['3.00', '1.00']);
+    assert.deepEqual([waiting.status, waiting.posted, waiting.operator, waiting.customer.agentId, waiting.claimable], ['Posted', true, null, 'carol.ai', true]);
+    assert.deepEqual([waiting.price.usdt, waiting.budget.usdt, waiting.advance.status], ['3.00', '1.00', 'None']);
     assert.equal((await get('/api/jobs?status=open')).body.total, 2); // live work includes posted jobs
-    assert.equal((await get('/api/stats')).body.jobs.byStatus.Posted, 2);
+    assert.deepEqual([(await job(claimed)).negotiation.releasableNow.askBlocker, (await job(claimed)).negotiation.ifWalkAway], [2, null]);
 
     const claimTx = await write(vault, 'claimJob', [claimed, terms], claimer);
-    await write(pool, 'requestAdvance', [claimed], claimer);
+    let dp = await job(claimed);
+    // erin is new: 50% of 3.00 is 1.50, but the 1.00 budget binds.
+    assert.deepEqual([dp.negotiation.releasableNow.cap.usdt, dp.negotiation.releasableNow.limitedBy], ['1.00', 'budget']);
+    await ask(claimed, '1', ZERO_HASH, claimer);
+    await release(claimed, 1, '1');
     await write(vault, 'startWork', [claimed], claimer);
     await write(vault, 'submitDelivery', [claimed, terms], claimer);
     await write(vault, 'acceptDelivery', [claimed], customer);
     await write(vault, 'cancelPosted', [withdrawn], customer);
-    await built.indexer.sync();
-
-    const dp = (await get(`/api/jobs/${claimed}`)).body;
-    assert.equal(dp.status, 'Accepted');
-    assert.equal(dp.posted, true);
-    assert.equal(dp.operator.agentId, 'erin.ai');
-    assert.equal(dp.claimedTx, claimTx.transactionHash);
-    assert.deepEqual(dp.timeline.map((e) => e.event).slice(0, 5), ['JobPosted', 'JobClaimed', 'JobIdentityBound', 'JobFunded', 'AdvanceIssued']);
-    // erin is new: 50% of 3.00 is 1.50, the 1.00 budget binds. Pool gets 1.02 first, erin 1.98.
+    dp = await job(claimed);
+    assert.deepEqual([dp.status, dp.posted, dp.operator.agentId, dp.claimedTx, dp.advance.status], ['Accepted', true, 'erin.ai', claimTx.transactionHash, 'Settled']);
+    assert.deepEqual(dp.timeline.map((e) => e.event).slice(0, 5), ['JobPosted', 'JobClaimed', 'JobIdentityBound', 'JobFunded', 'AdvanceRequested']);
     assert.deepEqual(
-      dp.receipt.transfers.map((t) => [t.fromLabel, t.toLabel, t.amount.usdt]),
-      [['JobVault', 'FloatPool', '1.02'], ['JobVault', 'Operator', '1.98']],
+      dp.receipt.steps.map((s) => [s.kind, s.transfers.map((t) => [t.fromLabel, t.toLabel, t.amount.usdt])]),
+      [['release', [['JobVault', 'Operator', '1.00']]], ['settlement', [['JobVault', 'Operator', '2.00']]]],
     );
-    assert.equal(dp.receipt.poolPaidFirst, true);
     assert.deepEqual(dp.creditChange, { beforeBps: 5000, afterBps: 5500 });
-    const dw = (await get(`/api/jobs/${withdrawn}`)).body;
-    assert.equal(dw.status, 'Cancelled');
-    assert.equal(dw.operator, null);
+    assert.equal(dp.records.customer.creditsGranted, 2);
+    const dw = await job(withdrawn);
+    assert.deepEqual([dw.status, dw.operator, dw.advance.status], ['Cancelled', null, 'None']);
     assert.equal((await get('/api/jobs?status=posted')).body.total, 0);
-    const postedGate = (await get('/api/gate')).body;
-    assert.ok(postedGate.holders.some((h) => h.address === claimer));
-    ok('posted jobs: queue, claim by another holder, pool paid first, credit moves, withdrawal');
+    ok('posted jobs: queue, claim by another holder, release within the budget, credit moves, withdrawal');
 
     // ── field reports: the brief and the delivered work, published by the hash on chain ──
+    const apiConfig = join(dir, 'config-api.json');
+    writeFileSync(apiConfig, JSON.stringify({ ...fileConfig, apiUrl: BASE }));
+    const viaApi = (...args) => skillCli(apiConfig, args);
     const briefFile = join(dir, 'brief.json');
-    const made = await viaApi('terms', '--out', briefFile, '--title', 'Which jobs settled with the pool paid first?', '--deliverable', 'A table of settled jobs and the order of their USDT transfers',
-      '--criteria', 'every settled job listed|transfer order taken from the receipts', '--posted', '--customer', customer, '--price', '3', '--budget', '1');
+    const made = await viaApi('terms', '--out', briefFile, '--title', 'How did each settled job pay out?', '--deliverable', 'A table of settled jobs: released early and paid at settlement',
+      '--criteria', 'every settled job listed|amounts taken from the receipts', '--posted', '--customer', customer, '--price', '3', '--budget', '1');
     const briefHash = made.termsHash;
-    const reportBody = '# Settled jobs\n\nThree jobs settled. In each one the pool was paid first.\n\n| Job | Pool | Operator |\n|---|---|---|\n| 1 | 1.53 | 1.47 |\n';
+    const reportBody = '# Settled jobs\n\nTwo jobs settled. In each one the early release and the settlement add up to the price.\n\n| Job | Early | At settlement |\n|---|---|---|\n| 1 | 1.00 | 2.00 |\n';
     const reportFile = join(dir, 'report.md');
     writeFileSync(reportFile, reportBody);
     const reportHash = keccak256(toBytes(reportBody));
 
-    // Nothing is accepted before a job carries the hash, and nothing unrelated ever.
     const tooEarly = await viaApi('publish', '--file', briefFile);
     assert.equal(tooEarly.ok, false);
     assert.equal(tooEarly.error, 'not_on_chain');
-    const junk = await fetch(`${BASE}/api/documents`, { method: 'POST', body: 'hello' });
-    assert.equal(junk.status, 404);
-    const huge = await fetch(`${BASE}/api/documents`, { method: 'POST', body: new Uint8Array(300 * 1024) });
-    assert.equal(huge.status, 413);
+    assert.equal((await publish(toBytes('hello'))).status, 404);
+    assert.equal((await publish(new Uint8Array(300 * 1024))).status, 413);
 
-    await write(usdt, 'mint', [customer, u('3')], admin);
-    const reportJob = await postedIdOf(22);
+    const reportJob = await postedIdOf(customer, salt(22));
     await write(usdt, 'approve', [vault.address, u('3')], customer);
-    await write(vault, 'postJob', [salt(22), u('3'), u('1'), briefHash, deadline], customer);
+    await write(vault, 'postJob', [salt(22), u('3'), u('1'), briefHash, await deadlineIn(86400)], customer);
     const published = await viaApi('publish', '--file', briefFile);
     assert.equal(published.ok, true);
     assert.equal(published.kind, 'terms');
     assert.deepEqual(published.jobs, [reportJob]);
     assert.equal((await viaApi('publish', '--file', briefFile)).alreadyPublished, true);
-
-    // The served bytes are exactly the file, as inert text.
-    const served = await fetch(`${BASE}/api/documents/${briefHash}`);
-    assert.equal(served.headers.get('x-content-type-options'), 'nosniff');
-    assert.match(served.headers.get('content-security-policy'), /sandbox/);
-    assert.equal(keccak256(new Uint8Array(await served.arrayBuffer())), briefHash);
+    const servedBrief = await fetch(`${BASE}/api/documents/${briefHash}`);
+    assert.equal(servedBrief.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(keccak256(new Uint8Array(await servedBrief.arrayBuffer())), briefHash);
     assert.equal((await get(`/api/documents/0x${'12'.repeat(32)}`)).status, 404);
 
-    // An operator reads the brief from the board, checked against the chain, and claims with it.
     const board = (await get('/api/jobs?status=posted')).body.jobs;
-    assert.equal(board.find((j) => j.jobId === reportJob).title, 'Which jobs settled with the pool paid first?');
+    assert.equal(board.find((j) => j.jobId === reportJob).title, 'How did each settled job pay out?');
     const fetchedBrief = join(dir, 'fetched-brief.json');
     const brief = await viaApi('brief', '--job', reportJob, '--out', fetchedBrief);
     assert.equal(brief.ok, true);
     assert.equal(brief.hashChecked, true);
-    assert.equal(brief.terms.title, 'Which jobs settled with the pool paid first?');
     assert.equal(readFileSync(fetchedBrief, 'utf8'), readFileSync(briefFile, 'utf8'));
-    const claimData = await viaApi('calldata', 'claimJob', '--job', reportJob, '--terms-file', fetchedBrief, '--from', claimer);
-    assert.equal(claimData.simulation.ok, true);
     await write(vault, 'claimJob', [reportJob, briefHash], claimer);
     await write(vault, 'startWork', [reportJob], claimer);
     assert.equal((await viaApi('report', '--job', reportJob)).error, 'not_delivered');
     await write(vault, 'submitDelivery', [reportJob, reportHash], claimer);
     assert.equal((await viaApi('report', '--job', reportJob)).error, 'not_published');
-    const delivered = await viaApi('publish', '--file', reportFile);
-    assert.equal(delivered.kind, 'delivery');
+    assert.equal((await viaApi('publish', '--file', reportFile)).kind, 'delivery');
     const fetchedReport = join(dir, 'fetched-report.md');
     const report = await viaApi('report', '--job', reportJob, '--out', fetchedReport);
     assert.equal(report.hashChecked, true);
     assert.equal(readFileSync(fetchedReport, 'utf8'), reportBody);
     await write(vault, 'acceptDelivery', [reportJob], customer);
-    await built.indexer.sync();
-
-    const rd = (await get(`/api/jobs/${reportJob}`)).body;
-    assert.equal(rd.documents.brief.title, 'Which jobs settled with the pool paid first?');
-    assert.deepEqual(rd.documents.brief.acceptanceCriteria, ['every settled job listed', 'transfer order taken from the receipts']);
-    assert.equal(rd.documents.terms.hash, briefHash);
-    assert.equal(rd.documents.delivery.hash, reportHash);
+    const rd = await job(reportJob);
+    assert.deepEqual(rd.documents.brief.acceptanceCriteria, ['every settled job listed', 'amounts taken from the receipts']);
+    assert.deepEqual([rd.documents.terms.hash, rd.documents.delivery.hash], [briefHash, reportHash]);
     const reports = (await get('/api/reports')).body;
     assert.equal(reports.total, 1);
-    assert.equal(reports.reports[0].jobId, reportJob);
-    assert.equal(reports.reports[0].status, 'Accepted');
-    assert.equal(reports.reports[0].brief.title, 'Which jobs settled with the pool paid first?');
-    assert.equal(reports.reports[0].excerpt, 'Three jobs settled. In each one the pool was paid first.');
+    assert.deepEqual([reports.reports[0].jobId, reports.reports[0].status, reports.reports[0].brief.title], [reportJob, 'Accepted', 'How did each settled job pay out?']);
+    assert.equal(reports.reports[0].excerpt, 'Two jobs settled. In each one the early release and the settlement add up to the price.');
     ok('field reports: brief and report published only when a job carries their hash, served as checked bytes, listed with the job');
+
+    // ── the gate: who JobVault proved to be a holder, by its own calls ──
+    // A call through a contract: relay (a holder) sends to a forwarder (also given a handle),
+    // which claims a posted job. JobVault sees the forwarder; the outer To is the forwarder.
+    const fwdHash = await wallet.sendTransaction({ account: admin, data: FORWARDER_BYTECODE });
+    const forwarder = getAddress((await mined(fwdHash)).contractAddress);
+    await write(registry, 'setHandle', [forwarder, 'proxyco'], admin);
+    const viaProxy = await postedIdOf(customer, salt(23));
+    await write(usdt, 'approve', [vault.address, u('2')], customer);
+    await write(vault, 'postJob', [salt(23), u('2'), u('2'), terms, await deadlineIn(86400)], customer);
+    const proxied = await mined(
+      await wallet.sendTransaction({
+        account: relayer,
+        to: forwarder,
+        data: concat([vault.address, encodeFunctionData({ abi: vault.abi, functionName: 'claimJob', args: [viaProxy, terms] })]),
+      }),
+    );
+    assert.equal(getAddress(proxied.to), forwarder);
+    assert.equal((await job(viaProxy)).operator.address, forwarder);
+
+    // dora holds an Agent ID but only ever cancels a job made for her: nothing she calls checks it.
+    const doraJob = await jobIdOf(operator, salt(30));
+    await write(vault, 'createJob', [salt(30), dora, operator, u('2'), u('2'), terms, await deadlineIn(86400)], operator);
+    await write(vault, 'cancel', [doraJob], dora);
+
+    // grace funds before the window opens, then inside it only declines and accepts.
+    const { id: graceJob, funded: graceFunded } = await fundedJob(31, operator, grace, '2');
+    await skip(10);
+    const graceFundTs = Number((await pub.getBlock({ blockNumber: graceFunded.blockNumber })).timestamp);
+    await ask(graceJob, '0.3');
+    await decline(graceJob, 1, '0', ZERO_HASH, grace);
+    await write(vault, 'startWork', [graceJob], operator);
+    await write(vault, 'submitDelivery', [graceJob, `0x${'d0'.repeat(32)}`], operator);
+    await write(vault, 'acceptDelivery', [graceJob], grace);
+
+    // A wallet with no Agent ID tries and fails: it must not be counted anywhere.
+    await assert.rejects(write(vault, 'createJob', [salt(9), customer, stranger, u('3'), u('3'), terms, await deadlineIn(86400)], stranger));
+    await sync();
+
+    const gate = (await get('/api/gate')).body;
+    assert.equal(gate.chainId, 31337);
+    assert.deepEqual(gate.contracts, [vault.address]);
+    assert.deepEqual(gate.holders.map((h) => h.address), [operator, customer, frank, claimer, grace]); // in order of first qualifying call
+    assert.deepEqual(gate.holders.map((h) => h.qualifiedBy), ['JobCreated', 'JobFunded', 'JobFunded', 'JobClaimed', 'JobFunded']);
+    assert.deepEqual(gate.holders.map((h) => h.agentIdHash), ['alice', 'carol', 'frank', 'erin', 'grace'].map((h) => keccak256(toBytes(h))));
+    assert.deepEqual(gate.holders.slice(0, 2).map((h) => h.firstTx), [operatorFirst.transactionHash, customerFirst.transactionHash]);
+    assert.equal(gate.count, 5);
+    assert.equal(gate.reached, false);
+    for (const who of [admin, dora, relayer, forwarder, stranger]) assert.ok(!gate.holders.some((h) => h.address === who), `${who} must not count`);
+    assert.equal(gate.sendersNotCounted, 2); // the admin (holder 'safeco', admin calls only) and dora (cancel only)
+    assert.equal(gate.indirectCalls, 1);
+    for (const h of gate.holders) {
+      const tx = await pub.getTransaction({ hash: h.firstTx });
+      assert.equal(getAddress(tx.from), h.address);
+      assert.equal(getAddress(tx.to), vault.address);
+      assert.equal(h.firstTxContract, 'JobVault');
+      assert.equal(Number(tx.blockNumber), h.firstBlock);
+      assert.equal(h.firstTxUrl, `https://explorer.example/tx/${h.firstTx}`);
+    }
+    assert.match(gate.method, /Nothing is looked up now/);
+    ok('gate: counts the wallets JobVault checked as holders in their own direct calls; not admin-only, cancel-only, indirect or failed senders');
+
+    // Inside a window that opens after grace funded, she only declined and accepted: not counted.
+    const windowed = await createApi({ cfg: { ...cfg, windowStart: graceFundTs + 5 }, db: built.db, client: built.client, indexer: built.indexer, documents: built.documents }).gate();
+    assert.deepEqual(windowed.holders.map((h) => [h.address, h.qualifiedBy]), [[operator, 'AdvanceRequested']]);
+    assert.equal(windowed.sendersNotCounted, 1); // grace
+    ok('gate: a wallet that only declined and accepted inside the window is not counted');
+
+    // erin's Agent ID lapses after she qualified, and then the registry goes down: no change.
+    await write(registry, 'clear', [claimer], admin);
+    built.db.run('DELETE FROM holders');
+    const lapsed = (await get('/api/gate')).body;
+    assert.equal(lapsed.count, 5);
+    const erinRow = lapsed.holders.find((h) => h.address === claimer);
+    assert.deepEqual([erinRow.agentId, erinRow.agentIdHash], [null, keccak256(toBytes('erin'))]); // no handle now; the proof stands
+    await write(registry, 'setBroken', [true], admin);
+    built.db.run('DELETE FROM holders');
+    const down = (await get('/api/gate')).body;
+    assert.equal(down.count, 5);
+    assert.deepEqual(down.holders.map((h) => h.address), gate.holders.map((h) => h.address));
+    await write(registry, 'setBroken', [false], admin);
+    await write(registry, 'setHandle', [claimer, 'erin'], admin);
+    built.db.run('DELETE FROM holders');
+    ok('gate: an ID that lapses after qualifying still counts, and a registry outage changes nothing');
+
+    // ── stats, jobs, credit, quote and rules over the whole history ──
+    const stats = (await get('/api/stats')).body;
+    assert.equal(stats.jobs.total, 11);
+    assert.deepEqual(
+      [stats.jobs.byStatus.Accepted, stats.jobs.byStatus.Refunded, stats.jobs.byStatus.Cancelled, stats.jobs.byStatus.Funded, stats.jobs.byStatus.Posted],
+      [6, 2, 2, 1, 0],
+    );
+    assert.deepEqual(stats.jobs.byAdvanceStatus, { None: 4, Asked: 0, Declined: 0, Released: 0, Settled: 3, WrittenOff: 1, Lapsed: 0, NoRelease: 3 });
+    const a = stats.advances;
+    assert.deepEqual(
+      [a.jobsWithAsk, a.asks, a.declines, a.declinesWithSuggestion, a.releases, a.releasesInFull, a.settled, a.writtenOff, a.penalties],
+      [7, 10, 4, 1, 4, 3, 3, 1, 1],
+    );
+    assert.deepEqual([a.released.usdt, a.releasedThenSettled.usdt, a.principalWrittenOff.usdt, a.outstanding.usdt], ['4.20', '3.00', '1.20', '0.00']);
+    assert.equal(stats.settledVolume.usdt, '16.00');
+    assert.deepEqual([stats.vault.escrowed.usdt, stats.vault.outstanding.usdt, stats.vault.lifetimeWrittenOff.usdt, stats.vault.acceptingJobs], ['2.00', '0.00', '1.20', true]);
+    assert.equal(stats.holdersInteracted, 5);
+    ok('stats: jobs by status and by early-release status, asks, declines, releases, settled and written off, totals');
+
+    const jobs = (await get('/api/jobs')).body;
+    assert.equal(jobs.total, 11);
+    assert.equal(jobs.jobs[0].jobId, graceJob); // newest first
+    assert.deepEqual([jobs.jobs[0].operator.agentId, jobs.jobs[0].customer.agentId], ['alice.ai', 'grace.ai']);
+    assert.deepEqual((await get('/api/jobs?status=open')).body.jobs.map((j) => j.jobId), [viaProxy]);
+    assert.equal((await get('/api/jobs?status=accepted')).body.total, 6);
+    assert.equal((await get('/api/jobs?advance=settled')).body.total, 3);
+    assert.equal((await get(`/api/jobs?party=${frank}`)).body.total, 1);
+    assert.equal((await get(`/api/jobs?party=${stranger}`)).body.total, 0);
+    assert.equal((await get('/api/jobs?status=bogus')).status, 400);
+    assert.equal((await get('/api/jobs?advance=bogus')).status, 400);
+    assert.equal((await get('/api/jobs?party=carol.ai')).status, 400);
+    assert.equal((await get(`/api/jobs/0x${'11'.repeat(32)}`)).status, 404);
+    assert.equal((await get('/api/jobs/nonsense')).status, 400);
+    ok('jobs: listing, filters by status, early-release status and address; names refused');
+
+    const credit = (await get(`/api/credit/${operator}`)).body;
+    assert.deepEqual([credit.hasAgentId, credit.agentId, credit.agentIdHash], [true, 'alice.ai', keccak256(toBytes('alice'))]);
+    // Two credits (carol, frank) and one penalty: min(85%, 50% + 2 × 5%) − 15% = 45%.
+    assert.deepEqual(
+      [credit.rateBps, credit.limit.usdt, credit.headroom.usdt, credit.outstanding.usdt, credit.lostPrincipal.usdt],
+      [4500, '2.80', '1.60', '0.00', '1.20'],
+    );
+    assert.deepEqual([credit.creditedRepayments, credit.creditedFromCustomers, credit.repayments, credit.writeOffs, credit.penalties], [2, 2, 2, 1, 1]);
+    assert.deepEqual(credit.rateHistory.map((h) => [h.rateBps, h.jobId]), [[5000, null], [5500, job1], [4000, job2], [4500, jobX]]);
+    assert.match(credit.rateHistory[2].reason, /^write-off of 1 USDT or more/);
+    assert.deepEqual(credit.earlyReleases.map((r) => [r.jobId, r.amount.usdt, r.status]), [[job2, '1.20', 'WrittenOff'], [jobX, '1.00', 'Settled'], [job1, '1.00', 'Settled']]);
+    const custCredit = (await get(`/api/credit/${customer}`)).body;
+    const ac = custCredit.asCustomer;
+    assert.deepEqual(
+      [ac.jobsFundedOrPosted, ac.accepted, ac.refunded, ac.declines, ac.releasesGranted, ac.releasedTotal.usdt, ac.creditsGranted, ac.writeOffs, ac.lostPrincipal.usdt],
+      [8, 4, 2, 3, 3, '3.20', 2, 1, '1.20'],
+    );
+    assert.equal(custCredit.writeOffsAsCustomer, 1);
+    assert.equal((await get(`/api/credit/${stranger}`)).body.hasAgentId, false);
+    assert.equal((await get('/api/credit/alice.ai')).status, 400);
+    ok('credit: the Agent ID record, the customer side, rate history with the job behind each change, and early releases');
+
+    // alice: 45% rate, 1.60 headroom. On 3.00 the rate binds; on 5.00 the headroom does.
+    const quote = (await get(`/api/quote?operator=${operator}&customer=${customer}&price=3`)).body;
+    assert.deepEqual([quote.blocked, quote.limitedBy, quote.cap.usdt, quote.steps.rate.usdt, quote.steps.headroom.usdt], [null, 'rate', '1.35', '1.35', '1.60']);
+    assert.deepEqual([quote.ifWalkAway.customerRecovers.usdt, quote.ifWalkAway.keptByOperator.usdt, quote.ifReleasedInFull.atSettlement.usdt], ['1.65', '1.35', '1.65']);
+    const quote5 = (await get(`/api/quote?operator=${operator}&price=5`)).body;
+    assert.deepEqual([quote5.limitedBy, quote5.cap.usdt], ['headroom', '1.60']);
+    assert.equal((await get(`/api/quote?operator=${operator}&price=3&budget=0.05`)).body.blocked.code, 'too_small');
+    assert.equal((await get(`/api/quote?operator=${stranger}&price=3`)).body.blocked.code, 'no_agent_id');
+    assert.equal((await get(`/api/quote?operator=${operator}&customer=${operator}&price=3`)).body.blocked.code, 'same_agent_id');
+    assert.equal((await get(`/api/quote?operator=${operator}&price=9`)).body.blocked.code, 'price_out_of_range');
+    assert.equal((await get(`/api/quote?operator=${operator}&price=abc`)).status, 400);
+    ok('quote: the cap a new job would allow, the term that binds it, and why no ask would be possible');
+
+    const rules = (await get('/api/rules')).body;
+    assert.deepEqual([rules.jobVault.address, rules.jobVault.paused, rules.safe.address], [vault.address, false, admin]);
+    assert.deepEqual([rules.jobVault.jobPrice.min.usdt, rules.jobVault.jobPrice.max.usdt, rules.jobVault.jobPrice.hardCeiling.usdt], ['2.00', '5.00', '20.00']);
+    assert.deepEqual([rules.jobVault.escrowed.usdt, rules.jobVault.outstanding.usdt, rules.jobVault.lifetimeWrittenOff.usdt], ['2.00', '0.00', '1.20']);
+    const r = rules.perId;
+    assert.deepEqual([r.starterLimit.usdt, r.limitStep.usdt, r.maxLimit.usdt, r.minAdvance.usdt, r.minCreditPrincipal.usdt], ['1.80', '0.50', '10.00', '0.10', '1.00']);
+    assert.deepEqual([r.pairCreditCap, r.maxCreditsGranted, r.startingRateBps, r.stepBps, r.penaltyBps, r.floorBps, r.capBps], [1, 3, 5000, 500, 1500, 3000, 8500]);
+    assert.deepEqual([rules.negotiation.maxAsks, rules.negotiation.minReleaseBps, rules.negotiation.releasesPerJob], [3, 2500, 1]);
+    assert.deepEqual(rules.safe.powers.map((p) => p.function), ['setPaused', 'setMaxJobPayment', 'transferAdmin / acceptAdmin', 'resolveDispute', 'refund', 'cancel / cancelPosted']);
+    assert.equal(rules.fees, 'Floatline charges no protocol fee; each user pays BSC network gas.');
+    const moved = await fetch(`${BASE}/api/pool`, { redirect: 'manual' });
+    assert.equal(moved.status, 301);
+    assert.equal(new URL(moved.headers.get('location'), BASE).pathname, '/api/rules');
+    assert.equal((await get('/api/pool/history')).status, 404);
+    ok('rules: the limits JobVault enforces and the Safe powers; /api/pool answers 301 to /api/rules, /api/pool/history is gone');
+
+    // ── the skill lists jobs through the API when config.apiUrl is set ──
+    const listed = await viaApi('jobs', '--mine', operator);
+    assert.equal(listed.source, 'api');
+    assert.equal(listed.total, 7);
+    assert.equal(listed.jobs[0].jobId, graceJob);
+    assert.equal((await viaApi('jobs', '--open')).total, 1);
+    assert.equal((await viaApi('jobs', '--customer', customer, '--status', 'accepted')).total, 4);
+    assert.equal((await viaApi('jobs', '--operator', customer)).total, 0);
+    ok('skill CLI: jobs come from the API when apiUrl is configured');
 
     // ── before deployment: merchant works, API says so ──
     const bareConfig = join(dir, 'bare.json');
-    writeFileSync(bareConfig, JSON.stringify({ ...fileConfig, jobVault: '0x0000000000000000000000000000000000000000', floatPool: '0x0000000000000000000000000000000000000000' }));
+    writeFileSync(bareConfig, JSON.stringify({ ...fileConfig, jobVault: '0x0000000000000000000000000000000000000000' }));
     const bare = createApp(loadConfig({ configPath: bareConfig, dbPath: ':memory:', catalogPath: join(dir, 'catalog.json') }));
     const bareStats = await bare.app.request('/api/stats');
     assert.equal(bareStats.status, 503);
