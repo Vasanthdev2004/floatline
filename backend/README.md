@@ -93,10 +93,18 @@ file states its window, its source blocks and its method.
 | `agent-id-handle-lengths` | Distribution of handle lengths, counts only | log history |
 | `bsc-network-activity-7d` | Blocks, block time, sampled transactions and gas use per day | block headers |
 | `bsc-stablecoin-supply` | Supply of USDT, USDC, USD1 and U at one block | current state |
+| `agent-id-registrations-window` | Every Agent ID claim since the hackathon opened, per day and per hour, busiest hours, handle lengths, and the exact query to reproduce one day. 1.50 USDT | full log history |
 
 The two Agent ID datasets cover 7 full days only when built against a node with full log
 history (`DATASET_RPC_URL`). Against a public node they cover the few whole hours the node can
 prove, and their titles and notes say so. The files committed here were built that way.
+
+`npm run datasets:window` builds `agent-id-registrations-window` (scripts/build-window-dataset.mjs) and adds
+it to the catalog without touching the other entries. It is the one dataset priced above 1 USDT,
+because it is the one that takes real work: thousands of log queries over the whole window. It
+never writes a partial window: it refuses any node that does not serve logs at the window's first
+block, before and after reading. Run it with `DATASET_RPC_URL` set to a keyed node with full
+log history; public nodes are refused. `npm run datasets` keeps its entry when it rebuilds the rest.
 
 ## API for the website
 

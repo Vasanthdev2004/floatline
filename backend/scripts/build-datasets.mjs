@@ -15,7 +15,7 @@
 //
 // The datasets are aggregates only: no handles and no wallet addresses of holders.
 
-import { writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPublicClient, http, parseAbi, decodeAbiParameters, formatUnits } from 'viem';
@@ -307,6 +307,13 @@ async function main() {
     file: 'bsc-stablecoin-supply.json',
   });
 
+  // Keep entries this script does not build (the window dataset has its own script), as long as
+  // their files are still there.
+  const mine = new Set(['agent-id-claims', 'agent-id-handle-lengths', 'bsc-network-activity-7d', 'bsc-stablecoin-supply']);
+  const catalogPath = resolve(OUT, 'catalog.json');
+  if (existsSync(catalogPath)) {
+    for (const d of JSON.parse(readFileSync(catalogPath, 'utf8'))) if (!mine.has(d.id) && existsSync(resolve(OUT, d.file))) catalog.push(d);
+  }
   write('catalog.json', catalog);
   console.log(`wrote ${catalog.length} datasets to ${OUT}: ${catalog.map((c) => c.id).join(', ')}`);
 }
