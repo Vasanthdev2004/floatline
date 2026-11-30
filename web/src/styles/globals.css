@@ -76,7 +76,7 @@
   --color-line-strong: rgb(24 18 0 / 0.2);
   --color-ink: #15171a;
   --color-muted: #4c545e;
-  --color-faint: #68707b;
+  --color-faint: #646c77; /* 4.5:1 on the raised ground too */
   --color-danger: #b3363d;
   --color-good: #2f6f4e;
   --color-info: #355f96;
