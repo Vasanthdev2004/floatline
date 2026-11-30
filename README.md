@@ -81,6 +81,8 @@ docs/
   INTEGRATE.md          how another app reads an Agent ID's Floatline credit
   examples/             the TypeScript example from INTEGRATE.md and its local-chain check
   DEMO-SCRIPT.md        the walkthrough for the submission video
+  SUBMISSION.md         draft answers for the submission form, with a pre-submit checklist
+  RECRUITING.md         how a holder takes part, post drafts, the rules we recruit by
 PERMISSIONS.md          who controls what, and what nobody controls
 DISPUTE-POLICY.md       how a disputed delivery is decided
 PROVEN.md               the commands that were run, with exit codes and counts
