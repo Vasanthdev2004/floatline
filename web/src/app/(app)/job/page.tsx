@@ -3,8 +3,9 @@ import { PageShell } from "@/components/PageShell";
 import { JobView } from "@/components/JobView";
 
 export const metadata: Metadata = {
-  title: "Job: event timeline and settlement receipt",
-  description: "One Floatline job: its events in order and the USDT transfers of its settlement, pool first.",
+  title: "Job: early payment, receipt and timeline",
+  description:
+    "One Floatline job: the asks and answers on an early payment, both Agent ID records and the cap they allow, where the price went in at most two transactions, and every event behind it.",
 };
 
 export default function JobPage() {

@@ -1,27 +1,7 @@
 "use client";
 
-import { createContext, useContext, useEffect, useId, useState, type ReactNode } from "react";
-import {
-  BadgeCheck,
-  Ban,
-  Check,
-  ChevronDown,
-  CircleSlash,
-  FilePlus2,
-  HandCoins,
-  Hourglass,
-  LockKeyhole,
-  Minus,
-  PackageCheck,
-  Scale,
-  TriangleAlert,
-  Undo2,
-  UserCheck,
-  Vault,
-  Waves,
-  X,
-  type LucideIcon,
-} from "lucide-react";
+import { useEffect, useId, useState, type ReactNode } from "react";
+import { Ban, Check, Hourglass, Minus, Scale, TriangleAlert, Undo2, X, type LucideIcon } from "lucide-react";
 import { ActionButton, Chip, Copy, Ext, Hash, Money, PageHeader, Panel, StatusChip, Waiting } from "@/components/ds";
 import { Identicon } from "@/components/ds/identicon";
 import {
@@ -30,7 +10,6 @@ import {
   pct,
   readSubject,
   short,
-  sumAmounts,
   useApi,
   useDocument,
   useNow,
@@ -39,24 +18,27 @@ import {
   type Amount,
   type JobDetail,
   type Party as Who,
-  type Pool,
-  type Receipt as ReceiptData,
+  type Rules,
   type TimelineEvent,
 } from "@/lib/api";
 import { cn, jobPriceMorph } from "@/lib/utils";
 import { HashCheck } from "./DocText";
-import { advanceOn, deliverClock, duration } from "./WorkView";
+import { Negotiation } from "./Negotiation";
+import { isZero, shown } from "./negotiation/amounts";
 
-// One job, read from the API, set out as a receipt: the price and state, one sentence that says how
-// it ended (or what it waits for), a track of the steps it went through, the settlement receipt (the
-// USDT transfers of the ending transaction in on-chain order, pool first, drawn as a split bar, listed
-// and totalled, with a breakdown that explains each transfer), the event timeline grouped by
-// transaction, and a rail of the job's facts. Every figure links to the transaction or log behind it.
+// One job, read from the API: the price and state, one sentence that says how it ended (or what it
+// waits for), the Early payment panel (the job's steps, the escrow bar with the cap, both Agent ID
+// records, the asks and answers, the two-step receipt), the event timeline grouped by transaction,
+// and a rail of the job's facts. Every figure links to the transaction or log behind it.
 
 const BACK = { href: "/jobs/", label: "All jobs" };
 const inline = "text-ink underline decoration-line-strong underline-offset-4 transition-colors duration-150 hover:decoration-ink";
 // Statuses that can still change: these refresh every 15 seconds.
 const OPEN = new Set(["Posted", "Created", "Funded", "InProgress", "Delivered"]);
+// JobVault.REVIEW_PERIOD is a constant (3 days); used until /api/rules answers.
+const REVIEW_SECS = 3 * 86400;
+// Under this, the time left to deliver is short (the skill and the site warn under 12 hours).
+const SHORT_MS = 12 * 3600 * 1000;
 
 /* ------------------------------------------------------------------ small helpers */
 
@@ -78,13 +60,9 @@ const zero = (v: unknown) => {
 const words = (camel: string) => camel.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^(.)(.*)$/, (_, a: string, b: string) => a + b.toLowerCase());
 const nameOf = (p?: Who | null) => (p ? p.agentId || short(p.address) : "the other party");
 const unclaimed = (job: { status: string }) => (job.status === "Posted" ? "not claimed yet" : "never claimed");
-const wei = (a?: Amount | null) => {
-  try {
-    return a ? BigInt(a.wei) : 0n;
-  } catch {
-    return 0n;
-  }
-};
+
+/** An amount at two decimals, or exact when two decimals would round it (spec 19, A10). */
+const Amt = ({ a, tone }: { a: Amount | null | undefined; tone?: "ink" | "danger" | "muted" }) => (a ? <Money a={a} value={shown(a)} tone={tone} /> : null);
 
 /** A party's name with its identicon in front, set inline in a sentence. */
 function Name({ p }: { p?: Who | null }) {
@@ -97,46 +75,28 @@ function Name({ p }: { p?: Who | null }) {
   );
 }
 
-type Adv = { status: string; principal: Amount; fee: Amount; rateBps: number };
-const advOf = (job: JobDetail): Adv | null => ("principal" in job.advance ? (job.advance as Adv) : null);
-
-/**
- * The advance as a share of the price. The contract draws min(price × rate, headroom, max advance,
- * budget), so the advance is often below price × rate: then the share and the rate differ, and the
- * text says the rate was capped. Never "rate of the price" unless the advance is price × rate.
- */
-function shareText(principalWei: unknown, rateBps: unknown, price: Amount): string {
-  try {
-    const p = BigInt(principalWei as string);
-    const total = BigInt(price.wei);
-    const rate = BigInt(Number(rateBps));
-    if (total <= 0n) return "";
-    // the contract rounds price × rate down to the wei, so an advance a full wei below it was capped
-    const capped = (p + 1n) * 10000n <= total * rate;
-    return capped ? `${pct(Number((p * 10000n) / total))} of the price (rate ${pct(Number(rate))}, capped)` : `${pct(Number(rate))} of the price`;
-  } catch {
-    return "";
-  }
+/** "2d 4h", "5h 10m", "40m": a time still to run. */
+function duration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return d ? (h ? `${d}d ${h}h` : `${d}d`) : h ? (m ? `${h}h ${m}m` : `${h}h`) : `${Math.max(1, m)}m`;
 }
 
-/** The fee as a share of the advance: "2%". */
-function feeRate(adv: Adv): string {
-  try {
-    const p = BigInt(adv.principal.wei);
-    return p > 0n ? pct(Number((BigInt(adv.fee.wei) * 10000n) / p)) : "";
-  } catch {
-    return "";
-  }
-}
-
-/** "24 Nov, 11:14" (UTC): a short stamp for the track. */
-function stamp(iso?: string | null): string {
-  const p = whenParts(iso);
-  return p ? `${p.day.replace(/ \d{4}$/, "")}, ${p.time.replace(" UTC", "")}` : "";
+type Clock = { left: string; short: boolean; passed: boolean };
+/** Time left before the deadline. Null before the clock starts. */
+function deliverClock(deadline: string, now: number): Clock | null {
+  const due = Date.parse(deadline);
+  if (!now || !Number.isFinite(due)) return null;
+  const ms = due - now;
+  if (ms <= 0) return { left: "", short: true, passed: true };
+  return { left: duration(ms), short: ms < SHORT_MS, passed: false };
 }
 
 /** "2h 14m later": the time between two events, or "" when they share a second. */
-function later(from: string, to: string): string {
+function later(from: string | null, to: string | null): string {
+  if (!from || !to) return "";
   const s = Math.round((Date.parse(to) - Date.parse(from)) / 1000);
   if (!(s > 0)) return "";
   if (s < 60) return `${s}s later`;
@@ -162,16 +122,15 @@ function left(iso: string, now: number): string {
 
 /* ------------------------------------------------------------------ the job, read */
 
-// `pool` is null until /api/pool has answered (it is read only when a job needs it); `reviewOver`:
-// a delivery's review cutoff has passed, so the customer can no longer dispute it; `now` is the
-// page's clock, 0 before the first tick.
-type Ctx = { job: JobDetail; op: string; cust: string; ev: (name: string) => TimelineEvent | undefined; ruled: boolean; pool: Pool | null; reviewOver: boolean; now: number };
+// `reviewOver`: a delivery's review cutoff has passed, so the customer can no longer dispute it;
+// `now` is the page's clock, 0 before the first tick.
+type Ctx = { job: JobDetail; op: string; cust: string; ev: (name: string) => TimelineEvent | undefined; ruled: boolean; reviewOver: boolean; now: number };
 
 /** A posted job nobody claimed before its deadline: claimJob refuses it now, so it only waits to be withdrawn. */
 const unclaimedLate = (c: Ctx) => c.job.status === "Posted" && (c.job.claimable === false || !!deliverClock(c.job.deadline, c.now)?.passed);
 
 // Events that share a transaction are one step: a settlement or a refund is one transaction with several logs.
-type Step = { tx: string; txUrl: string; at: string; events: TimelineEvent[] };
+type Step = { tx: string; txUrl: string | null; at: string | null; events: TimelineEvent[] };
 function stepsOf(timeline: TimelineEvent[]): Step[] {
   const out: Step[] = [];
   for (const e of timeline) {
@@ -182,10 +141,10 @@ function stepsOf(timeline: TimelineEvent[]): Step[] {
   return out;
 }
 
-/** One event as a plain sentence, amounts at two decimals. `rich` puts each party's identicon by its name. */
+/** One event as a plain sentence. `rich` puts each party's identicon by its name. */
 function say(e: TimelineEvent, c: Ctx, rich = false): ReactNode {
   const a = e.args || {};
-  const M = (k: string) => <Money a={usdt(a[k])} />;
+  const M = (k: string) => <Amt a={usdt(a[k])} />;
   const who = { op: rich ? <Name p={c.job.operator} /> : c.op, cust: rich ? <Name p={c.job.customer} /> : c.cust };
   switch (e.event) {
     case "JobCreated":
@@ -212,14 +171,30 @@ function say(e: TimelineEvent, c: Ctx, rich = false): ReactNode {
           {who.cust} locked {M("amount")} in escrow
         </>
       );
-    case "AdvanceIssued": {
-      const share = shareText(a.principal, a.rateBps, c.job.price);
+    case "AdvanceRequested":
       return (
         <>
-          Pool advanced {M("principal")} to the operator{share ? `, ${share}` : ""}, fee {M("fee")}
+          {who.op} asked for {M("amount")} early, ask #{String(a.askNo)}: cap {M("cap")}, rate {pct(Number(a.rateBps))}
         </>
       );
-    }
+    case "AdvanceDeclined":
+      return zero(a.suggested) ? (
+        <>
+          {who.cust} declined ask #{String(a.askNo)}
+        </>
+      ) : (
+        <>
+          {who.cust} declined ask #{String(a.askNo)} and suggested {M("suggested")}
+        </>
+      );
+    case "AdvanceReleased":
+      return (
+        <>
+          {who.cust} released {M("amount")} early to {who.op}, on ask #{String(a.askNo)}
+        </>
+      );
+    case "AdvanceSettled":
+      return <>The {M("amount")} released early is settled: it no longer counts against {who.op}&apos;s limit</>;
     case "WorkStarted":
       return <>{who.op} started work</>;
     case "ExpenseRecorded":
@@ -233,48 +208,42 @@ function say(e: TimelineEvent, c: Ctx, rich = false): ReactNode {
     case "DeliveryDisputed":
       return <>{who.cust} disputed the delivery</>;
     case "DisputeResolved":
-      return a.refunded ? "The team's Safe ruled for a full refund" : "The team's Safe ruled to settle";
+      return a.refunded ? "The team's Safe ruled to refund the rest of the escrow" : "The team's Safe ruled to settle";
     case "JobRefunded":
       return (
         <>
           JobVault returned {M("customerAmount")} to {who.cust}
         </>
       );
-    case "BondSlashed":
-      return zero(a.amount) ? "No bond to draw on" : <>Bond slashed: {M("amount")}</>;
-    case "ReserveDrawn":
-      return <>The reserve covered {M("amount")} of the loss</>;
-    case "LossSocialized":
-      return <>Pool capital covered {M("amount")} of the loss</>;
-    case "AdvanceWrittenOff": {
-      const adv = advOf(c.job);
-      return <>Advance of {adv ? <Money a={adv.principal} /> : "the pool"} written off</>;
-    }
+    case "AdvanceWrittenOff":
+      return (
+        <>
+          The {M("amount")} released early was written off against {who.op}&apos;s Agent ID{a.penalty ? ", with a rate cut" : ""}
+        </>
+      );
     case "CustomerSideWriteOffRecorded":
       return (
         <>
-          Write-off of {M("principal")} also recorded against {who.cust}
-        </>
-      );
-    case "AdvanceRepaid":
-      return (
-        <>
-          The pool was repaid {M("principal")} plus a {M("fee")} fee
+          The write-off of {M("principal")} is also recorded on {who.cust}&apos;s side
         </>
       );
     case "CreditRepaymentRecorded":
-      return a.credited ? <>Repayment credited to {who.op}</> : "Repayment recorded without credit";
+      return a.credited ? <>The settlement is credited to {who.op}&apos;s Agent ID</> : "The settlement is recorded without credit";
     case "JobSettled":
-      return zero(a.advanceRepaid) ? (
-        <>JobVault paid {M("operatorNet")} to the operator</>
+      return zero(a.releasedEarly) ? (
+        <>
+          JobVault paid {M("operatorNet")} to {who.op}
+        </>
       ) : (
         <>
-          JobVault paid {M("advanceRepaid")} to the pool, then {M("operatorNet")} to the operator
+          JobVault paid {M("operatorNet")} to {who.op}, after {M("releasedEarly")} released early
         </>
       );
     case "SettlementRecorded":
       if (a.explicitCustomerAcceptance) return <>{who.cust} accepted the delivery</>;
       return c.ruled ? "Settled on the Safe's ruling" : <>{who.op} finalized after the review period</>;
+    case "RateChanged":
+      return <>The operator&apos;s rate is now {pct(Number(a.newRateBps))}</>;
     case "JobCancelled":
       return c.job.posted ? <>Withdrawn before anyone claimed it; JobVault returned the price to {who.cust}</> : "Job cancelled before funding";
     default:
@@ -290,7 +259,7 @@ function headline(st: Step, c: Ctx): ReactNode {
   if (created) {
     return (
       <>
-        <Name p={c.job.operator} /> posted a <Money a={usdt(created.args.customerPayment)} /> job for <Name p={c.job.customer} />
+        <Name p={c.job.operator} /> made a <Amt a={usdt(created.args.customerPayment)} /> job for <Name p={c.job.customer} />
       </>
     );
   }
@@ -303,21 +272,21 @@ function headline(st: Step, c: Ctx): ReactNode {
   }
   const settled = has("JobSettled");
   if (settled) {
-    return zero(settled.args.advanceRepaid) ? (
+    return zero(settled.args.releasedEarly) ? (
       <>
-        The job settled and <Name p={c.job.operator} /> was paid in full
+        The job settled and <Name p={c.job.operator} /> got the full price
       </>
     ) : (
       <>
-        The job settled: the pool was repaid first, then <Name p={c.job.operator} /> was paid
+        The job settled: <Name p={c.job.operator} /> got the rest of the price, after <Amt a={usdt(settled.args.releasedEarly)} /> released early
       </>
     );
   }
   if (has("JobRefunded")) {
-    const adv = advOf(c.job);
-    return has("AdvanceWrittenOff") && adv ? (
+    const off = has("AdvanceWrittenOff");
+    return off ? (
       <>
-        The job was refunded to <Name p={c.job.customer} />, and the pool wrote off its <Money a={adv.principal} tone="danger" /> advance
+        The job was refunded to <Name p={c.job.customer} />, and the <Amt a={usdt(off.args.amount)} tone="danger" /> released early was written off
       </>
     ) : (
       <>
@@ -331,11 +300,12 @@ function headline(st: Step, c: Ctx): ReactNode {
 // What an open job waits for next, from its status alone.
 function waitingFor(c: Ctx): string | null {
   const { status, disputed } = c.job;
-  const adv = c.job.advance.status !== "None";
+  const late = !!deliverClock(c.job.deadline, c.now)?.passed;
   if (status === "Posted") return unclaimedLate(c) ? `Waiting for ${c.cust} or the team's Safe to withdraw it` : "Waiting for an Agent ID holder to claim it";
   if (status === "Created") return `Waiting for ${c.cust} to fund the job`;
-  if (status === "Funded") return adv ? `Waiting for ${c.op} to start work` : `Waiting for ${c.op} to start work, with or without an advance`;
-  if (status === "InProgress") return `Waiting for ${c.op} to deliver`;
+  if ((status === "Funded" || status === "InProgress") && late) return `Delivery is closed: waiting for a refund to ${c.cust}`;
+  if (status === "Funded") return c.job.negotiation.status === "Asked" ? `Waiting for ${c.op} to start work and ${c.cust} to answer the ask` : `Waiting for ${c.op} to start work`;
+  if (status === "InProgress") return c.job.negotiation.status === "Asked" ? `Waiting for ${c.op} to deliver and ${c.cust} to answer the ask` : `Waiting for ${c.op} to deliver`;
   if (status === "Delivered") {
     if (disputed) return "Waiting for the team's Safe to settle or refund";
     return c.reviewOver ? `Waiting for ${c.op} to finalize or ${c.cust} to accept` : `Waiting for ${c.cust} to accept or dispute`;
@@ -346,8 +316,7 @@ function waitingFor(c: Ctx): string | null {
 /* ------------------------------------------------------------------ outcome */
 
 // The first thing to read: how the job ended, or what it waits for and who acts. One sentence in
-// lead type with a status mark in front. The pool's own money is the only figure in yellow; a loss
-// is said in red.
+// lead type with a status mark in front. A loss is said in the muted red.
 
 type OutcomeTone = "good" | "danger" | "ended" | "live";
 const OUTCOME_MARK: Record<OutcomeTone, string> = {
@@ -359,46 +328,44 @@ const OUTCOME_MARK: Record<OutcomeTone, string> = {
 
 function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string; body: ReactNode } {
   const { job } = c;
-  const adv = advOf(job);
+  const n = job.negotiation;
+  const released = !isZero(n.released);
   const op = <Name p={job.operator} />;
   const cust = <Name p={job.customer} />;
 
   if (job.status === "Accepted") {
-    const transfers = job.receipt?.transfers ?? [];
-    const toPool = transfers.find((t) => t.toLabel === "FloatPool")?.amount ?? job.settlement?.poolRepaid ?? null;
-    const toOp = transfers.find((t) => t.toLabel === "Operator")?.amount ?? job.settlement?.operatorNet ?? null;
+    const net = job.settlement?.operatorNet ?? null;
     return {
       tone: "good",
       icon: Check,
       lead: "Settled.",
-      body:
-        wei(toPool) > 0n ? (
-          <>
-            FloatPool was repaid <Money a={toPool} tone="accent" /> first, then {op} received <Money a={toOp} />.
-          </>
-        ) : (
-          <>
-            {op} received the full <Money a={toOp ?? job.price} /> from escrow. No advance was drawn.
-          </>
-        ),
+      body: released ? (
+        <>
+          {op} got <Amt a={n.released} /> early and <Amt a={net} /> at settlement: the full <Amt a={job.price} />.
+        </>
+      ) : (
+        <>
+          {op} got the full <Amt a={net ?? job.price} /> from escrow at settlement. Nothing was released early.
+        </>
+      ),
     };
   }
   if (job.status === "Refunded") {
-    const lost = job.advance.status === "WrittenOff" && adv;
+    const back = job.refund?.customerAmount ?? job.price;
     return {
-      tone: lost ? "danger" : "ended",
-      icon: lost ? TriangleAlert : Undo2,
+      tone: released ? "danger" : "ended",
+      icon: released ? TriangleAlert : Undo2,
       lead: "Refunded.",
-      body: (
+      body: released ? (
         <>
-          {cust} got the full <Money a={job.price} /> back.{" "}
-          {lost ? (
-            <span className="text-danger">
-              The pool wrote off its <Money a={adv.principal} tone="danger" /> advance.
-            </span>
-          ) : (
-            "No advance was drawn, so the pool lost nothing."
-          )}
+          {cust} got back <Amt a={back} />, what was still in escrow.{" "}
+          <span className="text-danger">
+            The <Amt a={n.released} tone="danger" /> released early is written off against {c.op}&apos;s Agent ID.
+          </span>
+        </>
+      ) : (
+        <>
+          {cust} got the full <Amt a={back} /> back. Nothing was released early.
         </>
       ),
     };
@@ -411,7 +378,7 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
         lead: "Withdrawn.",
         body: (
           <>
-            Nobody claimed it, and {cust} got the full <Money a={job.price} /> back from escrow.
+            Nobody claimed it, and {cust} got the full <Amt a={job.price} /> back from escrow.
           </>
         ),
       };
@@ -425,23 +392,19 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
       lead: "Unclaimed.",
       body: (
         <>
-          Nobody claimed it before its deadline, so it can no longer be claimed. {cust} or the team&apos;s Safe can withdraw it, and either way the full <Money a={job.price} /> goes
-          back to {cust}.
+          Nobody claimed it before its deadline, so it can no longer be claimed. {cust} or the team&apos;s Safe can withdraw it, and either way the full <Amt a={job.price} /> goes back to {cust}.
         </>
       ),
     };
   }
   if (job.status === "Posted") {
-    // the same rule as the work board: eligibility, budget and the pool's pause together
-    const advance = advanceOn(job, c.pool);
     return {
       tone: "live",
       icon: Hourglass,
       lead: "Open to claim.",
       body: (
         <>
-          {cust} posted it with <Money a={job.price} /> already in escrow. Any other Agent ID holder can claim it and do the work.
-          {advance ? ` ${advance.text}.` : ""}
+          {cust} posted it with <Amt a={job.price} /> already in escrow. Any other Agent ID holder can claim it and do the work.
         </>
       ),
     };
@@ -451,13 +414,18 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
       tone: "danger",
       icon: Scale,
       lead: "Disputed.",
-      body: <>{cust} disputed the delivery, so the team&apos;s Safe decides what happens next.</>,
+      body: <>{cust} disputed the delivery, so the team&apos;s Safe decides what happens to the rest of the escrow.</>,
     };
   }
-  const owed = adv ? (
+  const early = released ? (
     <>
       {" "}
-      The pool&apos;s <Money a={adv.principal} tone="accent" /> advance is repaid first when the job settles.
+      <Amt a={n.released} /> was released early; <Amt a={n.inEscrow} /> is still in escrow.
+    </>
+  ) : n.status === "Asked" ? (
+    <>
+      {" "}
+      {c.op} asked for <Amt a={n.openAsk} /> early, and {c.cust} decides.
     </>
   ) : null;
   if (job.status === "Delivered") {
@@ -468,32 +436,40 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
     ) : (
       <>{cust} accepts or disputes next.</>
     );
-    return { tone: "live", icon: Hourglass, lead: "Delivered.", body: <>{next}{owed}</> };
+    return { tone: "live", icon: Hourglass, lead: "Delivered.", body: <>{next}{early}</> };
   }
-  if (job.status === "InProgress") {
-    return { tone: "live", icon: Hourglass, lead: "In progress.", body: <>{op} delivers next.{owed}</> };
+  if ((job.status === "InProgress" || job.status === "Funded") && deliverClock(job.deadline, c.now)?.passed) {
+    return {
+      tone: "danger",
+      icon: TriangleAlert,
+      lead: "Past the deadline.",
+      body: (
+        <>
+          The work was not delivered in time, so it can no longer be delivered. {cust} can refund the <Amt a={n.inEscrow} /> still in escrow.{early}
+        </>
+      ),
+    };
   }
+  if (job.status === "InProgress") return { tone: "live", icon: Hourglass, lead: "In progress.", body: <>{op} delivers next.{early}</> };
   if (job.status === "Funded") {
-    return adv
-      ? { tone: "live", icon: Hourglass, lead: "Funded, advance out.", body: <>{op} starts work next.{owed}</> }
-      : {
-          tone: "live",
-          icon: Hourglass,
-          lead: "Funded.",
-          body: (
-            <>
-              <Money a={job.price} /> is in escrow. {op} starts work next, with or without an advance.
-            </>
-          ),
-        };
+    return {
+      tone: "live",
+      icon: Hourglass,
+      lead: "Funded.",
+      body: (
+        <>
+          <Amt a={job.price} /> is in escrow. {op} starts work next.{early}
+        </>
+      ),
+    };
   }
   return {
     tone: "live",
     icon: Hourglass,
-    lead: "Posted.",
+    lead: "Created.",
     body: (
       <>
-        {cust} funds it next: <Money a={job.price} /> goes into escrow in JobVault.
+        {cust} funds it next: <Amt a={job.price} /> goes into escrow in JobVault.
       </>
     ),
   };
@@ -511,172 +487,6 @@ function Outcome({ c }: { c: Ctx }) {
         <strong className="font-medium text-ink">{o.lead}</strong> {o.body}
       </span>
     </p>
-  );
-}
-
-/* ------------------------------------------------------------------ state track */
-
-// done: reached; won: the job settled (the green end of the track); now: the one current step of an
-// open job; next: not reached; skip: passed without happening; end: stopped here; lost: written off.
-type NodeState = "done" | "won" | "now" | "next" | "skip" | "end" | "lost";
-// `time`: the note is a timestamp (mono); otherwise it is a short phrase (sans)
-type TrackNode = { label: string; state: NodeState; note?: string; time?: boolean };
-const SR: Record<NodeState, string> = {
-  done: ", done",
-  won: ", done: the job settled",
-  now: ", current step",
-  next: ", not reached",
-  skip: ", skipped",
-  end: ", ended here",
-  lost: ", written off",
-};
-
-// Every step has its own mark, so the track reads without its labels.
-const STEP_ICON: Record<string, LucideIcon> = {
-  Posted: FilePlus2,
-  Claimed: UserCheck,
-  Funded: LockKeyhole,
-  Advanced: HandCoins,
-  Advance: HandCoins,
-  "No advance": Minus,
-  Delivered: PackageCheck,
-  Disputed: TriangleAlert,
-  Ruling: Scale,
-  Accepted: BadgeCheck,
-  "Ruled to settle": Scale,
-  Finalized: BadgeCheck,
-  Settled: Check,
-  Refunded: Undo2,
-  Cancelled: Ban,
-  Withdrawn: Undo2,
-  "Written off": CircleSlash,
-};
-
-const at = (label: string, state: NodeState, iso?: string | null): TrackNode => ({ label, state, note: stamp(iso), time: true });
-
-function trackOf(c: Ctx): TrackNode[] {
-  const { job, ev } = c;
-  const out: TrackNode[] = [at("Posted", "done", job.createdAt)];
-  if (job.status === "Cancelled") {
-    out.push(at(job.posted ? "Withdrawn" : "Cancelled", "end", job.endedAt ?? ev("JobCancelled")?.at));
-    return out;
-  }
-  // a posted job is in escrow from the start; its next step is a claim, not funding
-  const funded = job.posted ? ev("JobClaimed") : ev("JobFunded");
-  const fundLabel = job.posted ? "Claimed" : "Funded";
-  out.push(
-    funded ? at(fundLabel, "done", funded.at) : { label: fundLabel, state: "now", note: job.posted ? (unclaimedLate(c) ? "Claims closed" : "Any holder can claim") : "Customer to fund" },
-  );
-
-  const adv = ev("AdvanceIssued");
-  if (adv) out.push(at("Advanced", "done", adv.at));
-  else if (job.status === "Funded") out.push({ label: "Advance", state: "now", note: "Optional" });
-  else if (job.status === "Created" || job.status === "Posted") out.push({ label: "Advanced", state: "next" });
-  else out.push({ label: "No advance", state: "skip", note: "None drawn" });
-
-  const delivered = ev("DeliverySubmitted");
-  if (delivered) out.push(at("Delivered", "done", delivered.at));
-  else if (job.status === "InProgress" || (job.status === "Funded" && adv))
-    out.push({ label: "Delivered", state: "now", note: job.status === "Funded" ? "Work not started" : "Operator working" });
-  else if (job.status !== "Refunded") out.push({ label: "Delivered", state: "next" });
-
-  const disputed = ev("DeliveryDisputed");
-  if (job.status === "Refunded") {
-    if (disputed) out.push(at("Disputed", "done", disputed.at));
-    out.push(at("Refunded", "end", job.endedAt));
-    if (job.advance.status === "WrittenOff") out.push(at("Written off", "lost", ev("AdvanceWrittenOff")?.at ?? job.endedAt));
-    return oneNow(out, false);
-  }
-  if (job.status === "Accepted") {
-    const label = job.settlement?.acceptedByCustomer ? "Accepted" : c.ruled ? "Ruled to settle" : "Finalized";
-    out.push(at(label, "done", job.endedAt));
-    out.push(at("Settled", "won", job.endedAt));
-    return oneNow(out, false);
-  }
-  if (job.status === "Delivered" && job.disputed) {
-    out.push(at("Disputed", "done", disputed?.at));
-    out.push({ label: "Ruling", state: "now", note: "Safe to decide" });
-    return oneNow(out, true);
-  }
-  out.push(job.status === "Delivered" ? { label: "Accepted", state: "now", note: c.reviewOver ? "Review over" : "In review" } : { label: "Accepted", state: "next" });
-  out.push({ label: "Settled", state: "next" });
-  return oneNow(out, OPEN.has(job.status));
-}
-
-/** An open job has exactly one current node (the first unreached step if none was marked); an ended job has none. */
-function oneNow(nodes: TrackNode[], open: boolean): TrackNode[] {
-  let seen = false;
-  const out = nodes.map((n): TrackNode => {
-    if (n.state !== "now") return n;
-    if (!open || seen) return { ...n, state: "next" };
-    seen = true;
-    return n;
-  });
-  if (open && !seen) {
-    const i = out.findIndex((n) => n.state === "next");
-    if (i >= 0) out[i] = { ...out[i], state: "now" };
-  }
-  return out;
-}
-
-const NODE: Record<NodeState, string> = {
-  done: "border-line-strong bg-raised-2 text-ink",
-  won: "border-good bg-good text-bg",
-  now: "border-info bg-info/10 text-info ring-4 ring-info/10",
-  next: "border-line bg-bg text-faint",
-  skip: "border-dashed border-line-strong bg-bg text-faint",
-  end: "border-line-strong bg-raised-2 text-muted",
-  lost: "border-danger/40 bg-danger/12 text-danger",
-};
-
-function NodeBox({ s }: { s: TrackNode }) {
-  const Icon = STEP_ICON[s.label] ?? Check;
-  // a dispute is a reached step, but it is not a quiet one
-  const tone = s.label === "Disputed" && s.state === "done" ? NODE.lost : NODE[s.state];
-  return (
-    <span aria-hidden className={cn("relative grid size-8 shrink-0 place-items-center rounded-ctl border", tone)}>
-      <Icon strokeWidth={s.state === "won" ? 2.5 : 1.75} className="size-4" />
-    </span>
-  );
-}
-
-// A vertical list below 1024px, a horizontal track from lg up (at 7 nodes a column is 170px there).
-function Track({ nodes }: { nodes: TrackNode[] }) {
-  const reached = (s?: TrackNode) => !!s && s.state !== "next";
-  return (
-    <ol aria-label="Steps of this job" className="flex flex-col lg:grid" style={{ gridTemplateColumns: `repeat(${nodes.length}, minmax(0, 1fr))` }}>
-      {nodes.map((s, i) => {
-        const last = i === nodes.length - 1;
-        const after = nodes[i + 1];
-        return (
-          <li key={s.label} aria-current={s.state === "now" ? "step" : undefined} className={cn("relative flex gap-3 pb-5 last:pb-0 lg:flex-col lg:pb-0", s.state === "next" && "opacity-45")}>
-            {last ? null : (
-              <span
-                aria-hidden
-                className={cn(
-                  "absolute bottom-1 left-[15.5px] top-9 w-px lg:bottom-auto lg:left-10 lg:right-2 lg:top-[15.5px] lg:h-px lg:w-auto",
-                  after?.state === "won" ? "bg-good/60" : after?.state === "lost" ? "bg-danger/40" : reached(after) ? "bg-line-strong" : "bg-line",
-                )}
-              />
-            )}
-            <NodeBox s={s} />
-            <div className="min-w-0 pt-[5px] lg:pr-3 lg:pt-0">
-              <p
-                className={cn(
-                  "text-[14px] leading-5",
-                  s.state === "lost" ? "text-danger" : s.state === "skip" ? "text-faint" : "text-ink",
-                  (s.state === "now" || s.state === "won") && "font-medium",
-                )}
-              >
-                {s.label}
-                <span className="sr-only">{SR[s.state]}</span>
-              </p>
-              {s.note ? <p className={cn("truncate text-faint", s.time ? "t-mono text-[12px] leading-5" : "t-small")}>{s.note}</p> : null}
-            </div>
-          </li>
-        );
-      })}
-    </ol>
   );
 }
 
@@ -710,16 +520,27 @@ function period(secs: number): string {
   return h === 1 ? "1 hour" : `${h} hours`;
 }
 
-// The deadline is one clock for a job that is not delivered yet. In JobVault it is the last moment
-// to claim a posted job (claimJob) and to draw an advance (FloatPool), and from it the customer or
-// the team's Safe can refund undelivered work (refund). Claiming does not move it. Work can still be
-// delivered after it until someone refunds, and a delivered job can no longer be refunded by them.
+// The deadline is one clock for a job that is not delivered yet. In JobVault it is the last moment to
+// claim a posted job, to ask, to release and to deliver (spec 19, A2). From it the customer or the
+// team's Safe can refund undelivered work; the operator can refund at any time. Claiming does not
+// move it.
 function DeliverNotice({ c }: { c: Ctx }) {
   const { job } = c;
+  const n = job.negotiation;
   const clock = deliverClock(job.deadline, c.now);
   const due = when(job.deadline);
   const chip = clock?.passed ? <Chip tone="danger">Past the deadline</Chip> : clock?.short ? <Chip tone="danger">Short on time</Chip> : null;
-  const refund = `${c.cust} or the team's Safe can refund the full price to ${c.cust}, and any advance is written off`;
+  const released = !isZero(n.released);
+  const refund = (
+    <>
+      {c.cust} or the team&apos;s Safe can refund the <Amt a={job.status === "Posted" ? job.price : n.inEscrow} /> still in escrow to {c.cust}
+      {released ? (
+        <>
+          , and the <Amt a={n.released} /> released early is written off against {c.op}&apos;s Agent ID
+        </>
+      ) : null}
+    </>
+  );
   if (job.status === "Posted") {
     // past the deadline the outcome line already says it can only be withdrawn
     if (unclaimedLate(c)) return null;
@@ -728,15 +549,16 @@ function DeliverNotice({ c }: { c: Ctx }) {
         <p>
           {clock ? (
             <>
-              <span className={strong}>{clock.left}</span> to claim and deliver before a refund is possible.
+              <span className={strong}>{clock.left}</span> to claim and deliver before the deadline.
             </>
           ) : (
-            `Claim and deliver before ${due}: after that a refund is possible.`
+            `Claim and deliver before ${due}.`
           )}{" "}
           Claiming does not restart the clock: a late claim gets only the time that is left.
         </p>
         <p className="mt-2">
-          At the deadline, {due}, claims close. If nobody has claimed it by then, {c.cust} or the team&apos;s Safe can withdraw it. If it was claimed and the work is not delivered yet, {refund}.
+          At the deadline, {due}, claims and delivery close. If nobody has claimed it by then, {c.cust} or the team&apos;s Safe can withdraw it. If it was claimed and the work is not delivered, the
+          job can only be refunded.
         </p>
       </Notice>
     );
@@ -745,27 +567,25 @@ function DeliverNotice({ c }: { c: Ctx }) {
     return (
       <Notice label="Time to deliver" aside={chip}>
         <p>
-          The deadline passed on {due} and the work is not delivered, so a refund is possible now: {refund}. Until someone refunds, {c.op} can still deliver, and once it is delivered {c.cust} can no longer refund it.
+          The deadline passed on {due} and the work is not delivered. Delivery is closed, so the job can only be refunded: {refund}.
         </p>
       </Notice>
     );
   }
-  const canDraw = job.status === "Funded" && job.advance.status === "None";
   return (
     <Notice label="Time to deliver" aside={chip}>
       <p>
         {clock ? (
           <>
-            <span className={strong}>{clock.left}</span> left to deliver before a refund is possible.
+            <span className={strong}>{clock.left}</span> left to deliver.
           </>
         ) : (
-          `Deliver before ${due}: after that a refund is possible.`
+          `Deliver before ${due}.`
         )}
-        {job.posted ? " Claiming did not restart the clock: it runs to the deadline the customer set when posting." : ""}
-        {canDraw ? " An advance can only be drawn before then, and before work starts." : ""}
+        {job.posted ? " Claiming did not restart the clock: it runs to the deadline the customer set when posting." : ""} Asks and releases close at the deadline too.
       </p>
       <p className="mt-2">
-        At the deadline, {due}, if the work is not delivered yet, {refund}. Until someone refunds, {c.op} can still deliver, and once it is delivered {c.cust} can no longer refund it.
+        At the deadline, {due}, delivery closes. If the work is not delivered by then, {refund}. {c.op} can also refund at any time.
       </p>
     </Notice>
   );
@@ -773,23 +593,14 @@ function DeliverNotice({ c }: { c: Ctx }) {
 
 function noticeOf(c: Ctx, reviewEnd: Date | null, reviewSecs: number | null): ReactNode {
   const { job, ev } = c;
-  const adv = advOf(job);
+  const n = job.negotiation;
+  const released = !isZero(n.released);
   if (job.status === "Posted" || job.status === "Funded" || job.status === "InProgress") return <DeliverNotice c={c} />;
   if (job.status === "Refunded") {
-    const off = ev("AdvanceWrittenOff");
-    const lost = job.advance.status === "WrittenOff";
-    if (!lost && !c.ruled) return null;
+    if (!c.ruled) return null;
     return (
-      <Notice label={lost ? "The write-off" : "The ruling"}>
-        <p>
-          {c.ruled ? "After the dispute, the team's Safe ruled for the customer. " : ""}
-          {adv && lost ? (
-            <>
-              Of the <Money a={adv.principal} /> advance, the reserve covered <Money a={usdt(off?.args.reserveUsed)} /> and pool capital <Money a={usdt(off?.args.socialized)} />. The
-              write-off is recorded against both Agent IDs for good.
-            </>
-          ) : null}
-        </p>
+      <Notice label="The ruling">
+        <p>After the dispute, the team&apos;s Safe ruled to refund the rest of the escrow to {c.cust}.</p>
       </Notice>
     );
   }
@@ -798,8 +609,15 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, reviewSecs: number | null): Re
     return (
       <Notice label="The ruling">
         <p>
-          {d ? `Disputed on ${when(d.at)}. ` : ""}The Safe can settle the job, with the pool repaid first, or refund the customer in full. It cannot change amounts or payees.{" "}
-          <a className={inline} href="/pool/#disputes">
+          {d ? `Disputed on ${when(d.at)}. ` : ""}The team&apos;s Safe can settle the <Amt a={n.inEscrow} /> still in escrow to {c.op}, with no credit, or refund it to {c.cust}
+          {released ? (
+            <>
+              {" "}
+              and write off the <Amt a={n.released} /> released early
+            </>
+          ) : null}
+          . It cannot change amounts or payees, and a ruling has no deadline. Until then {c.cust} can still accept, and {c.op} can concede a refund.{" "}
+          <a className={inline} href="/rules/#disputes">
             Read the dispute policy
           </a>
         </p>
@@ -812,7 +630,7 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, reviewSecs: number | null): Re
     const cutoff = reviewEnd ? when(reviewEnd.toISOString()) : "";
     const length = reviewSecs ? period(reviewSecs) : "";
     const remaining = reviewEnd && c.now > 0 ? reviewEnd.getTime() - c.now : null;
-    const finalize = adv ? "the same settlement, with the pool repaid first, but not credited" : "and take the full price from escrow";
+    const credit = released ? `, and only an acceptance can count toward ${c.op}'s credit` : "";
     return (
       <Notice label={c.reviewOver ? "Review period over" : "In review"}>
         <p>
@@ -821,9 +639,16 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, reviewSecs: number | null): Re
           {c.reviewOver ? ", passed with no dispute." : remaining !== null ? ` (${duration(remaining)} from now).` : "."}
         </p>
         <p className="mt-2">
-          {c.reviewOver
-            ? `${c.cust} can no longer dispute. ${c.op} can finalize now${adv ? `: ${finalize}` : ` ${finalize}`}. Until someone settles, ${c.cust} can still accept${adv ? `, and only an acceptance can count toward ${c.op}'s credit` : ""}.`
-            : `Until then ${c.cust} can accept or dispute. At the cutoff ${c.cust} can no longer dispute, and ${c.op} can finalize the job${adv ? `: ${finalize}` : ` ${finalize}`}. ${c.cust} can still accept after the cutoff, until the job is settled${adv ? `, and only an acceptance can count toward ${c.op}'s credit` : ""}.`}
+          {c.reviewOver ? (
+            <>
+              {c.cust} can no longer dispute. {c.op} can finalize now and take the <Amt a={n.inEscrow} /> still in escrow. Until someone settles, {c.cust} can still accept{credit}.
+            </>
+          ) : (
+            <>
+              Until then {c.cust} can accept or dispute. At the cutoff {c.cust} can no longer dispute, and {c.op} can finalize the job and take the <Amt a={n.inEscrow} /> still in escrow. {c.cust}{" "}
+              can still accept after the cutoff, until the job is settled{credit}.
+            </>
+          )}
         </p>
       </Notice>
     );
@@ -831,378 +656,11 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, reviewSecs: number | null): Re
   return null;
 }
 
-/* ------------------------------------------------------------------ receipt, with its breakdown */
-
-// One line of the money table. `name` is plain text for the link's label; `label` can be richer.
-type Line = { name: string; label?: ReactNode; a?: Amount | null; href?: string | null; muted?: boolean; body?: boolean; danger?: boolean };
-
-// Whether this chain has an explorer to link to. Without one (a local chain) the receipt drops its
-// link column, so every amount sits on the panel's right edge.
-const Links = createContext(true);
-const AMOUNT_COLS = { true: "grid-cols-[minmax(0,1fr)_auto_28px]", false: "grid-cols-[minmax(0,1fr)_auto]" } as const;
-
-/** label · amount · ↗, on one grid so every amount in the receipt lines up on the right. */
-function LineRow({ l }: { l: Line }) {
-  const links = useContext(Links);
-  const size = l.body ? "t-body py-0.5" : "t-small py-1";
-  return (
-    <div className={cn("grid items-start gap-x-3", AMOUNT_COLS[`${links}`])}>
-      <span className={cn(size, "min-w-0", l.danger ? "text-danger" : l.muted ? "text-muted" : "text-ink")}>{l.label ?? l.name}</span>
-      {l.a ? <Money a={l.a} tone={l.danger ? "danger" : l.muted ? "muted" : "ink"} className={size} /> : <span />}
-      {links ? l.href ? <Ext href={l.href} label={`${l.name} on BscScan`} /> : <span aria-hidden className="size-7" /> : null}
-    </div>
-  );
-}
-
-type Transfer = ReceiptData["transfers"][number];
-
-/** What one transfer is made of: shown under it when the breakdown is open. */
-function partsOf(t: Transfer, kind: ReceiptData["kind"], c: Ctx): Line[] {
-  const { job, ev } = c;
-  const adv = advOf(job);
-  if (kind === "settlement" && t.toLabel === "FloatPool" && adv) {
-    return [
-      { name: "Advance principal", label: `Advance principal, ${shareText(adv.principal.wei, adv.rateBps, job.price)}`, a: adv.principal, href: ev("AdvanceIssued")?.txUrl, muted: true },
-      { name: "Advance fee", label: `Fee, ${feeRate(adv)} of the advance`, a: adv.fee, href: ev("AdvanceRepaid")?.txUrl || job.endedTxUrl, muted: true },
-    ];
-  }
-  if (kind === "settlement" && t.toLabel === "Operator") return [{ name: "Operator net", label: adv ? "The price minus what the pool was repaid" : "The full price, with no advance to repay", muted: true }];
-  if (kind === "refund" && t.toLabel === "Customer") return [{ name: "Refund", label: "The full price, back from escrow", muted: true }];
-  return [];
-}
-
-function Expenses({ c, className }: { c: Ctx; className?: string }) {
-  const links = useContext(Links);
-  const list = c.job.timeline.filter((e) => e.event === "ExpenseRecorded");
-  return (
-    <div className={cn("border-t border-line py-3 pr-5 sm:pr-6", className)}>
-      <p className="t-small flex flex-wrap items-center gap-x-1.5 text-faint">
-        Expenses recorded <Money a={c.job.expensesRecorded} tone="muted" /> of a <Money a={c.job.budget} tone="muted" /> budget · accounting only
-        {list.length ? <Ext href={list[list.length - 1].txUrl} label="Last recorded expense on BscScan" /> : null}
-      </p>
-      <p className="t-small text-faint">Rounded to the cent.{links ? " Each figure links to the transaction that moved or recorded it." : ""}</p>
-    </div>
-  );
-}
-
-/** Who a transfer is from or to: an identicon for a wallet, a small tile for a contract. The pool's is yellow. */
-function Payee({ label, address }: { label: string | null; address: string }) {
-  if (label === "FloatPool")
-    return (
-      <span aria-hidden className="grid size-7 shrink-0 place-items-center rounded-[6px] bg-accent/12 text-accent">
-        <Waves strokeWidth={1.75} className="size-4" />
-      </span>
-    );
-  if (label === "JobVault")
-    return (
-      <span aria-hidden className="grid size-7 shrink-0 place-items-center rounded-[6px] bg-raised-2 text-muted">
-        <Vault strokeWidth={1.75} className="size-4" />
-      </span>
-    );
-  return <Identicon address={address} size={28} className="rounded-[6px]" />;
-}
-
-// The split of the price as one bar: the pool's share in yellow, the operator's (or the refunded
-// customer's) in ink-grey. `owed` hatches the pool's share: the job is open and nothing has moved yet.
-type Seg = { key: string; who: ReactNode; a: Amount; pool?: boolean };
-
-function SplitBar({ segs, owed, caption }: { segs: Seg[]; owed?: boolean; caption?: string }) {
-  const total = segs.reduce((n, s) => n + wei(s.a), 0n);
-  if (total <= 0n) return null;
-  const share = (a: Amount) => Number((wei(a) * 10000n) / total) / 100;
-  const fill = (s: Seg) =>
-    s.pool
-      ? owed
-        ? "bg-[repeating-linear-gradient(135deg,var(--color-accent)_0_3px,transparent_3px_6px)]"
-        : "bg-accent"
-      : owed
-        ? "bg-muted/35"
-        : "bg-muted";
-  return (
-    <div className="px-5 pb-5 pt-4 sm:px-6">
-      {caption ? <p className="t-small mb-2 text-faint">{caption}</p> : null}
-      <div aria-hidden className="flex h-2 gap-[3px]">
-        {segs.map((s) => (
-          <span key={s.key} className={cn("h-full min-w-1 rounded-full", fill(s))} style={{ width: `${share(s.a)}%` }} />
-        ))}
-      </div>
-      <ul className="mt-3 flex flex-wrap gap-x-6 gap-y-1.5">
-        {segs.map((s) => (
-          <li key={s.key} className="t-small flex items-center gap-2 text-muted">
-            <span aria-hidden className={cn("size-2 shrink-0 rounded-[2px]", fill(s))} />
-            <span className="text-ink">{s.who}</span>
-            <Money a={s.a} tone={s.pool ? "accent" : "ink"} />
-            <span className="tnum text-faint">{Math.round(share(s.a))}%</span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-function Receipt({ c }: { c: Ctx }) {
-  const links = !!(c.job.createdTxUrl || c.job.receipt?.txUrl);
-  return (
-    <Links.Provider value={links}>
-      <ReceiptBody c={c} links={links} />
-    </Links.Provider>
-  );
-}
-
-function ReceiptBody({ c, links }: { c: Ctx; links: boolean }) {
-  const { job, ev } = c;
-  const r = job.receipt;
-  const adv = advOf(job);
-  const s = job.settlement;
-  const refund = r?.kind === "refund";
-  const transfers = r?.transfers ?? [];
-  // /job/?id=…#breakdown opens the breakdown (a link straight to where the price went). The receipt
-  // only renders on the client, after the job has loaded, so reading the hash here is safe.
-  const [open, setOpen] = useState(() => typeof window !== "undefined" && window.location.hash === "#breakdown");
-  useEffect(() => {
-    if (window.location.hash === "#breakdown") document.getElementById("breakdown")?.scrollIntoView({ block: "start" });
-  }, []);
-
-  let chip: ReactNode;
-  if (r && r.kind === "settlement") {
-    chip =
-      r.poolPaidFirst === true ? (
-        <Chip tone="good">Pool paid first</Chip>
-      ) : r.poolPaidFirst === false ? (
-        <Chip tone="danger">Pool not paid first</Chip>
-      ) : (
-        <Chip tone="ended">No advance</Chip>
-      );
-  } else if (refund) chip = <Chip tone="ended">No settlement</Chip>;
-  else chip = <Chip tone="open">{job.status === "Created" ? "Not funded" : "Not settled"}</Chip>;
-
-  // what an open job would pay out if it settled: the contract's own waterfall, price minus what the pool is owed
-  let toPool: Amount | null = null;
-  let toOp: Amount | null = null;
-  if (!r && job.status !== "Created") {
-    try {
-      const owed = adv ? BigInt(adv.principal.wei) + BigInt(adv.fee.wei) : 0n;
-      toPool = amountFromWei(owed);
-      toOp = amountFromWei(BigInt(job.price.wei) - owed);
-    } catch {
-      /* left out */
-    }
-  }
-
-  let intro: ReactNode;
-  if (r) {
-    intro = refund ? "The USDT transfers inside the refund transaction. Nothing went to the pool or the operator." : "The USDT transfers inside the settlement transaction, in on-chain order.";
-  } else if (job.status === "Created") {
-    intro = `Nothing is in escrow yet. Once the job is funded and settles, its USDT transfers are listed here in on-chain order${adv ? ", pool first" : ""}.`;
-  } else {
-    intro = (
-      <>
-        Not settled yet.{" "}
-        {adv && toPool && toOp ? (
-          <>
-            If it settles, <Money a={toPool} /> goes to the pool first and <Money a={toOp} /> to the operator, in one transaction.
-          </>
-        ) : (
-          <>
-            If it settles, the operator gets the full <Money a={job.price} /> from escrow.
-          </>
-        )}
-      </>
-    );
-  }
-
-  // the bar: where the price went, or where it would go
-  const opName = job.operator ? <Name p={job.operator} /> : "Whoever claims it";
-  const custName = <Name p={job.customer} />;
-  let segs: Seg[] = [];
-  if (r) {
-    segs = transfers.map((t) => ({
-      key: String(t.logIndex),
-      who: t.toLabel === "FloatPool" ? "FloatPool" : t.toLabel === "Operator" ? opName : t.toLabel === "Customer" ? custName : t.toLabel || short(t.to),
-      a: t.amount,
-      pool: t.toLabel === "FloatPool",
-    }));
-  } else if (toOp) {
-    if (toPool && wei(toPool) > 0n) segs.push({ key: "pool", who: "FloatPool", a: toPool, pool: true });
-    segs.push({ key: "op", who: opName, a: toOp });
-  }
-
-  // an open job has no transfers yet: its lines are what is held and owed now (a posted job is in escrow from its first transaction)
-  const funded = ev("JobFunded") ?? ev("JobPosted");
-  const pending: Line[] = [];
-  if (!r) {
-    pending.push(
-      funded
-        ? { name: "Price in escrow", label: <>Price in escrow, locked by {c.cust}</>, a: job.price, href: funded.txUrl }
-        : { name: "Price", label: "Price, not in escrow yet", a: job.price, href: job.createdTxUrl },
-    );
-    if (adv) {
-      pending.push({ name: "Advance out", label: `Advance out, ${shareText(adv.principal.wei, adv.rateBps, job.price)}, not repaid yet`, a: adv.principal, href: ev("AdvanceIssued")?.txUrl });
-      pending.push({ name: "Fee owed", label: `Fee owed with it, ${feeRate(adv)} of the advance`, a: adv.fee, muted: true });
-    }
-  }
-
-  // credit: only a customer's acceptance of an advance of at least 1 USDT counts, once per operator-customer pair
-  let credit: ReactNode = null;
-  if (s) {
-    let why: string;
-    if (s.creditEarned) why = `Credited to ${c.op}'s Agent ID, which raises its rate and limit.`;
-    else if (!adv) why = "No advance on this job, so there was nothing to credit.";
-    else if (!s.acceptedByCustomer) why = c.ruled ? "Settled on the Safe's ruling, so it was not credited." : `${c.op} finalized after the review period. Only a customer's acceptance is credited.`;
-    else if (Number(adv.principal.exact) < 1) why = "The advance was under 1 USDT, so it does not count toward credit.";
-    else why = `${c.op} and ${c.cust} already have their one credit together, so this repayment was not credited.`;
-    credit = (
-      <p className="t-small border-t border-line px-5 py-4 text-muted sm:px-6">{why}</p>
-    );
-  }
-
-  const off = ev("AdvanceWrittenOff");
-  const share = adv ? shareText(adv.principal.wei, adv.rateBps, job.price) : "";
-  const breakdown = r && transfers.length > 0;
-  const total = sumAmounts(...transfers.map((t) => t.amount));
-
-  return (
-    <section id="breakdown" aria-labelledby="receipt-h" className="scroll-mt-24">
-      <Panel className="card-dither overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-5 pt-5 sm:px-6 sm:pt-6">
-          <h2 id="receipt-h" className="t-h3 text-ink">
-            {refund ? "Refund receipt" : "Settlement receipt"}
-          </h2>
-          {chip}
-        </div>
-        <p className="t-small mt-2 px-5 text-pretty text-muted sm:px-6">{intro}</p>
-        {r ? (
-          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-5 sm:px-6">
-            <div className="flex flex-wrap items-center gap-x-2">
-              <span className="t-micro text-faint">Tx</span>
-              <Hash value={r.tx} href={r.txUrl} label="transaction hash" />
-              <span className="t-small text-faint">{when(r.at)}</span>
-            </div>
-            {breakdown ? (
-              <button
-                type="button"
-                aria-expanded={open}
-                aria-controls="receipt-transfers receipt-totals"
-                onClick={() => setOpen((v) => !v)}
-                className="group t-small inline-flex h-8 items-center gap-1.5 rounded-ctl text-muted transition-colors duration-150 hover:text-ink"
-              >
-                Breakdown
-                <ChevronDown aria-hidden strokeWidth={1.5} className={cn("size-4 text-faint transition-transform duration-150 group-hover:text-ink", open && "rotate-180")} />
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-
-        {segs.length ? <SplitBar segs={segs} owed={!r} caption={r ? undefined : "If it settles"} /> : <div className="pb-4" />}
-
-        {breakdown ? (
-          <ol id="receipt-transfers" aria-label="USDT transfers in on-chain order" className="border-t border-line">
-            {transfers.map((t) => {
-              const toPool = r.kind === "settlement" && t.toLabel === "FloatPool";
-              const who = t.toLabel === "Operator" ? c.op : t.toLabel === "Customer" ? c.cust : null;
-              const parts = open ? partsOf(t, r.kind, c) : [];
-              return (
-                <li key={t.logIndex} className="border-t border-line px-5 py-4 first:border-t-0 sm:px-6">
-                  <div className={cn("grid items-start gap-x-3", links ? "grid-cols-[20px_28px_minmax(0,1fr)_auto_28px]" : "grid-cols-[20px_28px_minmax(0,1fr)_auto]")}>
-                    <span className="t-mono pt-[5px] text-faint">{String(t.order).padStart(2, "0")}</span>
-                    <span className="pt-0.5">
-                      <Payee label={t.toLabel} address={t.to} />
-                    </span>
-                    <div className="min-w-0">
-                      <p className="t-body text-ink">
-                        <span className="block sm:truncate">
-                          <span className="text-muted">{t.fromLabel || short(t.from)}</span> <span className="text-faint">→</span>{" "}
-                          <span className="font-medium">{who || t.toLabel || short(t.to)}</span>
-                        </span>
-                      </p>
-                      <p className="flex flex-wrap items-baseline gap-x-1.5 text-faint">
-                        {who && t.toLabel ? (
-                          <>
-                            <span className="t-small">{t.toLabel}</span>
-                            <span aria-hidden>·</span>
-                          </>
-                        ) : null}
-                        <span className="t-mono text-[12px] leading-5">{short(t.to)}</span>
-                        <span aria-hidden>·</span>
-                        <span className="t-mono text-[12px] leading-5">log {t.logIndex}</span>
-                      </p>
-                    </div>
-                    <Money a={t.amount} tone={toPool ? "accent" : "ink"} className="t-body pt-0.5 font-medium" />
-                    {links ? <Ext href={r.txUrl ? `${r.txUrl}#eventlog` : null} label={`Transfer ${t.order}, log ${t.logIndex}, on BscScan`} /> : null}
-                  </div>
-                  {parts.length ? (
-                    <ul className="mt-2 pl-[72px]">
-                      {parts.map((l) => (
-                        <li key={l.name}>
-                          <LineRow l={l} />
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ol>
-        ) : null}
-
-        {breakdown ? (
-          <>
-            <div className={cn("grid items-center gap-x-3 border-t border-line-strong px-5 py-4 sm:px-6", AMOUNT_COLS[`${links}`])}>
-              <span className="t-body font-medium text-ink">Total out of escrow</span>
-              <Money a={total} className="t-body font-medium" />
-              {links ? funded?.txUrl ? <Ext href={funded.txUrl} label="The transaction that put the price in escrow, on BscScan" /> : <span aria-hidden className="size-7" /> : null}
-            </div>
-            {refund && adv ? (
-              <div className="border-t border-line px-5 py-3 sm:px-6">
-                <LineRow
-                  l={{ name: "Advance written off", label: `Advance written off by the pool, ${share}`, a: adv.principal, href: off?.txUrl || ev("AdvanceIssued")?.txUrl, body: true, danger: true }}
-                />
-              </div>
-            ) : null}
-            <div id="receipt-totals">
-              {open ? (
-                <>
-                  {refund && adv && off ? (
-                    <div className="border-t border-line py-3 pl-9 pr-5 sm:pl-10 sm:pr-6">
-                      <ul>
-                        <li>
-                          <LineRow l={{ name: "Covered by the reserve", a: usdt(off.args.reserveUsed), href: off.txUrl, muted: true }} />
-                        </li>
-                        <li>
-                          <LineRow l={{ name: "Covered by pool capital", a: usdt(off.args.socialized), href: off.txUrl, muted: true }} />
-                        </li>
-                      </ul>
-                      <p className="t-small mt-1 text-faint">Its {feeRate(adv)} fee was never paid.</p>
-                    </div>
-                  ) : null}
-                  <Expenses c={c} className="pl-5 sm:pl-6" />
-                </>
-              ) : null}
-            </div>
-          </>
-        ) : (
-          <>
-            <ul aria-label="Held and owed now" className="border-t border-line px-5 py-3 sm:px-6">
-              {pending.map((l) => (
-                <li key={l.name} className={cn(l.name === "Fee owed" && "pl-4")}>
-                  <LineRow l={l} />
-                </li>
-              ))}
-            </ul>
-            <Expenses c={c} className="pl-5 sm:pl-6" />
-          </>
-        )}
-        {credit}
-      </Panel>
-    </section>
-  );
-}
-
 /* ------------------------------------------------------------------ timeline */
 
 // Ordinary events are a small grey node on the rail; the latest event of an open job is an ink one. The
-// event that ended the job is the one loud mark: a green check when it settled, a red cross when the
-// pool wrote off an advance, a grey mark for a plain refund or a cancellation.
+// event that ended the job is the one loud mark: a green check when it settled, a red cross when an
+// early release was written off, a grey mark for a plain refund or a cancellation.
 type PinState = "done" | "now" | "next" | "won" | "lost" | "end";
 const BIG_PIN: Partial<Record<PinState, [string, LucideIcon]>> = {
   won: ["bg-good text-bg", Check],
@@ -1251,7 +709,8 @@ function Timeline({ c }: { c: Ctx }) {
   const total = list.length + (next ? 1 : 0);
   const { status } = c.job;
   // how the last transaction of an ended job is marked
-  const ending: PinState | null = status === "Accepted" ? "won" : status === "Refunded" ? (c.job.advance.status === "WrittenOff" ? "lost" : "end") : status === "Cancelled" ? "end" : null;
+  const ending: PinState | null =
+    status === "Accepted" ? "won" : status === "Refunded" ? (c.job.negotiation.status === "WrittenOff" ? "lost" : "end") : status === "Cancelled" ? "end" : null;
   return (
     <section aria-labelledby="timeline-h">
       <div className="flex items-baseline justify-between gap-4">
@@ -1363,9 +822,8 @@ function PartyFact({ p, empty = "Not given" }: { p?: Who | null; empty?: string 
   );
 }
 
-function Facts({ c, now, reviewEnd, startBps }: { c: Ctx; now: number; reviewEnd: Date | null; startBps: number | null }) {
+function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | null }) {
   const { job, ev } = c;
-  const adv = "principal" in job.advance ? job.advance : null;
   const expenses = job.timeline.filter((e) => e.event === "ExpenseRecorded");
   const delivered = ev("DeliverySubmitted");
   const ended = job.status === "Accepted" ? "Settlement tx" : job.status === "Refunded" ? "Refund tx" : job.status === "Cancelled" ? "Cancel tx" : "Ended tx";
@@ -1373,6 +831,7 @@ function Facts({ c, now, reviewEnd, startBps }: { c: Ctx; now: number; reviewEnd
   const delivering = job.status === "Posted" || job.status === "Funded" || job.status === "InProgress";
   const clock = delivering ? deliverClock(job.deadline, now) : null;
   const reviewing = job.status === "Delivered" && !job.disputed;
+  const adv = job.advance;
   return (
     <aside aria-labelledby="facts-h">
       <Panel className="px-5 pb-2 pt-5 sm:px-6 sm:pt-6">
@@ -1394,22 +853,23 @@ function Facts({ c, now, reviewEnd, startBps }: { c: Ctx; now: number; reviewEnd
               <Money a={job.expensesRecorded} className="t-body" />
               <Ext href={expenses.length ? expenses[expenses.length - 1].txUrl : null} label="Last recorded expense on BscScan" />
             </span>
-            <span className="t-small block text-faint">{expenses.length === 1 ? "1 receipt" : `${expenses.length} receipts`}</span>
+            <span className="t-small block text-faint">{expenses.length === 1 ? "1 receipt" : `${expenses.length} receipts`} · accounting only</span>
           </Fact>
-          {adv && startBps !== null ? (
-            <Fact wide label="Advance terms">
-              <p className="t-body text-ink">Drawn at {pct(adv.rateBps)} of the price</p>
+          {!isZero(adv.released) ? (
+            <Fact wide label="Released early">
+              <p className="t-body flex items-center gap-1 text-ink">
+                <Amt a={adv.released} />
+                <Ext href={adv.releasedTxUrl} label="The release on BscScan" />
+              </p>
               <p className="t-small text-faint">
-                {adv.rateBps > startBps
-                  ? `${(adv.rateBps - startBps) / 100} points above the ${pct(startBps)} a new Agent ID starts on, from this operator's earlier credited jobs.`
-                  : adv.rateBps < startBps
-                    ? `${(startBps - adv.rateBps) / 100} points below the ${pct(startBps)} starting rate, after an earlier write-off.`
-                    : `The ${pct(startBps)} starting rate: no credited job before this one.`}{" "}
-                {job.operator ? (
-                  <a className={inline} href={`/credit/?address=${job.operator.address}`}>
-                    The operator&apos;s credit
-                  </a>
+                {adv.cap ? (
+                  <>
+                    Cap then <Amt a={adv.cap} />, rate {pct(adv.rateBps)}.{" "}
+                  </>
                 ) : null}
+                <a className={inline} href="#early-payment">
+                  The early payment
+                </a>
               </p>
             </Fact>
           ) : null}
@@ -1420,7 +880,8 @@ function Facts({ c, now, reviewEnd, startBps }: { c: Ctx; now: number; reviewEnd
                 {clock?.short && !clock.passed ? <Chip tone="danger">Short on time</Chip> : null}
               </p>
               <p className="t-small text-faint">
-                {job.status === "Posted" && clock?.passed ? "Claims closed" : clock?.passed ? "Refund possible since" : "Refund possible from"} {when(job.deadline)}
+                {job.status === "Posted" && clock?.passed ? "Claims closed" : clock?.passed ? "Delivery closed; refund possible since" : "Delivery closes and a refund is possible from"}{" "}
+                {when(job.deadline)}
               </p>
             </Fact>
           ) : reviewing ? (
@@ -1433,7 +894,9 @@ function Facts({ c, now, reviewEnd, startBps }: { c: Ctx; now: number; reviewEnd
           ) : (
             <Fact wide label="Deadline">
               <p className="t-body text-ink">{when(job.deadline)}</p>
-              {job.status === "Created" && now > 0 ? <p className="t-small text-faint">{left(job.deadline, now) === "Passed" ? "Passed before funding" : `${left(job.deadline, now)} to fund`}</p> : null}
+              {job.status === "Created" && now > 0 ? (
+                <p className="t-small text-faint">{left(job.deadline, now) === "Passed" ? "Passed before funding" : `${left(job.deadline, now)} to fund`}</p>
+              ) : null}
             </Fact>
           )}
           <Fact row label="Terms hash">
@@ -1529,7 +992,7 @@ function IdKicker({ id }: { id: string }) {
   );
 }
 
-/** The loading state, in the shape of the page: header, track strip, then the 8/4 grid. */
+/** The loading state, in the shape of the page: header, the panel with its track, then the 8/4 grid. */
 function Loading({ id }: { id: string | null }) {
   return (
     <>
@@ -1547,14 +1010,18 @@ function Loading({ id }: { id: string | null }) {
       <div aria-hidden>
         <div className="skel mt-4 h-6 w-72 max-w-full" />
         <div className="skel mt-8 h-7 w-full max-w-[640px] md:mt-10" />
-        <div className="mt-10 flex gap-6 border-y border-line py-6 md:py-8">
-          {Array.from({ length: 6 }, (_, i) => (
-            <span key={i} className="skel size-8 rounded-ctl" style={{ animationDelay: `${i * 120}ms` }} />
-          ))}
-        </div>
-        <div className="mt-12 grid gap-12 lg:grid-cols-12 lg:gap-x-6">
-          <div className="skel h-64 lg:col-span-8" />
-          <div className="skel h-96 lg:col-span-4" />
+        <div className="skel mt-12 h-10 w-56" />
+        <div className="mt-7 rounded-card border border-line p-5 md:p-[30px]">
+          <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+            {Array.from({ length: 6 }, (_, i) => (
+              <span key={i} className="skel h-[3px] rounded-full" style={{ animationDelay: `${i * 120}ms` }} />
+            ))}
+          </div>
+          <div className="skel mt-10 h-[46px]" />
+          <div className="mt-8 grid gap-4 md:grid-cols-2">
+            <div className="skel h-64" />
+            <div className="skel h-64" />
+          </div>
         </div>
       </div>
     </>
@@ -1619,20 +1086,16 @@ export function JobView() {
   const got = useApi<JobDetail>(valid ? `/api/jobs/${id}` : null, every);
   const want = got && got.state === "ok" && OPEN.has(got.data.status) ? 15000 : undefined;
   if (want !== every) setEvery(want);
-  // the review period is a JobVault setting, needed while a delivery is in review; the starting
-  // rate is a FloatPool setting, needed to say whether an advance drew on earned terms; a posted
-  // job needs the pool's pause and smallest advance to say whether an advance is possible on it
-  const inReview = !!got && got.state === "ok" && got.data.status === "Delivered" && !got.data.disputed;
-  const hasAdvance = !!got && got.state === "ok" && "principal" in got.data.advance;
-  const isPosted = !!got && got.state === "ok" && got.data.status === "Posted";
-  const poolGot = useApi<Pool>(inReview || hasAdvance || isPosted ? "/api/pool" : null);
+  // the limits JobVault enforces: the review period, the smallest ask, the 1 USDT credit line, the
+  // credits a customer can grant and the penalty, all read from the contract by the API
+  const rulesGot = useApi<Rules>(valid ? "/api/rules" : null);
 
   if (id === null || (valid && (!got || got.state === "loading"))) return <Loading id={id} />;
 
   if (!id) {
     return (
       <>
-        <PageHeader back={BACK} title="Look up a job" lead="Paste a job ID to see its steps, its settlement receipt and every event behind them." />
+        <PageHeader back={BACK} title="Look up a job" lead="Paste a job ID to see its steps, its early payment, its receipt and every event behind them." />
         <Lookup onOpen={open} />
       </>
     );
@@ -1659,7 +1122,11 @@ export function JobView() {
     return (
       <>
         <PageHeader back={BACK} kicker={<IdKicker id={id} />} title="Job details" />
-        <Waiting problem={got.problem} message={got.message} what="the job's steps, its settlement receipt (the USDT transfers in on-chain order, pool first) and its event timeline, each linked to its transaction." />
+        <Waiting
+          problem={got.problem}
+          message={got.message}
+          what="the job's steps, its early payment (the escrow bar, both Agent ID records, the asks and answers), its two-step receipt and its event timeline, each linked to its transaction."
+        />
       </>
     );
   }
@@ -1667,15 +1134,13 @@ export function JobView() {
   const job = (got as { state: "ok"; data: JobDetail }).data;
   const ev = (name: string) => job.timeline.find((e) => e.event === name);
 
-  const pool = poolGot && poolGot.state === "ok" ? poolGot.data : null;
-  // REVIEW_PERIOD is a constant in JobVault (3 days); use it until /api/pool answers.
-  const secs = pool ? pool.jobVault.reviewPeriodSeconds : 3 * 86400;
-  const startBps = pool ? pool.floatPool.perId.startingRateBps : null;
+  const rules = rulesGot && rulesGot.state === "ok" ? rulesGot.data : null;
+  const secs = rules ? rules.jobVault.reviewPeriodSeconds : REVIEW_SECS;
   // the review cutoff: JobVault's deliveredAt + REVIEW_PERIOD, the first second a dispute is refused
   const end = secs && job.deliveredAt ? new Date(Date.parse(job.deliveredAt) + secs * 1000) : null;
   const reviewEnd = end && !Number.isNaN(end.getTime()) ? end : null;
   const reviewOver = !!reviewEnd && now > 0 && reviewEnd.getTime() <= now;
-  const c: Ctx = { job, op: job.operator ? nameOf(job.operator) : "whoever claims it", cust: nameOf(job.customer), ev, ruled: !!ev("DisputeResolved"), pool, reviewOver, now };
+  const c: Ctx = { job, op: job.operator ? nameOf(job.operator) : "whoever claims it", cust: nameOf(job.customer), ev, ruled: !!ev("DisputeResolved"), reviewOver, now };
   const notice = noticeOf(c, reviewEnd, secs);
 
   return (
@@ -1693,7 +1158,7 @@ export function JobView() {
             <span className="sr-only">, </span>
             {job.status === "Accepted" ? (
               // the contract's state is Accepted; settlement happens in the same transaction
-              <span className="inline-flex" title="The job's state on chain is Accepted: the delivery was accepted and the price was paid out in that transaction.">
+              <span className="inline-flex" title="The job's state on chain is Accepted: the delivery was accepted and the rest of the price was paid out in that transaction.">
                 <Chip tone="good" className="tracking-normal">
                   Settled
                 </Chip>
@@ -1718,18 +1183,17 @@ export function JobView() {
 
       <Outcome c={c} />
 
-      <div className="mt-10 border-y border-line py-6 md:py-8">
-        <Track nodes={trackOf(c)} />
+      <div className="mt-12 md:mt-14">
+        <Negotiation job={job} rules={rules} now={now} reviewOver={reviewOver} />
       </div>
 
-      <div className="mt-12 grid gap-12 lg:grid-cols-12 lg:grid-rows-[auto_1fr] lg:gap-x-6">
+      <div className="mt-16 grid gap-12 lg:grid-cols-12 lg:grid-rows-[auto_1fr] lg:gap-x-6">
         <div className="space-y-6 lg:col-span-8">
           {notice}
           <BriefPanel job={job} />
-          {job.status === "Cancelled" ? null : <Receipt c={c} />}
         </div>
         <div className="order-last lg:sticky lg:top-24 lg:order-none lg:col-span-4 lg:col-start-9 lg:row-span-2 lg:row-start-1 lg:self-start">
-          <Facts c={c} now={now} reviewEnd={reviewEnd} startBps={startBps} />
+          <Facts c={c} now={now} reviewEnd={reviewEnd} />
         </div>
         <div className="lg:col-span-8 lg:row-start-2">
           <Timeline c={c} />
