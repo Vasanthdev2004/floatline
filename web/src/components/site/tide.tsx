@@ -4,8 +4,8 @@ import { Dithering } from "@paper-design/shaders-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { cn } from "@/lib/utils";
 
-// The brand ground: a one-colour dithered field in the accent colour (the --color-accent token). As a wave it is the "float
-// line", the level of the pool; as a sphere it is the dot of the mark. It is drawn by one WebGL
+// The brand ground: a one-colour dithered field in the accent colour (the --color-accent token). As
+// a wave it is the "float line" of the name; as a sphere it is the dot of the mark. It is drawn by one WebGL
 // shader (Paper Shaders) and only moves while it is on screen, the visitor has not paused it and
 // reduced motion is not asked for. In a browser without WebGL a still of the same dots, drawn in
 // CSS (.tide-still), stands in for it.

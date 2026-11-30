@@ -2,7 +2,7 @@
 
 import { Identicon } from "@/components/ds/identicon";
 import { Money } from "@/components/ds";
-import { short, type Amount, type Job, type Party } from "@/lib/api";
+import { amountFromWei, short, type Amount, type Job, type Party } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 // Small pieces shared by the open-work board, the reports index and a report page.
@@ -26,47 +26,108 @@ const wei = (a: Amount | null | undefined) => {
   }
 };
 
+/** The share of `whole` that `part` is, as a percentage for a bar width. */
+const pctOf = (part: bigint, whole: bigint) => (whole > 0n ? Number((part * 10000n) / whole) / 100 : 0);
+
+/** The two parts of a job's price, left to right: what the customer released early, then the rest. */
+type Parts = {
+  early: Amount | null;
+  rest: { amount: Amount; label: string; fill: string };
+  aria: string;
+  writtenOff: boolean;
+};
+
+const HATCH = "bg-[repeating-linear-gradient(90deg,var(--color-line-strong)_0_6px,transparent_6px_10px)]";
+
 /**
- * Where a job's price went, as one bar: the pool's repayment in yellow first, then the operator's
- * share. Before settlement the whole price sits in escrow (grey); a refund returns it to the
- * customer (grey, labelled). The proportions are the contract's own amounts.
+ * How a job's price splits. Released early (yellow) comes first: the part the customer chose to pay
+ * before delivery. Then, on a settled job, what JobVault paid the operator at settlement (ink); on a
+ * refund, what went back to the customer (grey); on a live job, what is still in escrow (hatched).
+ * The two parts add up to the price.
+ */
+function parts(job: Job): Parts | null {
+  const s = job.settlement;
+  const r = job.refund;
+  if (job.status === "Accepted" && s) {
+    const early = wei(s.releasedEarly) > 0n ? s.releasedEarly : null;
+    return {
+      early,
+      rest: { amount: s.operatorNet, label: "At settlement", fill: "bg-ink/70" },
+      aria: early
+        ? `${early.usdt} USDT released early, then ${s.operatorNet.usdt} USDT at settlement: ${job.price.usdt} USDT in all`
+        : `${s.operatorNet.usdt} USDT paid at settlement, nothing released early`,
+      writtenOff: false,
+    };
+  }
+  if (job.status === "Refunded" && r) {
+    const early = wei(r.writtenOff) > 0n ? r.writtenOff : null;
+    return {
+      early,
+      rest: { amount: r.customerAmount, label: "Back to the customer", fill: "bg-line-strong" },
+      aria: early
+        ? `${early.usdt} USDT released early and written off, then ${r.customerAmount.usdt} USDT back to the customer: ${job.price.usdt} USDT in all`
+        : `${r.customerAmount.usdt} USDT back to the customer, nothing released early`,
+      writtenOff: !!early,
+    };
+  }
+  if (job.status === "Cancelled" || job.status === "Created") return null;
+  const released = job.advance?.released;
+  const early = released && wei(released) > 0n ? released : null;
+  const leftWei = wei(job.price) - wei(early);
+  const left = amountFromWei(leftWei > 0n ? leftWei : 0n);
+  return {
+    early,
+    rest: { amount: left, label: "Still in escrow", fill: HATCH },
+    aria: early ? `${early.usdt} USDT released early, ${left.usdt} USDT still in escrow` : `${job.price.usdt} USDT held in escrow`,
+    writtenOff: false,
+  };
+}
+
+/**
+ * Where a job's price went, as one bar whose two parts add up to the price: released early in
+ * yellow, then the settlement, the refund or what is still in escrow. The proportions are the
+ * contract's own amounts.
  */
 export function MoneyBar({ job, className, legend = true }: { job: Job; className?: string; legend?: boolean }) {
-  const s = job.settlement;
-  if (job.status === "Accepted" && s) {
-    const pool = wei(s.poolRepaid);
-    const total = pool + wei(s.operatorNet);
-    const share = total > 0n ? Number((pool * 10000n) / total) / 100 : 0;
+  const p = parts(job);
+  if (!p) {
+    const what = job.status === "Cancelled" ? "Cancelled" : "Waiting for the customer to fund";
     return (
       <div className={className}>
-        <div className="flex h-2 w-full overflow-hidden rounded-full bg-raised" role="img" aria-label={`${s.poolRepaid.usdt} USDT to the pool first, then ${s.operatorNet.usdt} USDT to the operator`}>
-          {pool > 0n ? <span className="h-full bg-accent" style={{ width: `${share}%` }} /> : null}
-          <span className={cn("h-full flex-1 bg-ink/70", pool > 0n && "ml-0.5")} />
-        </div>
-        {legend ? (
-          <p className="t-small mt-2 flex flex-wrap gap-x-4 gap-y-1 text-muted">
-            {pool > 0n ? (
-              <span>
-                Pool first <Money a={s.poolRepaid} tone="accent" />
-              </span>
-            ) : (
-              <span>No advance</span>
-            )}
-            <span>
-              Operator <Money a={s.operatorNet} />
-            </span>
-          </p>
-        ) : null}
+        <div className="h-2 w-full overflow-hidden rounded-full bg-raised" role="img" aria-label={what} />
+        {legend ? <p className="t-small mt-2 text-muted">{what}</p> : null}
       </div>
     );
   }
-  const refunded = job.status === "Refunded";
+  const whole = wei(p.early) + wei(p.rest.amount);
+  const first = p.early ? pctOf(wei(p.early), whole) : 0;
   return (
     <div className={className}>
-      <div className="h-2 w-full overflow-hidden rounded-full bg-raised" role="img" aria-label={refunded ? "Refunded to the customer" : "Held in escrow"}>
-        <span className={cn("block h-full w-full", refunded ? "bg-line-strong" : "bg-[repeating-linear-gradient(90deg,var(--color-line-strong)_0_6px,transparent_6px_10px)]")} />
+      <div className="flex h-2 w-full overflow-hidden rounded-full bg-raised" role="img" aria-label={p.aria}>
+        {p.early ? <span className="h-full bg-accent" style={{ width: `${first}%` }} /> : null}
+        <span className={cn("h-full flex-1", p.rest.fill, p.early && "ml-0.5")} />
       </div>
-      {legend ? <p className="t-small mt-2 text-muted">{refunded ? <>Refunded to the customer, <Money a={job.price} /></> : <>In escrow, <Money a={job.price} /></>}</p> : null}
+      {legend ? (
+        <p className="t-small mt-2 flex flex-wrap gap-x-4 gap-y-1 text-muted">
+          {p.early ? (
+            <span>
+              {p.writtenOff ? (
+                <>
+                  Released early, <span className="text-danger">written off</span>
+                </>
+              ) : (
+                "Released early"
+              )}{" "}
+              <Money a={p.early} tone="accent" />
+            </span>
+          ) : (
+            <span>Nothing released early</span>
+          )}
+          <span>
+            {p.rest.label} <Money a={p.rest.amount} />
+          </span>
+        </p>
+      ) : null}
     </div>
   );
 }

@@ -2,17 +2,17 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, Check, X } from "lucide-react";
-import { iconButtonClass, Micro, Money, Section, SplitHeader, TwoTone, useHealth } from "@/components/ds";
+import { iconButtonClass, Micro, Money, Pct, Section, SplitHeader, TwoTone, useHealth } from "@/components/ds";
 import { identicon } from "@/components/ds/identicon";
-import type { Amount, JobDetail, JobsList, Pool, Receipt } from "@/lib/api";
-import { short, useApi } from "@/lib/api";
+import type { JobDetail, JobsList, Rules } from "@/lib/api";
+import { short, sumAmounts, useApi } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-// What the contracts enforce: four rules from the source of JobVault and FloatPool, each drawn as a
-// figure of the rule itself instead of an icon: the check a wallet without an Agent ID cannot pass,
-// the ceilings as bars a cap can fill but never cross, a real settlement split in the order the chain
-// recorded it, and the switch that stops the ways in while every way out stays open. The drawings
-// run once, the first time they scroll into view, and then rest: pointing at a figure never restarts it.
+// What the contract enforces: four rules from the source of JobVault, each drawn as a figure of the
+// rule itself instead of an icon: the check a wallet without an Agent ID cannot pass, the ceilings as
+// bars a setting or a record can fill but never cross, a real job's two payments adding up to its
+// price, and the switch that stops the ways in while every way out stays open. The drawings run once,
+// the first time they scroll into view, and then rest: pointing at a figure never restarts it.
 
 /** "Agent ID" with a no-break space, so the name never splits across two lines. */
 const AGENT_ID = "Agent ID";
@@ -60,7 +60,6 @@ function ContractLink({ href, label }: { href: string; label: string }) {
 /** A figure cell: its label, the drawing, then the rule in one title and two lines. */
 function Fig({
   n,
-  contract,
   link,
   title,
   body,
@@ -68,7 +67,6 @@ function Fig({
   children,
 }: {
   n: string;
-  contract: string;
   link?: { href: string | null | undefined; label: string };
   title: string;
   body: ReactNode;
@@ -79,9 +77,7 @@ function Fig({
   return (
     <article aria-labelledby={id} className={cn("flex min-w-0 flex-col p-6 md:p-8", className)}>
       <div className="flex min-h-7 items-center justify-between gap-4">
-        <Micro>
-          FIG {n} · {contract}
-        </Micro>
+        <Micro>FIG {n} · JobVault</Micro>
         {link?.href ? <ContractLink href={link.href} label={link.label} /> : null}
       </div>
       <div className="mt-6 flex min-h-[236px] flex-1 flex-col justify-center md:min-h-[272px]">{children}</div>
@@ -119,7 +115,7 @@ const GATE_WIDE: GateLayout = {
   target: { x: 352.5, w: 171 },
   revertX: 288,
   has: `holds an ${AGENT_ID}`,
-  lands: "job, funding, advance",
+  lands: "job, ask, release",
   err: "AgentIdRequired(caller)",
 };
 const GATE_COMPACT: GateLayout = {
@@ -131,7 +127,7 @@ const GATE_COMPACT: GateLayout = {
   target: { x: 198.5, w: 137 },
   revertX: 198,
   has: `has an ${AGENT_ID}`,
-  lands: "job, advance",
+  lands: "job, ask, release",
   err: "AgentIdRequired",
 };
 
@@ -142,8 +138,8 @@ function GateDrawing({ n, l }: { n: number; l: GateLayout }) {
     <svg viewBox={`0 0 ${l.w} 252`} className="block h-auto w-full" role="img" aria-labelledby={`${id}-t ${id}-d`}>
       <title id={`${id}-t`}>The Agent ID check</title>
       <desc id={`${id}-d`}>
-        A call from a wallet that holds an Agent ID passes the check and reaches JobVault and FloatPool. The same call from a wallet without one is reverted with
-        AgentIdRequired.
+        A call from a wallet that holds an Agent ID passes the check and reaches JobVault: a job, an ask or a release. The same call from a wallet without
+        one is reverted with AgentIdRequired.
       </desc>
       <defs>
         <marker id={`${id}-arrow`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
@@ -193,7 +189,7 @@ function GateDrawing({ n, l }: { n: number; l: GateLayout }) {
       {/* where a call that passes lands */}
       <rect x={l.target.x} y="95.5" width={l.target.w} height="60" rx="12" className="fill-surface stroke-line-strong" />
       <text x={l.target.x + 14} y="120" className={MICRO}>
-        {l.w > 400 ? "JobVault · FloatPool" : "The contracts"}
+        JobVault
       </text>
       <text x={l.target.x + 14} y="139" className="fill-ink text-[13px]">
         {l.lands}
@@ -225,31 +221,81 @@ function GateFigure({ n }: { n: number }) {
 
 // ---------------------------------------------------------------- 1.2 the ceilings
 
-// The ceilings are constants in the source. The fill is the cap the admin has set under each one now,
-// read from the contracts through the API; the hatched end is what no transaction can reach.
-const CEILINGS: { label: string; constant: string; value: number; live: (p: Pool) => Amount }[] = [
-  { label: "Total exposure", constant: "HARD_MAX_TOTAL_EXPOSURE", value: 100, live: (p) => p.floatPool.caps.maxTotalExposure },
-  { label: "One advance", constant: "HARD_MAX_ADVANCE", value: 10, live: (p) => p.floatPool.caps.maxAdvance },
-  { label: "One job", constant: "MAX_JOB_PAYMENT", value: 20, live: (p) => p.jobVault.jobPrice.max },
+// The ceilings are constants in the source. The fill is where things stand under each one: the job
+// price cap the Safe has set now, and where every new Agent ID record starts. Those are read from
+// /api/rules; the hatched end is what no transaction can reach.
+type RulesRead = { state: "loading" } | { state: "problem" } | { state: "ok"; rules: Rules };
+
+type Ceiling = {
+  label: string;
+  constant: string;
+  /** The ceiling, in the unit of `kind`: USDT, or basis points for a rate. */
+  value: number;
+  kind: "usdt" | "bps";
+  /** The fill, in the same unit, and what to call it. */
+  live: (r: Rules) => { value: number; text: ReactNode };
+};
+
+const whole = (s: string) => (s.endsWith(".00") ? s.slice(0, -3) : s);
+
+const CEILINGS: Ceiling[] = [
+  {
+    label: "One job's price",
+    constant: "MAX_JOB_PAYMENT",
+    value: 20,
+    kind: "usdt",
+    live: (r) => ({
+      value: Number(r.jobVault.jobPrice.max.exact) || 0,
+      text: (
+        <>
+          Cap set to <span className="tnum text-muted">{whole(r.jobVault.jobPrice.max.usdt)}</span> now
+        </>
+      ),
+    }),
+  },
+  {
+    label: `An ${AGENT_ID}'s limit`,
+    constant: "MAX_ID_LIMIT",
+    value: 10,
+    kind: "usdt",
+    live: (r) => ({
+      value: Number(r.perId.starterLimit.exact) || 0,
+      text: (
+        <>
+          Starts at <span className="tnum text-muted">{r.perId.starterLimit.usdt}</span>, +{r.perId.limitStep.usdt} per credited job
+        </>
+      ),
+    }),
+  },
+  {
+    label: "Rate on the price",
+    constant: "CAP_BPS",
+    value: 8500,
+    kind: "bps",
+    live: (r) => ({
+      value: r.perId.startingRateBps,
+      text: (
+        <>
+          Starts at <span className="tnum text-muted">{r.perId.startingRateBps / 100}%</span>, never under {r.perId.floorBps / 100}%
+        </>
+      ),
+    }),
+  },
 ];
 
-const whole = (a: Amount) => (a.usdt.endsWith(".00") ? a.usdt.slice(0, -3) : a.usdt);
-
-type PoolRead = { state: "loading" } | { state: "problem" } | { state: "ok"; pool: Pool };
-
-function CeilingsFigure({ read, n }: { read: PoolRead; n: number }) {
+function CeilingsFigure({ read, n }: { read: RulesRead; n: number }) {
   return (
     <div className="space-y-6">
       {CEILINGS.map((c, i) => {
-        const live = read.state === "ok" ? c.live(read.pool) : null;
-        const share = live ? Math.min(1, (Number(live.usdt) || 0) / c.value) : 0;
+        const live = read.state === "ok" ? c.live(read.rules) : null;
+        const share = live ? Math.min(1, live.value / c.value) : 0;
         return (
           <div key={c.constant}>
             <div className="flex items-baseline justify-between gap-4">
               <p className="text-[14px] leading-5 text-ink">{c.label}</p>
               <p className="text-[14px] leading-5">
                 <span className="sr-only">bytecode ceiling </span>
-                <Money value={String(c.value)} />
+                {c.kind === "usdt" ? <Money value={String(c.value)} /> : <Pct bps={c.value} />}
               </p>
             </div>
             <div aria-hidden className="mt-2.5 flex h-3 items-stretch">
@@ -264,18 +310,16 @@ function CeilingsFigure({ read, n }: { read: PoolRead; n: number }) {
               <div className="calc-ceiling w-9 rounded-r-full" />
             </div>
             <div className="mt-2 flex items-baseline justify-between gap-4 text-[12px] leading-4 text-faint">
-              <p>
-                {read.state === "ok" && live ? (
-                  <>
-                    Cap set to <span className="tnum text-muted">{whole(live)}</span> now
-                  </>
+              <p className="min-w-0">
+                {live ? (
+                  live.text
                 ) : read.state === "loading" ? (
                   <span aria-hidden className="skel inline-block h-2.5 w-24 align-middle" />
                 ) : (
-                  "Live cap not available"
+                  "Live setting not available"
                 )}
               </p>
-              <p className="t-mono text-[11px]">{c.constant}</p>
+              <p className="t-mono shrink-0 text-[11px]">{c.constant}</p>
             </div>
           </div>
         );
@@ -284,16 +328,16 @@ function CeilingsFigure({ read, n }: { read: PoolRead; n: number }) {
   );
 }
 
-// ---------------------------------------------------------------- 1.3 the waterfall
+// ---------------------------------------------------------------- 1.3 the two payments
 
-type Settled = { state: "loading" } | { state: "none" } | { state: "ok"; job: JobDetail; receipt: Receipt };
+type Paid = { state: "loading" } | { state: "none" } | { state: "ok"; job: JobDetail; early: string; late: string };
 
-/** The newest accepted job whose advance was repaid, with its settlement receipt. */
-function useSettled(): Settled {
-  const list = useApi<JobsList>("/api/jobs?status=accepted&limit=20");
+/** The newest accepted job with a release and a payment at settlement, read from its two receipt steps. */
+function usePaid(): Paid {
+  const list = useApi<JobsList>("/api/jobs?advance=Settled&limit=20");
   const pick =
     list?.state === "ok"
-      ? list.data.jobs.find((j) => j.advance.status === "Repaid" && j.settlement && j.settlement.operatorNet.wei !== "0")
+      ? list.data.jobs.find((j) => j.settlement && j.settlement.releasedEarly.wei !== "0" && j.settlement.operatorNet.wei !== "0")
       : undefined;
   const detail = useApi<JobDetail>(pick ? `/api/jobs/${pick.jobId}` : null);
   if (!list || list.state === "loading") return { state: "loading" };
@@ -301,21 +345,27 @@ function useSettled(): Settled {
   if (!detail || detail.state === "loading") return { state: "loading" };
   if (detail.state === "problem") return { state: "none" };
   const r = detail.data.receipt;
-  if (!r || r.poolPaidFirst !== true || r.transfers.length < 2) return { state: "none" };
-  return { state: "ok", job: detail.data, receipt: r };
+  const release = r?.steps.find((s) => s.kind === "release");
+  const settle = r?.steps.find((s) => s.kind === "settlement");
+  if (!r || !r.addsUpToPrice || !release || !settle) return { state: "none" };
+  return {
+    state: "ok",
+    job: detail.data,
+    early: sumAmounts(...release.transfers.map((t) => t.amount)).usdt,
+    late: sumAmounts(...settle.transfers.map((t) => t.amount)).usdt,
+  };
 }
 
-function WaterfallFigure({ n }: { n: number }) {
-  const got = useSettled();
+function PaymentsFigure({ n }: { n: number }) {
+  const got = usePaid();
   if (got.state === "loading") return <div aria-busy="true" aria-label="Loading a settled job from the Floatline API" className="skel aspect-[524/252] w-full" />;
 
-  // Without a settled job on chain, the contract's worked example: 3.00 USDT at the starting 50% rate.
+  // Without such a job on chain, the contract's worked example: a 3.00 USDT job with 1.00 released early.
   const live = got.state === "ok";
   const price = live ? got.job.price.usdt : "3.00";
-  const toPool = live ? got.receipt.transfers[0].amount.usdt : "1.53";
-  const toOperator = live ? got.receipt.transfers[1].amount.usdt : "1.47";
-  const logs = live ? got.receipt.transfers.map((t) => t.logIndex) : null;
-  const p = Math.min(0.9, Math.max(0.1, (Number(toPool) || 0) / (Number(price) || 1)));
+  const early = live ? got.early : "1.00";
+  const late = live ? got.late : "2.00";
+  const p = Math.min(0.9, Math.max(0.1, (Number(early) || 0) / (Number(price) || 1)));
 
   const caption = (
     <p className="mt-3 text-[12px] leading-4 text-faint">
@@ -329,10 +379,10 @@ function WaterfallFigure({ n }: { n: number }) {
           >
             {short(got.job.jobId)}
           </a>
-          {logs ? `, logs ${logs[0]} and ${logs[1]} of its settlement transaction.` : "."}
+          : the customer&apos;s release, then the settlement. Two transactions, one escrow.
         </>
       ) : (
-        "Example, not on chain: a 3.00 USDT job at the starting 50% rate."
+        "Example, not on chain: a 3.00 USDT job with 1.00 released early."
       )}
     </p>
   );
@@ -340,81 +390,61 @@ function WaterfallFigure({ n }: { n: number }) {
   return (
     <div>
       <div className="hidden sm:block">
-        <Split w={524} x0={150} x1={362} price={price} toPool={toPool} toOperator={toOperator} p={p} n={n} side />
+        <Split w={524} x0={150} x1={362} price={price} early={early} late={late} p={p} n={n} side />
       </div>
       <div className="sm:hidden">
         <p className="mb-3 flex items-baseline gap-2">
-          <span className="t-micro text-faint">JobVault</span>
+          <span className="t-micro text-faint">Price</span>
           <span className="text-[20px] leading-none tracking-[-0.02em] text-ink tabular-nums">{price}</span>
           <span className="text-[12px] text-faint">USDT in escrow</span>
         </p>
-        <Split w={336} x0={0} x1={156} price={price} toPool={toPool} toOperator={toOperator} p={p} n={n} />
+        <Split w={336} x0={0} x1={156} price={price} early={early} late={late} p={p} n={n} />
       </div>
       {caption}
     </div>
   );
 }
 
-/** The split itself: the escrowed price on the left, the two payees on the right, pool first. */
-function Split({
-  w,
-  x0,
-  x1,
-  price,
-  toPool,
-  toOperator,
-  p,
-  n,
-  side,
-}: {
-  w: number;
-  x0: number;
-  x1: number;
-  price: string;
-  toPool: string;
-  toOperator: string;
-  p: number;
-  n: number;
-  side?: boolean;
-}) {
+/** The split itself: the escrowed price on the left, its two payments to the operator on the right, in time order. */
+function Split({ w, x0, x1, price, early, late, p, n, side }: { w: number; x0: number; x1: number; price: string; early: string; late: string; p: number; n: number; side?: boolean }) {
   const top = 26;
   const h = 200;
   const split = top + h * p;
   const gap = 14;
-  const rPool = [top, top + (h - gap) * p];
-  const rOp = [rPool[1] + gap, top + h];
+  const rEarly = [top, top + (h - gap) * p];
+  const rLate = [rEarly[1] + gap, top + h];
   const l = x0 + 12;
   const c = (l + x1) / 2;
   const band = (l0: number, l1: number, r0: number, r1: number) => `M${l} ${l0} C${c} ${l0} ${c} ${r0} ${x1} ${r0} L${x1} ${r1} C${c} ${r1} ${c} ${l1} ${l} ${l1} Z`;
   const mid = (l0: number, l1: number, r0: number, r1: number) => `M${l} ${(l0 + l1) / 2} C${c} ${(l0 + l1) / 2} ${c} ${(r0 + r1) / 2} ${x1} ${(r0 + r1) / 2}`;
-  const poolMid = (rPool[0] + rPool[1]) / 2;
-  const opMid = (rOp[0] + rOp[1]) / 2;
+  const earlyMid = (rEarly[0] + rEarly[1]) / 2;
+  const lateMid = (rLate[0] + rLate[1]) / 2;
   const tx = x1 + 26;
   const id = `fig13-${w}`;
 
   return (
     <svg viewBox={`0 0 ${w} 252`} className="block h-auto w-full" role="img" aria-labelledby={`${id}-t ${id}-d`}>
-      <title id={`${id}-t`}>One settlement, split in order</title>
-      <desc id={`${id}-d`}>{`Of ${price} USDT in escrow, JobVault pays FloatPool ${toPool} USDT first, then the operator ${toOperator} USDT.`}</desc>
+      <title id={`${id}-t`}>One price, two payments</title>
+      <desc id={`${id}-d`}>{`Of ${price} USDT in escrow, the customer released ${early} USDT to the operator early, and JobVault paid the other ${late} USDT at settlement.`}</desc>
 
-      <path d={band(top, split, rPool[0], rPool[1])} className="fill-accent/20" />
-      <path d={band(split, top + h, rOp[0], rOp[1])} className="fill-ink/[0.07]" />
+      <path d={band(top, split, rEarly[0], rEarly[1])} className="fill-accent/20" />
+      <path d={band(split, top + h, rLate[0], rLate[1])} className="fill-ink/[0.07]" />
       {n ? (
         <g key={n}>
-          <path d={mid(top, split, rPool[0], rPool[1])} pathLength={100} fill="none" strokeWidth="2.5" strokeLinecap="round" className="flow-pulse stroke-accent" />
-          <path d={mid(split, top + h, rOp[0], rOp[1])} pathLength={100} fill="none" strokeWidth="2.5" strokeLinecap="round" className="flow-pulse stroke-ink" style={{ animationDelay: "800ms" }} />
+          <path d={mid(top, split, rEarly[0], rEarly[1])} pathLength={100} fill="none" strokeWidth="2.5" strokeLinecap="round" className="flow-pulse stroke-accent" />
+          <path d={mid(split, top + h, rLate[0], rLate[1])} pathLength={100} fill="none" strokeWidth="2.5" strokeLinecap="round" className="flow-pulse stroke-ink" style={{ animationDelay: "800ms" }} />
         </g>
       ) : null}
 
       <rect x={x0} y={top} width="12" height={split - top} rx="2" className="fill-accent" />
       <rect x={x0} y={split} width="12" height={top + h - split} rx="2" className="fill-ink/70" />
-      <rect x={x1} y={rPool[0]} width="12" height={rPool[1] - rPool[0]} rx="2" className="fill-accent" />
-      <rect x={x1} y={rOp[0]} width="12" height={rOp[1] - rOp[0]} rx="2" className="fill-ink/70" />
+      <rect x={x1} y={rEarly[0]} width="12" height={rEarly[1] - rEarly[0]} rx="2" className="fill-accent" />
+      <rect x={x1} y={rLate[0]} width="12" height={rLate[1] - rLate[0]} rx="2" className="fill-ink/70" />
 
       {side ? (
         <>
           <text x="0" y="112" className={MICRO}>
-            JobVault
+            The price
           </text>
           <text x="0" y="146" className="fill-ink text-[28px] tabular-nums" style={{ letterSpacing: "-0.02em" }}>
             {price}
@@ -425,29 +455,29 @@ function Split({
         </>
       ) : null}
 
-      <circle cx={tx + 10} cy={poolMid - 12} r="9.5" className="fill-bg stroke-accent/70" />
-      <text x={tx + 10} y={poolMid - 8.5} textAnchor="middle" className="fill-accent font-mono text-[10px] font-medium">
+      <circle cx={tx + 10} cy={earlyMid - 12} r="9.5" className="fill-bg stroke-accent/70" />
+      <text x={tx + 10} y={earlyMid - 8.5} textAnchor="middle" className="fill-accent font-mono text-[10px] font-medium">
         1
       </text>
-      <text x={tx + 28} y={poolMid - 8} className="fill-ink text-[13px]">
-        FloatPool
+      <text x={tx + 28} y={earlyMid - 8} className="fill-ink text-[13px]">
+        Released early
       </text>
-      <text x={tx} y={poolMid + 16} className="fill-accent text-[18px] tabular-nums">
-        {toPool}
+      <text x={tx} y={earlyMid + 16} className="fill-accent text-[18px] tabular-nums">
+        {early}
         <tspan dx="6" className="fill-faint text-[11px]">
-          advance + fee
+          by the customer
         </tspan>
       </text>
 
-      <circle cx={tx + 10} cy={opMid - 12} r="9.5" className="fill-bg stroke-line-strong" />
-      <text x={tx + 10} y={opMid - 8.5} textAnchor="middle" className="fill-ink font-mono text-[10px] font-medium">
+      <circle cx={tx + 10} cy={lateMid - 12} r="9.5" className="fill-bg stroke-line-strong" />
+      <text x={tx + 10} y={lateMid - 8.5} textAnchor="middle" className="fill-ink font-mono text-[10px] font-medium">
         2
       </text>
-      <text x={tx + 28} y={opMid - 8} className="fill-ink text-[13px]">
-        Operator
+      <text x={tx + 28} y={lateMid - 8} className="fill-ink text-[13px]">
+        At settlement
       </text>
-      <text x={tx} y={opMid + 16} className="fill-ink text-[18px] tabular-nums">
-        {toOperator}
+      <text x={tx} y={lateMid + 16} className="fill-ink text-[18px] tabular-nums">
+        {late}
         <tspan dx="6" className="fill-faint text-[11px]">
           the rest
         </tspan>
@@ -459,8 +489,8 @@ function Split({
 // ---------------------------------------------------------------- 1.4 the switch
 
 // What a pause stops (each reverts with EnforcedPause) and what it never touches.
-const WAYS_IN = ["JobVault.createJob(…)", "JobVault.fund(…)", "FloatPool.requestAdvance(…)", "FloatPool.deposit(…)"];
-const WAYS_OUT = ["JobVault.acceptDelivery(…)", "JobVault.finalizeDelivery(…)", "JobVault.refund(…)", "JobVault.cancel(…)"];
+const WAYS_IN = ["createJob(…)", "fund(…) · postJob(…)", "claimJob(…)", "requestAdvance(…)", "releaseAdvance(…)"];
+const WAYS_OUT = ["acceptDelivery(…)", "finalizeDelivery(…)", "refund(…)", "declineAdvance(…)", "cancel(…) · cancelPosted(…)"];
 
 function Lane({ fn, blocked }: { fn: string; blocked: boolean }) {
   return (
@@ -488,7 +518,7 @@ function PauseFigure() {
           type="button"
           role="switch"
           aria-checked={paused}
-          aria-label="Pause the contracts in this drawing"
+          aria-label="Pause JobVault in this drawing"
           onClick={() => setPaused((v) => !v)}
           className="group inline-flex min-h-11 items-center gap-3"
         >
@@ -539,15 +569,14 @@ function PauseFigure() {
 // ---------------------------------------------------------------- the section
 
 export function Enforced() {
-  const got = useApi<Pool>("/api/pool");
+  const got = useApi<Rules>("/api/rules");
   const health = useHealth();
   // Explorer links only where the addresses are real on BscScan: never on the local demo chain,
   // and not until /health has said which chain this is.
   const explorer = !!health && health.chainId !== LOCAL_CHAIN;
-  const read: PoolRead = !got || got.state === "loading" ? { state: "loading" } : got.state === "problem" ? { state: "problem" } : { state: "ok", pool: got.data };
-  const pool = read.state === "ok" ? read.pool : null;
-  const vault = { href: explorer ? pool?.jobVault.url : null, label: "JobVault on BscScan" };
-  const floatPool = { href: explorer ? pool?.floatPool.url : null, label: "FloatPool on BscScan" };
+  const read: RulesRead = !got || got.state === "loading" ? { state: "loading" } : got.state === "problem" ? { state: "problem" } : { state: "ok", rules: got.data };
+  const rules = read.state === "ok" ? read.rules : null;
+  const vault = { href: explorer ? rules?.jobVault.url : null, label: "JobVault on BscScan" };
   const { ref, n } = useRunOnce<HTMLDivElement>();
 
   return (
@@ -555,46 +584,42 @@ export function Enforced() {
       <SplitHeader
         id="enforced-title"
         title={<TwoTone a="Enforced in code." b="Not in a policy." stack />}
-        lead="Each rule below is code in JobVault and FloatPool. Neither contract can be upgraded, and no admin setting turns a rule off."
+        lead="Each rule below is code in JobVault. The contract cannot be upgraded, and no admin setting turns a rule off."
       />
 
       <div ref={ref} className="mt-12 grid overflow-hidden card rounded-frame border border-line md:mt-18 lg:grid-cols-2">
         <Fig
           n="1.1"
-          contract="JobVault + FloatPool"
           link={vault}
-          title={`No ${AGENT_ID}, no job, no advance`}
-          body={`A wallet without an ${AGENT_ID} cannot create a job, fund one or draw an advance. The two parties must hold different ${AGENT_ID}s.`}
+          title={`No ${AGENT_ID}, no job, no ask, no release`}
+          body={`A wallet without an ${AGENT_ID} cannot create, fund or claim a job, ask for part of the price early or release it. The two parties must hold different ${AGENT_ID}s.`}
           className="border-b border-line lg:border-r"
         >
           <GateFigure n={n} />
         </Fig>
         <Fig
           n="1.2"
-          contract="FloatPool + JobVault"
-          link={floatPool}
+          link={vault}
           title="Ceilings fixed in the bytecode"
-          body="Constants, so no transaction can raise them. Exposure is what is out plus every write-off, so losses use it up for good."
+          body={`Constants, so no transaction can raise them. A record grows only through credited jobs, and every write-off comes off the ${AGENT_ID}'s limit for good.`}
           className="border-b border-line"
         >
           <CeilingsFigure read={read} n={n} />
         </Fig>
         <Fig
           n="1.3"
-          contract="JobVault"
           link={vault}
-          title="The pool is repaid first"
-          body="On settlement the advance and its 2% fee go to FloatPool, then the operator gets the rest, in the same transaction."
+          title="Early and late add up to the price"
+          body="Only the customer can release part of the price early. At settlement JobVault pays the operator the rest, so the two payments always add up to the price."
           className="border-b border-line lg:border-b-0 lg:border-r"
         >
-          <WaterfallFigure n={n} />
+          <PaymentsFigure n={n} />
         </Fig>
         <Fig
           n="1.4"
-          contract="JobVault + FloatPool"
           link={vault}
           title="A pause never blocks an exit"
-          body={`A pause stops new jobs, funding, advances and deposits, nothing else. Settling, refunding and cancelling keep working.`}
+          body="A pause stops new jobs, funding, claims, asks and releases, nothing else. Declining, settling, refunding and cancelling keep working."
         >
           <PauseFigure />
         </Fig>

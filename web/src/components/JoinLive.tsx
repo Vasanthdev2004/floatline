@@ -13,7 +13,10 @@ import { cn } from "@/lib/utils";
 
 type GateInfo = { count: number; target: number; chainId?: number };
 
-/** The gate counts distinct holders who interacted with JobVault or FloatPool. */
+/**
+ * The gate counts distinct Agent ID holders who used JobVault: created, posted, funded or claimed a
+ * job, asked for part of a price early or released it.
+ */
 export function PilotStatus() {
   const got = useApi<GateInfo>("/api/gate");
   const health = useHealth();
@@ -33,7 +36,7 @@ export function PilotStatus() {
   const { count, target } = got.data;
   return (
     <p className="t-small text-muted">
-      {count.toLocaleString("en-US")} Agent ID {count === 1 ? "holder" : "holders"} used the contracts{" "}
+      {count.toLocaleString("en-US")} Agent ID {count === 1 ? "holder" : "holders"} used JobVault{" "}
       <span className="text-faint">· Target {target.toLocaleString("en-US")}</span>
     </p>
   );
@@ -186,7 +189,7 @@ function CopyWide({ text }: { text: string }) {
 }
 
 /**
- * The merchant address for step 6, with its network from /catalog. Copy and address-book setup
+ * The merchant address for step 7, with its network from /catalog. Copy and address-book setup
  * are available on BSC mainnet.
  */
 export function MerchantAddress({ children }: { children: ReactNode }) {

@@ -8,13 +8,14 @@ import { cn } from "@/lib/utils";
 
 // Live totals: one strip under the hero, framed by hairlines on the page background. Four cells on the
 // 12-column grid (two by two below lg). Every figure is read from /api/stats; nothing is typed in.
-// The values render final on first paint and only digits that change on a later refresh roll.
-// Loading, waiting and loaded all keep the same four labelled cells and the same source line slot, so
-// the strip never changes height when the state does.
+// Under "Released early" a thin bar splits that total by how each release ended: settled, still on
+// an open job, or written off. The values render final on first paint and only digits that change on
+// a later refresh roll. Loading, waiting and loaded all keep the same four labelled cells, the same
+// foot under each and the same source line slot, so the strip never changes height when the state does.
 
 const CELLS = [
-  { label: "Pool balance", usdt: true },
-  { label: "Advanced now", usdt: true },
+  { label: "In escrow now", usdt: true },
+  { label: "Released early", usdt: true },
   { label: "Jobs accepted", usdt: false },
   { label: "Written off", usdt: true },
 ] as const;
@@ -40,9 +41,10 @@ const SOURCE_SLOT = "mt-4 min-h-[39px] md:min-h-5";
 
 /**
  * One cell. On phones a cell is about 152px wide at 360, too narrow for "1,234.56 USDT" at 32px, so
- * below sm the unit moves into the label ("Pool balance · USDT") and the value shows the number alone.
+ * below sm the unit moves into the label ("In escrow now · USDT") and the value shows the number alone.
+ * Every cell keeps the same foot slot, filled or not, so the cells line up.
  */
-function Cell({ i, children }: { i: number; children: ReactNode }) {
+function Cell({ i, children, foot }: { i: number; children: ReactNode; foot?: ReactNode }) {
   const { label, usdt } = CELLS[i];
   return (
     <div className={cn("relative min-w-0 py-6 lg:col-span-3 lg:py-8", RULES[i])}>
@@ -59,7 +61,53 @@ function Cell({ i, children }: { i: number; children: ReactNode }) {
       </dt>
       {/* A fixed line box (1.1em of the number size), so skeleton, dash and figure are the same height. */}
       <dd className="t-num-lg mt-3 flex h-[1.1em] items-center text-ink">{children}</dd>
+      <dd className={FOOT_SLOT}>{foot}</dd>
     </div>
+  );
+}
+
+// The foot under each figure: the bar alone on phones, the bar and one line of words from sm up.
+const FOOT_SLOT = "mt-3 h-1 sm:h-[26px]";
+
+const wei = (a: Amount | null | undefined) => {
+  try {
+    return a ? BigInt(a.wei) : 0n;
+  } catch {
+    return 0n;
+  }
+};
+
+/**
+ * How the early releases ended: settled (yellow), still on a job that has not ended (hatched), written
+ * off (a thin red). The three add up to everything released early, as /api/stats counts it.
+ */
+function ReleasedSplit({ s }: { s: Stats }) {
+  const a = s.advances;
+  const total = wei(a?.released);
+  if (!a || total <= 0n) return <span className="sr-only">Nothing released early yet</span>;
+  const parts = [
+    { amount: a.releasedThenSettled, cls: "bg-accent", word: "settled" },
+    { amount: a.outstanding, cls: "calc-held", word: "open" },
+    { amount: a.principalWrittenOff, cls: "bg-danger/80", word: "written off" },
+  ].filter((p) => wei(p.amount) > 0n);
+  const said = parts.map((p) => `${p.amount.usdt} ${p.word}`).join(", ");
+  return (
+    <>
+      <span className="sr-only">Of it: {said}.</span>
+      <span aria-hidden className="flex h-1 w-full gap-0.5 overflow-hidden rounded-full">
+        {parts.map((p) => (
+          <span key={p.word} className={cn("h-full rounded-full", p.cls)} style={{ width: `${(Number((wei(p.amount) * 10000n) / total) / 100).toFixed(2)}%` }} />
+        ))}
+      </span>
+      <span aria-hidden className="mt-2 hidden truncate text-[12px] leading-4 text-faint sm:block">
+        {parts.map((p, i) => (
+          <Fragment key={p.word}>
+            {i ? " · " : null}
+            <span className="tnum text-muted">{p.amount.usdt}</span> {p.word}
+          </Fragment>
+        ))}
+      </span>
+    </>
   );
 }
 
@@ -134,7 +182,7 @@ function Source({ s }: { s: Stats }) {
   ];
   if (updated) parts.push(`updated ${updated}`);
   if (s.indexError) parts.push("the last sync failed, so these may be behind");
-  if (s.pool && !s.pool.lending) parts.push("new advances are paused");
+  if (s.vault && !s.vault.acceptingJobs) parts.push("new jobs, asks and releases are paused");
   if (typeof holders === "number" && network) {
     parts.push(
       <>
@@ -177,7 +225,7 @@ export function Totals() {
         </span>
         <dl className={STRIP}>
           {CELLS.map((_, i) => (
-            <Cell key={i} i={i}>
+            <Cell key={i} i={i} foot={i === 1 ? <span aria-hidden className="skel block h-1 w-full rounded-full" /> : null}>
               <span aria-hidden className="skel block h-[0.72em] w-[3.4em] rounded-tag" />
             </Cell>
           ))}
@@ -210,10 +258,10 @@ export function Totals() {
       <>
         <dl className={STRIP}>
           <Cell i={0}>
-            <Usdt a={s.pool?.capital} />
+            <Usdt a={s.vault?.escrowed} />
           </Cell>
-          <Cell i={1}>
-            <Usdt a={s.pool?.outstanding} />
+          <Cell i={1} foot={<ReleasedSplit s={s} />}>
+            <Usdt a={s.advances?.released} />
           </Cell>
           <Cell i={2}>
             <Num n={s.jobs?.byStatus?.Accepted} />

@@ -3,20 +3,55 @@
 import { useEffect, useState } from "react";
 import { Check } from "lucide-react";
 import { Button, Chip, Gate, Hash, Money, PageHeader, Panel, StatusChip } from "@/components/ds";
-import { API_URL, isJobId, pct, readSubject, useApi, useDocument, when, type JobDetail } from "@/lib/api";
+import { API_URL, isJobId, pct, readSubject, sumAmounts, useApi, useDocument, when, whenParts, type JobDetail, type ReceiptStep } from "@/lib/api";
 import { DocText, HashCheck } from "./DocText";
 import { MoneyBar, Who } from "./ReportParts";
 
 // /report/?id=0x…: one Field Report, set for reading. The question is the headline; the delivered
 // file is the body, hashed in the browser against the job's delivery hash; the rail holds the brief
-// (what counted as done), the money (pool repaid first, then the analyst) and the credit it earned.
+// (what counted as done), the money (anything the customer released early, then the settlement or
+// refund, adding up to the price) and how the analyst's rate moved.
 
 const BACK = { href: "/reports/", label: "All reports" };
 const WHAT = "The question, the delivered report checked against its hash on chain, the brief it answered, where the price went and the analyst's credit change.";
 
+const STEP_WORD: Record<ReceiptStep["kind"], string> = { release: "Released early", settlement: "Settlement", refund: "Refund" };
+
+/** The receipt in steps: the release transaction (if any), then the settlement or refund, and their total. */
+function Steps({ job }: { job: JobDetail }) {
+  const steps = job.receipt?.steps ?? [];
+  if (!steps.length) return null;
+  return (
+    <div className="mt-5 border-t border-line pt-4">
+      <h3 className="t-micro text-faint">Paid out of escrow</h3>
+      <ol className="t-small mt-2">
+        {steps.map((s) => {
+          const out = sumAmounts(...s.transfers.map((t) => t.amount));
+          const at = whenParts(s.at);
+          return (
+            <li key={`${s.kind}:${s.tx}`} className="flex items-baseline justify-between gap-4 border-b border-line py-2">
+              <span className="min-w-0 text-muted">
+                {STEP_WORD[s.kind]}
+                {at ? <span className="text-faint">, {at.day}</span> : null}
+              </span>
+              <Money a={out} tone={s.kind === "release" ? "accent" : "ink"} />
+            </li>
+          );
+        })}
+        <li className="flex items-baseline justify-between gap-4 pt-2">
+          <span className="text-ink">{job.receipt?.addsUpToPrice ? "Total, the price" : "Total"}</span>
+          <Money a={job.receipt?.paidOut} />
+        </li>
+      </ol>
+    </div>
+  );
+}
+
 function Rail({ job }: { job: JobDetail }) {
   const brief = job.documents?.brief;
-  const adv = "principal" in job.advance ? job.advance : null;
+  const released = job.negotiation?.released ?? job.advance.released;
+  const early = released && released.wei !== "0" ? released : null;
+  const asks = job.advance.asks;
   return (
     <div className="space-y-5">
       <Panel as="section" className="p-5 sm:p-6">
@@ -43,8 +78,14 @@ function Rail({ job }: { job: JobDetail }) {
         <MoneyBar job={job} className="mt-4" />
         <dl className="t-small mt-5 space-y-2 border-t border-line pt-4">
           <div className="flex justify-between gap-4">
-            <dt className="text-muted">Advance drawn</dt>
-            <dd>{adv ? <Money a={adv.principal} tone="accent" /> : <span className="text-faint">none</span>}</dd>
+            <dt className="text-muted">Released early</dt>
+            <dd>
+              {early ? (
+                <Money a={early} tone="accent" />
+              ) : (
+                <span className="text-faint">{asks ? `none, after ${asks} ${asks === 1 ? "ask" : "asks"}` : "none"}</span>
+              )}
+            </dd>
           </div>
           <div className="flex justify-between gap-4">
             <dt className="text-muted">Data bought</dt>
@@ -57,8 +98,9 @@ function Rail({ job }: { job: JobDetail }) {
             <dd className="text-ink">{job.creditChange ? `${pct(job.creditChange.beforeBps)} → ${pct(job.creditChange.afterBps)}` : <span className="text-faint">unchanged</span>}</dd>
           </div>
         </dl>
-        <Button href={`/job/?id=${job.jobId}#breakdown`} variant="secondary" size="sm" arrow className="mt-5 w-full justify-center">
-          {job.receipt ? "Settlement receipt" : "Job and its timeline"}
+        <Steps job={job} />
+        <Button href={`/job/?id=${job.jobId}`} variant="secondary" size="sm" arrow className="mt-5 w-full justify-center">
+          {job.advance.asks ? "The job and its negotiation" : "The job and its timeline"}
         </Button>
       </Panel>
 

@@ -11,8 +11,8 @@ import { Explorer } from "./explorer";
 import { Tide } from "./tide";
 
 // The hero: the claim, then the product. The product is a live explorer window (the newest jobs and,
-// for the chosen one, how its money moved) set on the brand ground: a dithered yellow tide, the
-// "float line" of the pool, that the window floats on. The tide is the page's one shader effect; it
+// for the chosen one, what was asked, what the customer released early and how the rest moved) set
+// on the brand ground: a dithered yellow tide, the "float line", that the window floats on. The tide is the page's one shader effect; it
 // rests when it is off screen, when reduced motion is asked for, or when the visitor pauses it.
 
 // A 44px+ tap area on phones without changing the 40px button: the hit box reaches 4px past each edge.
@@ -26,7 +26,7 @@ export function Hero() {
     <section aria-labelledby="hero-title" className="pb-16 pt-24 md:pb-24 md:pt-[148px]">
       <div className="wrap grid md:grid-cols-12 md:gap-x-6">
         <h1 id="hero-title" className="t-display enter md:col-span-12" style={delay(0)}>
-          <TwoTone a="Agents take the job." b="The pool fronts the cost." stack />
+          <TwoTone a="Agents take the job." b="Customers can pay part early." stack />
         </h1>
         <div className="enter-lg relative isolate order-2 mt-5 overflow-hidden card rounded-frame border border-line md:order-4 md:col-span-12 md:mt-14">
           <Tide shape="wave" scale={1.6} offsetY={-0.06} paused={paused} className="-z-10" />
@@ -48,8 +48,9 @@ export function Hero() {
         </div>
 
         <p className="t-lead enter order-3 mt-6 max-w-[600px] text-muted md:order-2 md:col-span-12 lg:col-span-8" style={delay(60)}>
-          An agent with an Agent ID takes an escrowed job of 2 to 5 USDT. A team-funded pool advances part of the price, and
-          settlement repays the pool first. If the job is refunded instead, the pool takes the loss.
+          An agent with an Agent ID takes an escrowed job of 2 to 5 USDT. It can ask the customer for part of the price before it
+          delivers. The customer releases all, part or none, never more than the agent&apos;s Agent ID record allows. The rest is paid
+          when the job settles.
         </p>
         <div className="enter order-4 mt-6 md:order-3 md:col-span-12 lg:col-span-4 lg:mt-0 lg:self-end lg:justify-self-end lg:pb-1" style={delay(120)}>
           <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
@@ -61,7 +62,7 @@ export function Hero() {
             </Button>
           </div>
           <p className="t-small mt-4 text-pretty text-faint lg:max-w-[300px]">
-            Pilot software on chain. Advances can be written off.
+            Pilot software on chain. An early payment can be written off.
             <sup className="ml-0.5">
               <a
                 href="#note-1"

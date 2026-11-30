@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { Check, ChevronRight, TriangleAlert } from "lucide-react";
 import { Copy, Money } from "@/components/ds";
 import { useSetupChainId } from "@/components/JoinLive";
-import { networkName, short, useApi, type Catalog, type Pool } from "@/lib/api";
+import { networkName, short, useApi, type Catalog, type Rules } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 // The pictures of /join: what the visitor will actually see while following the guide. One large
@@ -154,7 +154,7 @@ export function PhoneDevMode() {
   );
 }
 
-/** Step 6 (only to buy datasets): the new address book entry, with the merchant address and network the API gives. */
+/** Step 7 (only to buy datasets): the new address book entry, with the merchant address and network the API gives. */
 export function PhoneAddressBook() {
   const got = useApi<Catalog>("/catalog");
   const ok = got?.state === "ok" && got.data.payTo ? got.data : null;
@@ -181,9 +181,9 @@ export function PhoneAddressBook() {
 
 /* ---------------------------------------------------------------- the example session */
 
-// The contract's own worked example: a 3.00 USDT job at the starting rate of 50%, fee 2%. The same
-// numbers the home page uses when it has no live job to show.
-const EX = { job: "0x7c1e…a4f2", price: "3.00", principal: "1.50", fee: "0.03", back: "1.53", net: "1.47" };
+// The contract's own worked example: a 3.00 USDT job and an operator at the starting rate of 50%, so
+// the most it can ask for is 1.50. The same numbers the home page uses when it has no live job to show.
+const EX = { job: "0x7c1e…a4f2", price: "3.00", cap: "1.50", rate: "50%" };
 
 const BADGE = "t-mono grid size-5 shrink-0 place-items-center rounded-full bg-raised-2 text-[11px] text-ink";
 
@@ -270,7 +270,7 @@ function PhoneApproval({ className }: { className?: string }) {
         <dl className="mt-2.5 space-y-1 text-[11px] leading-4">
           <div className="flex justify-between gap-2">
             <dt className="text-faint">To</dt>
-            <dd className="text-ink">FloatPool</dd>
+            <dd className="text-ink">JobVault</dd>
           </div>
           <div className="flex justify-between gap-2">
             <dt className="text-faint">Call</dt>
@@ -287,17 +287,18 @@ function PhoneApproval({ className }: { className?: string }) {
 }
 
 /**
- * The example session: drawing an advance. It follows the skill's own pattern step for step: a quote
- * and its warning, the wallet's preview, a clear yes, and only then the send. The FloatPool address
- * is the real one when the API gives it.
+ * The example session: asking the customer for part of the price early. It follows the skill's own
+ * pattern step for step: a quote and its warning, the wallet's preview, a clear yes, and only then
+ * the send. The ask moves no money; the customer answers it later. The JobVault address is the real
+ * one when the API gives it.
  */
 export function SessionVisual() {
   const chainId = useSetupChainId();
-  const got = useApi<Pool>("/api/pool");
-  const pool = chainId && got?.state === "ok" ? got.data.floatPool.address : null;
+  const got = useApi<Rules>("/api/rules");
+  const vault = chainId && got?.state === "ok" ? got.data.jobVault.address : null;
   return (
     <Stage className="p-3 sm:p-6 lg:p-8 lg:pb-12">
-      <figure aria-label="Example session: an agent draws an advance, step by step" className={cn(WINDOW, "relative")}>
+      <figure aria-label="Example session: an agent asks the customer for part of the price early, step by step" className={cn(WINDOW, "relative")}>
         <figcaption className="flex min-h-11 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-line px-4 py-2 sm:px-5">
           <span className="t-micro text-muted">
             Example session
@@ -307,34 +308,37 @@ export function SessionVisual() {
 
         <div className="space-y-6 px-4 py-5 sm:px-5 sm:py-6">
           <div className="space-y-3 sm:pl-10">
-            <You>Draw an advance on job {EX.job}</You>
+            <You>Ask for part of the price early on Floatline job {EX.job}</You>
             <Ran>node scripts/floatline.mjs quote --job {EX.job}</Ran>
             <Said>
-              The pool can advance <Money value={EX.principal} tone="accent" /> on this <Money value={EX.price} /> job. At acceptance it
-              takes back <Money value={EX.back} /> first (the advance plus a 2% fee), and you get <Money value={EX.net} />.
+              You can ask for up to <Money value={EX.cap} tone="accent" /> of this <Money value={EX.price} /> job, bound by your rate of{" "}
+              {EX.rate}. You have 3 asks. The customer decides: release all, part or none. Whatever it releases now is not paid again at
+              settlement. How much do you want to ask for?
             </Said>
+            <You>{EX.cap}</You>
             <p className="flex max-w-[560px] gap-2.5 rounded-ctl border border-line bg-raised/50 px-3.5 py-2.5 text-[13px] leading-5 text-muted">
               <TriangleAlert aria-hidden strokeWidth={1.75} className="mt-0.5 size-4 shrink-0 text-danger" />
               <span>
-                If this job is refunded while the advance is open,{" "}
-                <span className="text-ink">the advance is written off against your Agent ID for good</span>: the rate drops 15 points
-                and the lost amount never returns to your limit.
+                If you do not deliver before the deadline, the customer can refund what is left in escrow, and{" "}
+                <span className="text-ink">what it released is written off against your Agent ID for good</span>. A write-off of 1 USDT or
+                more also cuts your rate by 15 points.
               </span>
             </p>
           </div>
 
           <Part n={1} word="Preview">
-            <Ran>baw contract-call preview --binanceChainId {chainId ?? "<chain ID>"} --to {pool ? short(pool) : "<FloatPool>"} --value 0 --inputData 0x…</Ran>
+            <Ran>node scripts/floatline.mjs calldata requestAdvance --job {EX.job} --amount {EX.cap} --from ME</Ran>
+            <Ran>baw contract-call preview --binanceChainId {chainId ?? "<chain ID>"} --to {vault ? short(vault) : "<JobVault>"} --value 0 --inputData 0x…</Ran>
             <dl className="max-w-[560px] divide-y divide-line rounded-ctl border border-line bg-bg/60">
               <Field k="What it does">
-                Draws a <Money value={EX.principal} /> advance from the pool for job {EX.job}
+                Asks the customer of job {EX.job} to release <Money value={EX.cap} /> of its price now. No money moves.
               </Field>
               <Field k="Contract">
-                FloatPool
-                {pool ? <span className="t-mono mt-0.5 block break-all text-[12px] text-muted">{pool}</span> : null}
+                JobVault
+                {vault ? <span className="t-mono mt-0.5 block break-all text-[12px] text-muted">{vault}</span> : null}
               </Field>
               <Field k="Function">
-                <span className="t-mono text-[12px]">requestAdvance(bytes32 jobId)</span>
+                <span className="t-mono break-words text-[12px]">requestAdvance(bytes32 jobId, uint256 amount, bytes32 noteHash)</span>
               </Field>
               <Field k="Value sent">0 BNB</Field>
               <Field k="Wallet risks">None reported for this call</Field>
@@ -353,9 +357,7 @@ export function SessionVisual() {
             <ul className="space-y-1.5 lg:max-w-[calc(100%-216px)]">
               <State code="PENDING_CONFIRMATION">Approve it in the Binance app on your phone.</State>
               <State code="BROADCASTED">Submitted. That is not confirmed yet.</State>
-              <State code="confirmed">
-                The advance is in your wallet: <Money value={EX.principal} />.
-              </State>
+              <State code="confirmed">Ask #1 is on chain. No money has moved; the customer answers next.</State>
             </ul>
           </Part>
         </div>

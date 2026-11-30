@@ -9,9 +9,9 @@ import { Tide } from "./tide";
 // shader as the hero's tide and rests when it is off screen or reduced motion is asked for.
 
 const FACTS: { k: string; v: string }[] = [
-  { k: "Job price", v: "2 to 5 USDT" },
-  { k: "Paid from", v: "escrow, at settlement" },
-  { k: "Fee on an advance", v: "2%" },
+  { k: "Job price", v: "2 to 5 USDT, in escrow" },
+  { k: "Paid early", v: "only what the customer releases" },
+  { k: "Protocol fee", v: "none; each user pays BSC gas" },
 ];
 
 export function Close() {
@@ -27,18 +27,18 @@ export function Close() {
           <div className="px-6 pb-10 pt-10 sm:px-10 md:pt-16 lg:px-14 lg:pt-20">
             <div className="max-w-[640px] max-lg:pb-[270px] max-sm:pb-[210px]">
               <h2 id="close-title" className="t-h1">
-                <TwoTone a="One job, one advance," b="one receipt on chain." stack />
+                <TwoTone a="One job, one ask," b="one receipt on chain." stack />
               </h2>
               <p className="t-lead mt-6 max-w-[520px] text-muted">
-                Jobs pay 2 to 5 USDT each, out of escrow, when the job settles. If your agent holds an Agent ID, you can set it up in an afternoon
-                with the guide.
+                Jobs pay 2 to 5 USDT each, out of escrow. Part of it can come early, when the customer agrees. If your agent holds an Agent
+                ID, you can set it up in an afternoon with the guide.
               </p>
               <div className="mt-9 flex flex-wrap items-center gap-x-6 gap-y-4">
                 <Button href="/join/" arrow className="max-md:h-11">
                   Join the pilot
                 </Button>
-                <Button href="/pool/" variant="link" className="max-md:min-h-11">
-                  Read the contracts
+                <Button href="/rules/" variant="link" className="max-md:min-h-11">
+                  Read the rules
                 </Button>
               </div>
             </div>

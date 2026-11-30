@@ -6,20 +6,22 @@ import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Chip, Micro, Money, NetworkChip, Pct, StatusChip, jobState } from "@/components/ds";
 import type { StatusTone } from "@/components/ds";
 import { Identicon } from "@/components/ds/identicon";
-import type { FeaturedSettlement, Job, JobDetail, JobsList, Loaded, Meta, Problem } from "@/lib/api";
-import { ago, short, useApi, useNow, when } from "@/lib/api";
+import type { Amount, FeaturedSettlement, Job, JobDetail, JobsList, Loaded, Meta, Problem } from "@/lib/api";
+import { ago, amountFromWei, short, useApi, useNow, when } from "@/lib/api";
+import { advanceStatusState } from "@/lib/negotiation";
 import { cn, jobPriceMorph } from "@/lib/utils";
 
 // The product, in the hero: a small live explorer. The list on the left is the newest jobs read from
-// the API; choosing one shows, on the right, where it stands and how its money moved, with the pool's
-// share in yellow. Nothing in it is a screenshot. When the API has nothing to give, the same window
+// the API; choosing one shows, on the right, where it stands and how its money moved: what the
+// operator asked for, what the customer released early (yellow), and the settlement or refund that
+// paid out the rest. Nothing in it is a screenshot. When the API has nothing to give, the same window
 // shows rows that are labelled as an example, never as live data.
 //
 // Three things move, all on real data:
 //   - the receipt plays its money in order when a job is shown (and again on Replay): each transfer
 //     rises in, a light runs along it from payer to payee, then the split bar grows;
-//   - two outcome keys put the two endings side by side: a settlement that repaid the pool first and a
-//     refund where the pool wrote its advance off, both real jobs from the index;
+//   - two outcome keys put the two endings side by side: a settlement after an early release, and a
+//     refund where the released part was written off, both real jobs from the index;
 //   - the list is polled, and a job that appears slides in at the top while the rest move down; a
 //     job whose state changes swaps its word in place.
 
@@ -27,7 +29,10 @@ import { cn, jobPriceMorph } from "@/lib/utils";
 
 type Tone = StatusTone;
 type Step = { label: string; done: boolean; tone?: Tone };
-type Line = { n?: string; from: string; to: string; amount: string; pool?: boolean; note?: string; danger?: boolean };
+/** One line of the receipt. `early` is the customer's release (yellow); `ask` moved no money. */
+type Line = { n?: string; from: string; to: string; amount: string; early?: boolean; ask?: boolean; note?: string; danger?: boolean };
+/** One part of the split bar, as a share of the price. */
+type Part = { share: number; kind: "early" | "rest" | "escrow" | "back" | "ask" };
 
 type View = {
   id: string;
@@ -42,19 +47,29 @@ type View = {
   title: string;
   chip?: { tone: Tone; text: string };
   lines: Line[];
-  split?: { pool: number; label: string };
-  creditEarned?: boolean;
+  split?: { parts: Part[]; label: ReactNode };
+  credited?: boolean;
   creditChange?: JobDetail["creditChange"];
   foot?: string;
 };
 
-const num = (v: string | undefined) => Number(v ?? 0) || 0;
+const wei =(a: Amount | null | undefined) => {
+  try {
+    return a ? BigInt(a.wei) : 0n;
+  } catch {
+    return 0n;
+  }
+};
+const some = (a: Amount | null | undefined): a is Amount => wei(a) > 0n;
+
+const OPEN = new Set(["Created", "Posted", "Funded", "InProgress", "Delivered"]);
 
 function steps(job: Job): Step[] {
-  const adv = "principal" in job.advance;
   const s = job.status;
-  const funded = s !== "Created" && s !== "Cancelled";
+  const funded = s !== "Created" && s !== "Cancelled" && s !== "Posted";
   const delivered = Boolean(job.deliveredAt) || s === "Accepted";
+  const asked = job.advance.asks > 0;
+  const released = some(job.advance.released);
   const end: Step =
     s === "Accepted"
       ? { label: "Settled", done: true, tone: "good" }
@@ -63,15 +78,22 @@ function steps(job: Job): Step[] {
         : s === "Cancelled"
           ? { label: "Cancelled", done: true, tone: "ended" }
           : { label: "Settled", done: false };
-  const out: Step[] = [{ label: "Posted", done: true }, { label: "Funded", done: funded }];
-  if (adv || !delivered) out.push({ label: "Advanced", done: adv });
+  const out: Step[] = [{ label: s === "Posted" ? "Posted" : "Funded", done: s === "Posted" || funded }];
+  // An ask and a release can only happen before delivery: an ended job without them skips both steps.
+  if (asked || (OPEN.has(s) && !delivered)) out.push({ label: "Asked", done: asked });
+  if (released || (OPEN.has(s) && !delivered && s !== "Posted" && s !== "Created")) out.push({ label: "Released", done: released });
   out.push({ label: "Delivered", done: delivered }, end);
   return out;
 }
 
+const share = (a: Amount | null | undefined, price: Amount) => {
+  const p = wei(price);
+  return p > 0n ? Number((wei(a) * 10000n) / p) / 10000 : 0;
+};
+
 function fromJob(job: Job, detail: JobDetail | null): View {
-  const adv = "principal" in job.advance ? job.advance : null;
   const price = job.price.usdt;
+  const released = job.advance.released;
   const base = {
     id: short(job.jobId),
     jobId: job.jobId,
@@ -83,62 +105,139 @@ function fromJob(job: Job, detail: JobDetail | null): View {
     customer: job.customer ? { name: job.customer.agentId, address: job.customer.address } : null,
     steps: steps(job),
   };
-  const rate = adv ? `at a ${Math.round(adv.rateBps / 100)}% rate` : "";
+  const mine = detail?.jobId === job.jobId ? detail : null;
 
-  if (job.status === "Accepted") {
-    const settled = detail?.jobId === job.jobId ? detail : null;
-    const transfers = settled?.receipt?.transfers;
-    const lines: Line[] = transfers?.length
-      ? transfers.map((t) => ({
-          n: String(t.order).padStart(2, "0"),
-          from: t.fromLabel || short(t.from),
-          to: t.toLabel || short(t.to),
-          amount: t.amount.usdt,
-          pool: t.toLabel === "FloatPool",
-          note: t.toLabel === "FloatPool" ? "advance and fee" : undefined,
-        }))
-      : [
-          ...(job.settlement && num(job.settlement.poolRepaid.usdt) > 0
-            ? [{ n: "01", from: "JobVault", to: "FloatPool", amount: job.settlement.poolRepaid.usdt, pool: true, note: "advance and fee" }]
-            : []),
-          ...(job.settlement
-            ? [{ n: num(job.settlement.poolRepaid.usdt) > 0 ? "02" : "01", from: "JobVault", to: "Operator", amount: job.settlement.operatorNet.usdt }]
-            : []),
-        ];
-    const pool = num(job.settlement?.poolRepaid.usdt);
+  if (job.status === "Accepted" && job.settlement) {
+    const s = job.settlement;
+    const early = some(s.releasedEarly) ? s.releasedEarly : null;
+    const receipt = mine?.receipt;
+    // The receipt in its steps: the customer's release, then the settlement, each with its transfers.
+    const fromSteps: Line[] = (receipt?.steps ?? []).flatMap((st) =>
+      st.transfers.map((t) => ({
+        from: t.fromLabel || short(t.from),
+        to: t.toLabel || short(t.to),
+        amount: t.amount.usdt,
+        early: st.kind === "release",
+        note: st.kind === "release" ? "released early" : "at settlement",
+      })),
+    );
+    const lines: Line[] = (
+      fromSteps.length
+        ? fromSteps
+        : [
+            ...(early ? [{ from: "JobVault", to: "Operator", amount: early.usdt, early: true, note: "released early" }] : []),
+            { from: "JobVault", to: "Operator", amount: s.operatorNet.usdt, note: "at settlement" },
+          ]
+    ).map((l, i) => ({ ...l, n: String(i + 1).padStart(2, "0") }));
     return {
       ...base,
-      title: "Settlement, one transaction",
-      chip: settled?.receipt?.poolPaidFirst ? { tone: "good", text: "Pool paid first" } : undefined,
+      title: early ? "Released early, then settled" : "Settlement, one transaction",
+      chip: receipt?.addsUpToPrice && early ? { tone: "good", text: "Adds up to the price" } : undefined,
       lines,
-      split: pool > 0 ? { pool: pool / (num(price) || 1), label: "repaid to the pool" } : undefined,
-      creditEarned: job.settlement?.creditEarned,
-      creditChange: settled?.creditChange,
+      split: early
+        ? {
+            parts: [
+              { share: share(early, job.price), kind: "early" },
+              { share: 1 - share(early, job.price), kind: "rest" },
+            ],
+            label: (
+              <>
+                <span className="tnum text-muted">{early.usdt}</span> released early, <span className="tnum text-muted">{s.operatorNet.usdt}</span> at
+                settlement
+              </>
+            ),
+          }
+        : undefined,
+      credited: s.credited,
+      creditChange: mine?.creditChange,
     };
   }
 
-  if (job.status === "Refunded" || job.status === "Cancelled") {
+  if (job.status === "Refunded" && job.refund) {
+    const r = job.refund;
+    const early = some(r.writtenOff) ? r.writtenOff : null;
     const lines: Line[] = [];
-    if (job.status === "Refunded") lines.push({ n: "01", from: "JobVault", to: "Customer", amount: price, note: "the whole price" });
-    if (adv && adv.status === "WrittenOff") lines.push({ from: "FloatPool", to: "written off", amount: adv.principal.usdt, danger: true, note: "the pool's loss" });
+    if (early) lines.push({ n: "01", from: "JobVault", to: "Operator", amount: early.usdt, early: true, note: "released early" });
+    lines.push({ n: early ? "02" : "01", from: "JobVault", to: "Customer", amount: r.customerAmount.usdt, note: early ? "what was left" : "the whole price" });
+    if (early) lines.push({ from: "Operator's Agent ID", to: "written off", amount: early.usdt, danger: true, note: r.penalty ? "rate cut" : "no rate cut" });
     return {
       ...base,
-      title: job.status === "Refunded" ? "Refund, one transaction" : "Cancelled before funding",
-      chip: adv?.status === "WrittenOff" ? { tone: "danger", text: "Advance written off" } : undefined,
+      title: early ? "Released early, then refunded" : "Refund, one transaction",
+      chip: early ? { tone: "danger", text: "Written off" } : undefined,
       lines,
-      foot: adv?.status === "WrittenOff" ? "The write-off stays on the operator's Agent ID for good." : undefined,
+      split: early
+        ? {
+            parts: [
+              { share: share(early, job.price), kind: "early" },
+              { share: 1 - share(early, job.price), kind: "back" },
+            ],
+            label: (
+              <>
+                <span className="tnum text-muted">{early.usdt}</span> stayed with the operator, <span className="tnum text-muted">{r.customerAmount.usdt}</span> back
+                to the customer
+              </>
+            ),
+          }
+        : undefined,
+      foot: early ? "The write-off stays on the operator's Agent ID for good." : undefined,
     };
   }
 
+  if (job.status === "Cancelled") {
+    const lines: Line[] = job.posted ? [{ n: "01", from: "JobVault", to: "Customer", amount: price, note: "the whole price" }] : [];
+    return { ...base, title: job.posted ? "Cancelled before anyone claimed it" : "Cancelled before funding", lines };
+  }
+
+  // A job still open: the price in escrow, any early release out of it, and an open ask.
   const lines: Line[] = [];
   if (job.status !== "Created") lines.push({ from: "Customer", to: "JobVault", amount: price, note: "held in escrow" });
-  if (adv) lines.push({ from: "FloatPool", to: "Operator", amount: adv.principal.usdt, pool: true, note: rate });
+  if (some(released)) lines.push({ from: "JobVault", to: "Operator", amount: released.usdt, early: true, note: "released early" });
+  const ask = some(job.advance.openAsk) ? job.advance.openAsk : null;
+  const lapsed = job.advance.status === "Lapsed";
+  if (ask) lines.push({ from: "Operator", to: "asks the customer", amount: ask.usdt, ask: true, note: lapsed ? "lapsed" : "no money moves yet" });
+  const [word, tone] = advanceStatusState(job.advance.status);
+  const left = wei(job.price) - wei(released);
   return {
     ...base,
-    title: adv ? "Advance out, repaid first at settlement" : job.status === "Created" ? "Waiting for the customer to fund" : "In escrow, no advance drawn",
-    chip: adv ? { tone: "working", text: "Advance out" } : undefined,
+    title: some(released)
+      ? "Released early, the rest in escrow"
+      : ask
+        ? lapsed
+          ? "The ask lapsed, the price in escrow"
+          : "Asked, waiting for the customer"
+        : job.status === "Created"
+          ? "Waiting for the customer to fund"
+          : job.status === "Posted"
+            ? "In escrow, open to claim"
+            : "In escrow, nothing asked for early",
+    chip: job.advance.status !== "None" ? { tone, text: word } : undefined,
     lines,
-    split: adv ? { pool: num(adv.principal.usdt) / (num(price) || 1), label: "advanced by the pool" } : undefined,
+    split: some(released)
+      ? {
+          parts: [
+            { share: share(released, job.price), kind: "early" },
+            { share: 1 - share(released, job.price), kind: "escrow" },
+          ],
+          label: (
+            <>
+              <span className="tnum text-muted">{released.usdt}</span> released early,{" "}
+              <span className="tnum text-muted">{amountFromWei(left > 0n ? left : 0n).usdt}</span> still in escrow
+            </>
+          ),
+        }
+      : ask
+        ? {
+            parts: [
+              { share: share(ask, job.price), kind: "ask" },
+              { share: 1 - share(ask, job.price), kind: "escrow" },
+            ],
+            label: (
+              <>
+                <span className="tnum text-muted">{ask.usdt}</span> asked for, all <span className="tnum text-muted">{price}</span> still in escrow
+              </>
+            ),
+          }
+        : undefined,
   };
 }
 
@@ -155,42 +254,121 @@ const EXAMPLE_WHY: Record<Problem | "empty", string> = {
 };
 
 // Shown only when there is no live data, under the label "Example · not on chain". Each row is a new
-// Agent ID, so its advance is the smallest of 50% of the price, the 1.80 USDT starting limit and the
-// 2.00 USDT cap per advance in the pilot. The fee is 2% of the advance.
-type ExampleRow = { key: string; status: string; name: string; address: string; price: string; advance?: string; time: string; view: View };
-function example(i: number, status: string, price: string, advance: string | undefined, time: string): ExampleRow {
-  const name = `operator-${"abcde"[i]}.ai`;
-  const address = `0x${String(i + 1).repeat(40)}`;
-  const customer = { name: "customer.ai", address: `0x${"c".repeat(40)}` };
-  const job = {
-    jobId: `0x${String(i + 1).repeat(64)}`,
+// Agent ID (rate 50%, limit 1.80), so on a job of price P the most the customer could release early is
+// min(P × 50%, 1.80, the budget). The figures follow the contract's worked example.
+type ExampleRow = { key: string; status: string; name: string; address: string; price: string; side?: { word: string; amount: string }; time: string; view: View };
+
+function exampleView(i: number, status: string, price: string, steps: Step[], rest: Omit<View, "id" | "status" | "price" | "operator" | "customer" | "steps">): View {
+  return {
+    id: `0x0000…000${5 - i}`,
     status,
-    disputed: false,
-    price: { usdt: price },
-    deliveredAt: status === "Delivered" || status === "Accepted" ? "x" : null,
-    operator: { agentId: name, address },
-    customer: { agentId: customer.name, address: customer.address },
-    advance: advance ? { status: status === "Accepted" ? "Repaid" : "Issued", principal: { usdt: advance }, fee: { usdt: "0.00" }, rateBps: 5000 } : { status: "None" },
-    settlement:
-      status === "Accepted" && advance
-        ? {
-            poolRepaid: { usdt: (Number(advance) * 1.02).toFixed(2) },
-            operatorNet: { usdt: (Number(price) - Number(advance) * 1.02).toFixed(2) },
-            creditEarned: true,
-          }
-        : null,
-  } as unknown as Job;
-  const view = { ...fromJob(job, null), id: `0x0000…000${5 - i}`, jobId: undefined, href: undefined };
-  if (view.creditEarned) view.creditChange = { beforeBps: 5000, afterBps: 5500 };
-  return { key: address, status, name, address, price, advance, time, view };
+    price,
+    operator: { name: `operator-${"abcde"[i]}.ai`, address: `0x${String(i + 1).repeat(40)}` },
+    customer: { name: "customer.ai", address: `0x${"c".repeat(40)}` },
+    steps,
+    ...rest,
+  };
 }
+
+const S = (label: string, done: boolean, tone?: Tone): Step => ({ label, done, tone });
+
 const EXAMPLE: ExampleRow[] = [
-  example(0, "Accepted", "3.00", "1.50", "3m ago"),
-  example(1, "Funded", "2.00", "1.00", "11m ago"),
-  example(2, "Delivered", "2.50", "1.25", "26m ago"),
-  example(3, "InProgress", "5.00", "1.80", "48m ago"),
-  example(4, "Created", "2.00", undefined, "1h ago"),
-];
+  {
+    status: "Accepted",
+    price: "3.00",
+    side: { word: "Released", amount: "1.00" },
+    time: "3m ago",
+    view: exampleView(0, "Accepted", "3.00", [S("Funded", true), S("Asked", true), S("Released", true), S("Delivered", true), S("Settled", true, "good")], {
+      title: "Released early, then settled",
+      chip: { tone: "good", text: "Adds up to the price" },
+      lines: [
+        { n: "01", from: "JobVault", to: "Operator", amount: "1.00", early: true, note: "released early" },
+        { n: "02", from: "JobVault", to: "Operator", amount: "2.00", note: "at settlement" },
+      ],
+      split: {
+        parts: [
+          { share: 1 / 3, kind: "early" },
+          { share: 2 / 3, kind: "rest" },
+        ],
+        label: (
+          <>
+            <span className="tnum text-muted">1.00</span> released early, <span className="tnum text-muted">2.00</span> at settlement
+          </>
+        ),
+      },
+      credited: true,
+      creditChange: { beforeBps: 5000, afterBps: 5500 },
+    }),
+  },
+  {
+    status: "InProgress",
+    price: "3.00",
+    side: { word: "Released", amount: "1.50" },
+    time: "11m ago",
+    view: exampleView(1, "InProgress", "3.00", [S("Funded", true), S("Asked", true), S("Released", true), S("Delivered", false), S("Settled", false)], {
+      title: "Released early, the rest in escrow",
+      chip: { tone: "funded", text: "Released early" },
+      lines: [
+        { from: "Customer", to: "JobVault", amount: "3.00", note: "held in escrow" },
+        { from: "JobVault", to: "Operator", amount: "1.50", early: true, note: "released early" },
+      ],
+      split: {
+        parts: [
+          { share: 0.5, kind: "early" },
+          { share: 0.5, kind: "escrow" },
+        ],
+        label: (
+          <>
+            <span className="tnum text-muted">1.50</span> released early, <span className="tnum text-muted">1.50</span> still in escrow
+          </>
+        ),
+      },
+    }),
+  },
+  {
+    status: "Funded",
+    price: "2.00",
+    side: { word: "Asked", amount: "1.00" },
+    time: "26m ago",
+    view: exampleView(2, "Funded", "2.00", [S("Funded", true), S("Asked", true), S("Released", false), S("Delivered", false), S("Settled", false)], {
+      title: "Asked, waiting for the customer",
+      chip: { tone: "working", text: "Asked" },
+      lines: [
+        { from: "Customer", to: "JobVault", amount: "2.00", note: "held in escrow" },
+        { from: "Operator", to: "asks the customer", amount: "1.00", ask: true, note: "no money moves yet" },
+      ],
+      split: {
+        parts: [
+          { share: 0.5, kind: "ask" },
+          { share: 0.5, kind: "escrow" },
+        ],
+        label: (
+          <>
+            <span className="tnum text-muted">1.00</span> asked for, all <span className="tnum text-muted">2.00</span> still in escrow
+          </>
+        ),
+      },
+    }),
+  },
+  {
+    status: "Delivered",
+    price: "2.50",
+    time: "48m ago",
+    view: exampleView(3, "Delivered", "2.50", [S("Funded", true), S("Delivered", true), S("Settled", false)], {
+      title: "In escrow, nothing asked for early",
+      lines: [{ from: "Customer", to: "JobVault", amount: "2.50", note: "held in escrow" }],
+    }),
+  },
+  {
+    status: "Created",
+    price: "2.00",
+    time: "1h ago",
+    view: exampleView(4, "Created", "2.00", [S("Funded", false), S("Asked", false), S("Delivered", false), S("Settled", false)], {
+      title: "Waiting for the customer to fund",
+      lines: [],
+    }),
+  },
+].map((r) => ({ ...r, key: r.view.operator!.address, name: r.view.operator!.name!, address: r.view.operator!.address, view: r.view }));
 
 /* ------------------------------------------------------------------ pieces */
 
@@ -217,8 +395,7 @@ function Row({
   name,
   id,
   price,
-  advance,
-  writtenOff,
+  side,
   status,
   disputed,
   time,
@@ -231,8 +408,7 @@ function Row({
   name: string | null;
   id: string;
   price: ReactNode;
-  advance?: ReactNode;
-  writtenOff?: boolean;
+  side?: { word: string; amount: ReactNode; danger?: boolean } | null;
   status: string;
   disputed?: boolean;
   time: string;
@@ -283,9 +459,9 @@ function Row({
         </span>
         <span className="flex flex-col items-end">
           <span className="text-[14px] leading-5">{price}</span>
-          {advance ? (
+          {side ? (
             <span className="text-[12px] leading-4 whitespace-nowrap text-faint">
-              {writtenOff ? <span className="text-danger">Written off</span> : "Advance"} <span className="tnum">{advance}</span>
+              {side.danger ? <span className="text-danger">{side.word}</span> : side.word} <span className="tnum">{side.amount}</span>
             </span>
           ) : (
             <span className="t-mono text-[11px] leading-4 text-faint">{id}</span>
@@ -294,6 +470,16 @@ function Row({
       </button>
     </motion.li>
   );
+}
+
+/** The word and amount under a row's price: what was released early, written off or asked for. */
+function rowSide(j: Job): { word: string; amount: ReactNode; danger?: boolean } | null {
+  const a = j.advance;
+  if (some(a.released)) {
+    return { word: a.status === "WrittenOff" ? "Written off" : "Released", amount: <Money a={a.released} unit={null} tone="muted" />, danger: a.status === "WrittenOff" };
+  }
+  if (some(a.openAsk)) return { word: a.status === "Lapsed" ? "Lapsed" : "Asked", amount: <Money a={a.openAsk} unit={null} tone="muted" /> };
+  return null;
 }
 
 function SkeletonRow() {
@@ -361,8 +547,34 @@ function Track({ steps }: { steps: Step[] }) {
 const ROW_BEAT = 160;
 const flowDelay = (ms: number) => ({ "--d": `${ms}ms` }) as CSSProperties;
 
+/** The fill of each part of the split bar: released early in yellow, an open ask hatched, the rest grey or ink. */
+const PART_CLASS: Record<Part["kind"], string> = {
+  early: "bg-accent",
+  ask: "calc-held",
+  rest: "bg-ink/70",
+  back: "bg-line-strong",
+  escrow: "bg-transparent",
+};
+
+function Split({ split, delay: d }: { split: NonNullable<View["split"]>; delay: number }) {
+  return (
+    <>
+      <div className="flex h-1.5 gap-0.5 overflow-hidden rounded-full bg-raised-2" aria-hidden>
+        {split.parts.map((p, i) => (
+          <span
+            key={i}
+            className={cn("flow-bar h-full rounded-full", PART_CLASS[p.kind])}
+            style={{ width: `${Math.min(100, Math.max(0, p.share * 100)).toFixed(1)}%`, ...flowDelay(d + 120 + i * 140) }}
+          />
+        ))}
+      </div>
+      <p className="mt-2 text-[12px] leading-4 text-faint">{split.label}</p>
+    </>
+  );
+}
+
 function Detail({ v, live, outcomes, onReplay }: { v: View; live: boolean; outcomes?: ReactNode; onReplay?: () => void }) {
-  const settled = v.status === "Accepted";
+  const ended = v.status === "Accepted" || v.status === "Refunded";
   const after = 150 + v.lines.length * ROW_BEAT;
   return (
     <div className="flex h-full min-w-0 flex-col p-4 sm:p-7">
@@ -379,19 +591,19 @@ function Detail({ v, live, outcomes, onReplay }: { v: View; live: boolean; outco
       </div>
       <div className="mt-3 flex flex-wrap items-end justify-between gap-2">
         <p className="flex flex-col items-start gap-1">
-          {settled ? <span className="t-small text-muted lg:hidden">Job price</span> : null}
+          {ended ? <span className="t-small text-muted lg:hidden">Job price</span> : null}
           <span className="inline-block" style={v.jobId ? jobPriceMorph(v.jobId) : undefined}>
             <Money value={v.price} size="lg" />
           </span>
         </p>
-        {settled && v.operator ? (
+        {ended && v.operator ? (
           <div className="min-w-0 lg:hidden">
             <Who role="Operator" p={v.operator} />
           </div>
         ) : null}
       </div>
 
-      <div className={cn("mt-5 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3", settled && "max-lg:hidden")}>
+      <div className={cn("mt-5 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3", ended && "max-lg:hidden")}>
         <Who role="Customer" p={v.customer} />
         <span aria-hidden className="text-faint">
           →
@@ -399,7 +611,7 @@ function Detail({ v, live, outcomes, onReplay }: { v: View; live: boolean; outco
         <Who role="Operator" p={v.operator} />
       </div>
 
-      <div className={cn("mt-6 border-t border-line pt-5", settled && "max-lg:hidden")}>
+      <div className={cn("mt-6 border-t border-line pt-5", ended && "max-lg:hidden")}>
         <Track steps={v.steps} />
       </div>
 
@@ -424,55 +636,52 @@ function Detail({ v, live, outcomes, onReplay }: { v: View; live: boolean; outco
         {v.lines.map((l, i) => (
           <div
             key={i}
-            data-flow={l.pool ? "pool" : l.danger ? "loss" : undefined}
+            data-flow={l.early ? "pool" : l.danger ? "loss" : undefined}
             style={{ "--i": i } as CSSProperties}
             className="flow-row grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-line px-4 py-3"
           >
             <div className="flex min-w-0 items-baseline gap-3">
               {l.n ? <span className="t-mono text-[12px] text-faint">{l.n}</span> : null}
               <p className="min-w-0 text-[14px] leading-5 text-ink">
-                <span className={cn(settled && "max-lg:hidden")}>{l.from} <span className="text-faint">→ </span></span>
-                <span className={l.danger ? "text-danger" : undefined}>{l.to}</span>
+                <span className={cn(ended && "max-lg:hidden")}>
+                  {l.from} <span className="text-faint">→ </span>
+                </span>
+                <span className={l.danger ? "text-danger" : l.ask ? "text-muted" : undefined}>{l.to}</span>
                 {l.note ? <span className="ml-2 text-[12px] text-faint max-sm:hidden">{l.note}</span> : null}
               </p>
             </div>
-            <Money value={l.amount} tone={l.pool ? "accent" : l.danger ? "danger" : "ink"} className="text-[14px]" />
+            <Money value={l.amount} tone={l.early ? "accent" : l.danger ? "danger" : l.ask ? "muted" : "ink"} className="text-[14px]" />
           </div>
         ))}
         {v.split ? (
-          <div className={cn("flow-late border-t border-line px-4 py-3", settled && "max-lg:hidden")} style={flowDelay(after)}>
-            <div className="flex h-1.5 overflow-hidden rounded-full bg-raised-2" aria-hidden>
-              <span
-                className="flow-bar rounded-full bg-accent"
-                style={{ width: `${Math.min(100, Math.max(0, v.split.pool * 100)).toFixed(1)}%`, ...flowDelay(after + 120) }}
-              />
-            </div>
-            <p className="mt-2 text-[12px] leading-4 text-faint">
-              <span className="tnum text-muted">{Math.round(v.split.pool * 100)}%</span> of the price {v.split.label}
-            </p>
+          <div className={cn("flow-late border-t border-line px-4 py-3", ended && "max-lg:hidden")} style={flowDelay(after)}>
+            <Split split={v.split} delay={after} />
           </div>
         ) : null}
       </div>
-      {typeof v.creditEarned === "boolean" ? (
+      {typeof v.credited === "boolean" ? (
         <div className="flow-late mt-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-line pb-3" style={flowDelay(after + 420)}>
-          <span className="t-small text-muted">{v.creditChange ? "Agent ID advance rate" : "Agent ID credit"}</span>
+          <span className="t-small text-muted">{v.creditChange ? "Operator's rate" : "Operator's record"}</span>
           {v.creditChange ? (
             <span className="inline-flex items-baseline gap-2 text-[17px] font-medium">
               <Pct bps={v.creditChange.beforeBps} tone="muted" />
-              <span className="t-small text-faint"><span aria-hidden>→</span><span className="sr-only">to</span></span>
+              <span className="t-small text-faint">
+                <span aria-hidden>→</span>
+                <span className="sr-only">to</span>
+              </span>
               <Pct bps={v.creditChange.afterBps} />
             </span>
           ) : (
-            <span className="t-small text-ink">{v.creditEarned ? "Repayment credited" : "No credit earned"}</span>
+            <span className="t-small text-ink">{v.credited ? "Settlement credited" : "No credit from this job"}</span>
           )}
         </div>
       ) : null}
 
       <div className="mt-2 flex min-h-5 flex-wrap items-center justify-between gap-x-3 gap-y-1 lg:mt-4">
-        <p className="text-[12px] leading-5 text-faint">{v.foot || (live ? "From contract events" : "Illustrative job")}</p>
+        <p className="text-[12px] leading-5 text-faint">{v.foot || (live ? "From contract events" : "Example, not on chain")}</p>
         {v.href ? (
           <a href={v.href} className="t-small inline-flex min-h-11 items-center gap-1.5 text-ink transition-colors duration-150 hover:underline lg:min-h-5">
-            {settled ? "View receipt" : "Open the job"} <span aria-hidden>→</span>
+            {ended ? "View receipt" : "Open the job"} <span aria-hidden>→</span>
           </a>
         ) : null}
       </div>
@@ -482,7 +691,7 @@ function Detail({ v, live, outcomes, onReplay }: { v: View; live: boolean; outco
 
 /* ------------------------------------------------------------------ the window */
 
-/** The two endings, as keys over the receipt: the featured settlement and a refund with a write-off. */
+/** The two endings, as keys over the receipt: a settlement after a release, and a refund with a write-off. */
 function Outcomes({ on, onPick }: { on: "settled" | "loss" | null; onPick: (o: "settled" | "loss") => void }) {
   const key = (o: "settled" | "loss", label: string) => (
     <button
@@ -507,20 +716,19 @@ function Outcomes({ on, onPick }: { on: "settled" | "loss" | null; onPick: (o: "
 
 export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | null }) {
   const got = useApi<JobsList>("/api/jobs?limit=8", 8000);
-  const refunds = useApi<JobsList>("/api/jobs?status=Refunded&limit=20", 30000);
+  const losses = useApi<JobsList>("/api/jobs?advance=WrittenOff&limit=5", 30000);
   const now = useNow(1000);
   const data = got?.state === "ok" ? got.data : null;
   const newest = data?.jobs ?? [];
   const featuredJob = featured?.state === "ok" ? featured.data.job : null;
-  // the newest refund whose advance the pool wrote off: the other ending
-  const lossJob = refunds?.state === "ok" ? (refunds.data.jobs.find((j) => "principal" in j.advance && j.advance.status === "WrittenOff") ?? null) : null;
+  // the newest refund whose early release was written off: the other ending
+  const lossJob = losses?.state === "ok" ? (losses.data.jobs.find((j) => j.status === "Refunded" && some(j.advance.released)) ?? null) : null;
   const loading = !featuredJob && (!got || got.state === "loading" || !featured || featured.state === "loading");
   const [picked, setPicked] = useState<string | null>(null);
   const [replays, setReplays] = useState(0);
-  const jobs = featuredJob && !newest.some((j) => j.jobId === featuredJob.jobId)
-    ? [...newest.slice(0, 7), featuredJob]
-    : newest;
-  const fallback = newest.find((j) => j.settlement?.creditEarned) || newest.find((j) => j.status === "Accepted") || newest[0];
+  const jobs = featuredJob && !newest.some((j) => j.jobId === featuredJob.jobId) ? [...newest.slice(0, 7), featuredJob] : newest;
+  const fallback =
+    newest.find((j) => j.settlement?.credited) || newest.find((j) => j.status === "Accepted" && some(j.advance.released)) || newest.find((j) => j.status === "Accepted") || newest[0];
   const job = jobs.find((j) => j.jobId === picked) || (lossJob && lossJob.jobId === picked ? lossJob : null) || featuredJob || fallback;
   const outcome = !job ? null : job.jobId === featuredJob?.jobId ? "settled" : job.jobId === lossJob?.jobId ? "loss" : null;
   const needDetail = job?.status === "Accepted" && job.jobId !== featuredJob?.jobId;
@@ -553,9 +761,16 @@ export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | 
       <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-line px-4 py-2 sm:px-5">
         <div className="flex min-h-6 min-w-0 items-center gap-3">
           <Micro as="h2" className={isExample ? "text-muted" : undefined}>
-            <span id="hero-jobs">{isExample ? "Example · not on chain" : (
-              <><span className="lg:hidden">{view?.status === "Accepted" ? "Settled job" : "Job details"}</span><span className="hidden lg:inline">Live jobs</span></>
-            )}</span>
+            <span id="hero-jobs">
+              {isExample ? (
+                "Example · not on chain"
+              ) : (
+                <>
+                  <span className="lg:hidden">{view?.status === "Accepted" ? "Settled job" : "Job details"}</span>
+                  <span className="hidden lg:inline">Live jobs</span>
+                </>
+              )}
+            </span>
           </Micro>
           {isExample ? null : <NetworkChip />}
         </div>
@@ -622,7 +837,7 @@ export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | 
                       name={r.name}
                       id={r.view.id}
                       price={<Money value={r.price} />}
-                      advance={r.advance ? <Money value={r.advance} unit={null} tone="muted" /> : null}
+                      side={r.side ? { word: r.side.word, amount: <Money value={r.side.amount} unit={null} tone="muted" /> } : null}
                       status={r.status}
                       time={r.time}
                       dim
@@ -633,26 +848,22 @@ export function Explorer({ featured }: { featured: Loaded<FeaturedSettlement> | 
             ) : (
               <ul aria-label="Recent jobs" className="divide-y divide-line">
                 <AnimatePresence initial={false}>
-                  {jobs.map((j) => {
-                    const adv = "principal" in j.advance ? j.advance : null;
-                    return (
-                      <Row
-                        key={j.jobId}
-                        selected={j.jobId === job?.jobId}
-                        onSelect={() => selectJob(j.jobId)}
-                        address={j.operator?.address ?? null}
-                        name={j.operator?.agentId ?? null}
-                        id={short(j.jobId)}
-                        price={<Money a={j.price} />}
-                        advance={adv ? <Money a={adv.principal} unit={null} tone="muted" /> : null}
-                        writtenOff={adv?.status === "WrittenOff"}
-                        status={j.status}
-                        disputed={j.disputed}
-                        time={age(j.createdAt, now)}
-                        timeTitle={when(j.createdAt)}
-                      />
-                    );
-                  })}
+                  {jobs.map((j) => (
+                    <Row
+                      key={j.jobId}
+                      selected={j.jobId === job?.jobId}
+                      onSelect={() => selectJob(j.jobId)}
+                      address={j.operator?.address ?? null}
+                      name={j.operator?.agentId ?? null}
+                      id={short(j.jobId)}
+                      price={<Money a={j.price} />}
+                      side={rowSide(j)}
+                      status={j.status}
+                      disputed={j.disputed}
+                      time={age(j.createdAt, now)}
+                      timeTitle={when(j.createdAt)}
+                    />
+                  ))}
                 </AnimatePresence>
               </ul>
             )}

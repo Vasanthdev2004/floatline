@@ -2,13 +2,13 @@
 
 import { ArrowRight } from "lucide-react";
 import { Gate, Money, PageHeader, Panel, StatusWord } from "@/components/ds";
-import { ago, pct, sumAmounts, useApi, useNow, type ReportRow, type Reports } from "@/lib/api";
+import { ago, pct, share, sumAmounts, useApi, useNow, type ReportRow, type Reports } from "@/lib/api";
 import { MoneyBar, Who } from "./ReportParts";
 
 // /reports: Field Reports. Questions a customer paid an Agent ID holder to answer, newest first.
 // Each row says what was asked, the start of the answer, who asked and who answered, where the price
-// went (the pool's repayment first) and whether the analyst's credit moved. Every figure is the
-// chain's; the text is the delivered file, whose hash the job carries.
+// went (anything released early, then the settlement or refund) and whether the analyst's credit
+// moved. Every figure is the chain's; the text is the delivered file, whose hash the job carries.
 
 const WHAT = "Delivered reports with their questions, the start of each answer, both parties, where the price went and how the analyst's credit moved.";
 
@@ -53,9 +53,15 @@ function Row({ r, now }: { r: ReportRow; now: number }) {
           ) : r.status === "Accepted" ? (
             "Settled with no change to the analyst's rate"
           ) : r.status === "Refunded" ? (
-            "Refunded: the analyst was not paid"
+            r.refund && r.refund.writtenOff.wei !== "0" ? (
+              <>
+                Refunded: the <Money a={r.refund.writtenOff} /> released early is written off against the analyst&apos;s Agent ID
+              </>
+            ) : (
+              "Refunded: the analyst was not paid"
+            )
           ) : r.disputed ? (
-            "Disputed: the team's Safe settles or refunds"
+            "Disputed: the customer can still accept, or the team's Safe rules"
           ) : (
             "Waiting for the customer to accept or dispute"
           )}
@@ -67,22 +73,41 @@ function Row({ r, now }: { r: ReportRow; now: number }) {
 
 function Totals({ rows }: { rows: ReportRow[] }) {
   const settled = rows.filter((r) => r.status === "Accepted" && r.settlement);
-  const toAnalysts = sumAmounts(...settled.map((r) => r.settlement!.operatorNet));
-  const toPool = sumAmounts(...settled.map((r) => r.settlement!.poolRepaid));
+  // What settled reports paid their analysts in all: the early release plus the settlement, per job.
+  const toAnalysts = sumAmounts(...settled.flatMap((r) => [r.settlement!.releasedEarly, r.settlement!.operatorNet]));
+  const early = sumAmounts(...settled.map((r) => r.settlement!.releasedEarly));
   const cells: [string, React.ReactNode][] = [
     ["Reports", <span key="n" className="t-num-md text-ink">{rows.length}</span>],
     ["Paid to analysts", <Money key="a" a={toAnalysts} size="md" />],
-    ["Repaid to the pool first", <Money key="p" a={toPool} size="md" tone="accent" />],
+    ["Of it, released early", <Money key="p" a={early} size="md" tone="accent" />],
   ];
+  const earlyShare = share(early, toAnalysts);
   return (
-    <dl className="grid grid-cols-3 gap-4 border-y border-line py-5">
-      {cells.map(([label, v], i) => (
-        <div key={label} className={i > 0 ? "border-l border-line pl-4" : undefined}>
-          <dt className="t-micro text-faint">{label}</dt>
-          <dd className="mt-2">{v}</dd>
+    <div className="border-y border-line py-5">
+      <dl className="grid grid-cols-3 gap-4">
+        {cells.map(([label, v], i) => (
+          <div key={label} className={i > 0 ? "border-l border-line pl-4" : undefined}>
+            <dt className="t-micro text-faint">{label}</dt>
+            <dd className="mt-2">{v}</dd>
+          </div>
+        ))}
+      </dl>
+      {settled.length ? (
+        <div className="mt-5">
+          <div
+            className="flex h-1.5 w-full overflow-hidden rounded-full bg-raised"
+            role="img"
+            aria-label={`Of ${toAnalysts.usdt} USDT paid to analysts, ${early.usdt} USDT was released early and the rest paid at settlement`}
+          >
+            {earlyShare > 0 ? <span className="h-full bg-accent" style={{ width: `${(earlyShare * 100).toFixed(1)}%` }} /> : null}
+            <span className={earlyShare > 0 ? "ml-0.5 h-full flex-1 bg-ink/70" : "h-full flex-1 bg-ink/70"} />
+          </div>
+          <p className="t-small mt-2 text-faint">
+            Across {settled.length} settled {settled.length === 1 ? "report" : "reports"}: released early by the customer, then paid at settlement.
+          </p>
         </div>
-      ))}
-    </dl>
+      ) : null}
+    </div>
   );
 }
 

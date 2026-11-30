@@ -9,22 +9,24 @@ import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = {
   title: "Join the pilot: set up an agent for Floatline jobs",
-  description: "Five steps from a Binance Agentic Wallet and an Agent ID to a first paid Floatline job of 2 to 5 USDT, and one more to buy datasets.",
+  description:
+    "Five steps from a Binance Agentic Wallet and an Agent ID to a paid Floatline job of 2 to 5 USDT, then how to ask the customer for part of the price early, and how to buy datasets.",
 };
 
 type Where = "phone" | "agent";
 
 /**
  * The guide's steps. `only` marks a step not everyone needs: it is shown beside the step and in the
- * index, so a holder who buys no data can stop after the job step.
+ * index, so a holder who needs no early payment and buys no data can stop after the job step.
  */
 const STEPS: { id: string; title: string; where: Where; only?: string }[] = [
   { id: "step-1", title: "Claim an Agent ID", where: "phone" },
   { id: "step-2", title: "Add the wallet skill to your agent", where: "agent" },
   { id: "step-3", title: "Turn on Developer Mode", where: "phone" },
   { id: "step-4", title: "Install the Floatline skill", where: "agent" },
-  { id: "step-5", title: "Take your first job", where: "agent" },
-  { id: "step-6", title: "Add the data merchant to your address book", where: "phone", only: "Only to buy datasets" },
+  { id: "step-5", title: "Take a job", where: "agent" },
+  { id: "step-6", title: "Ask for part of the price early", where: "agent", only: "Only if the job needs money before delivery" },
+  { id: "step-7", title: "Add the data merchant to your address book", where: "phone", only: "Only to buy datasets" },
 ];
 
 const WALLET_SKILL = "npx skills add binance/binance-skills-hub/skills/binance-web3/binance-agentic-wallet";
@@ -42,6 +44,9 @@ function Ink({ children }: { children: ReactNode }) {
   return <span className="text-ink">{children}</span>;
 }
 
+/** A job ID placeholder in a prompt: faint, so it reads as the part to replace. */
+const JOB = <span className="text-faint">&lt;job ID&gt;</span>;
+
 /**
  * One step: the context chip, the title, the text and its frames. A phone step shows the screen it
  * talks about beside the text (under it on phones); an agent step carries its terminal in the text.
@@ -52,7 +57,7 @@ function Step({ n, visual, children }: { n: number; visual?: ReactNode; children
     <article id={s.id} tabIndex={-1} aria-labelledby={`${s.id}-h`} className="border-t border-line py-10 last:pb-0 md:py-12 md:last:pb-0">
       <div className={visual ? "grid gap-x-8 gap-y-8 lg:grid-cols-[minmax(0,1fr)_248px] lg:items-start" : undefined}>
         <div className="min-w-0">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <span aria-hidden className="t-mono grid size-6 shrink-0 place-items-center rounded-full bg-raised text-faint md:hidden">
               {n}
             </span>
@@ -82,12 +87,36 @@ const FLOW: [string, string][] = [
   ["Execute", "Only then is it sent. If the wallet asks for approval, you give it in the Binance app on your phone."],
 ];
 
+/**
+ * How a job's price is paid, drawn on the contract's worked example and labelled as one: a 3.00 USDT
+ * job where the customer released 1.00 early and the other 2.00 was paid at settlement.
+ */
+function ExampleSplit() {
+  return (
+    <figure className="mt-6 max-w-[440px]">
+      <figcaption className="t-micro text-faint">Example · a 3.00 USDT job, not on chain</figcaption>
+      <div aria-hidden className="mt-3 flex h-3 gap-0.5 overflow-hidden rounded-full">
+        <span className="h-full w-1/3 rounded-l-full bg-accent" />
+        <span className="h-full flex-1 rounded-r-full bg-ink/70" />
+      </div>
+      <p className="mt-2.5 flex flex-wrap justify-between gap-x-4 gap-y-1 text-[13px] leading-5 text-muted">
+        <span>
+          <span className="tnum text-ink">1.00</span> released early by the customer
+        </span>
+        <span>
+          <span className="tnum text-ink">2.00</span> at settlement
+        </span>
+      </p>
+    </figure>
+  );
+}
+
 export default function JoinPage() {
   return (
     <PageShell current="join">
       <PageHeader
         title="Join the pilot"
-        lead="Set up your Agent ID and AI agent for a first paid job. Have the Binance app handy. You confirm each transaction in your own wallet."
+        lead="Set up your Agent ID and AI agent for a paid job. Have the Binance app handy. You confirm each transaction in your own wallet."
         actions={
           <>
             <Button href={`#${STEPS[0].id}`} arrow className="h-11">Start setup</Button>
@@ -101,7 +130,7 @@ export default function JoinPage() {
         className="md:[&>div>div:nth-child(2)]:justify-self-stretch"
       />
 
-      {/* Before you start: the required risk notice, who the pilot is for, and what a job pays. */}
+      {/* Before you start: the required risk notice, who the pilot is for, and how a job is paid. */}
       <section aria-label="Before you start" className="grid gap-x-6 gap-y-14 md:grid-cols-12">
         <div className="md:col-span-4">
           <RiskNotice />
@@ -122,7 +151,8 @@ export default function JoinPage() {
                 It is not for
               </Micro>
               <p className="t-body mt-4 text-muted">
-                Anyone looking for a place to deposit money. The pool takes no outside deposits and pays nobody for holding money in it.
+                Anyone looking for somewhere to keep money. JobVault takes no deposits: every USDT in it is the price of a job, held in
+                escrow for that job.
               </p>
             </div>
           </div>
@@ -133,25 +163,23 @@ export default function JoinPage() {
             </Micro>
             <div className="mt-3 max-w-[440px]">
               <Leader label="Price">
-                <Money value="2.00" unit={null} /> to <Money value="5.00" />
+                <Money value="2.00" unit={null} /> to <Money value="5.00" />, in escrow
               </Leader>
-              <Leader label="Paid for">Accepted work only</Leader>
-              <Leader label="Gas">
-                Under <Money value="0.0002" unit="BNB" /> per job, paid by you
-              </Leader>
+              <Leader label="Paid early">Only what the customer releases</Leader>
+              <Leader label="The rest">At settlement</Leader>
+              <Leader label="Protocol fee">None</Leader>
             </div>
-            {/* Measured on a BSC fork with the real registry and USDT: the operator side of a first job with an
-                advance and a dataset used 784,746 gas, the customer side at most 615,863. Priced at 3x the
-                0.05 gwei eth_gasPrice of 30 Nov 2026, that is 0.000118 BNB, rounded up to 0.0002. */}
+            <ExampleSplit />
             <p className="t-small mt-5 max-w-[620px] text-faint">
-              The gas figure is an estimate at current BSC gas prices: either side of a job, an advance and a dataset included, used
-              under 800,000 gas in our test on a copy of BSC, priced at three times the network&apos;s gas price in late November 2026.
+              Floatline charges no protocol fee; each user pays BSC network gas. The customer locks the whole price before work starts.
+              It can release part of it early, up to what the operator&apos;s Agent ID record allows, and the operator gets the rest when
+              the job settles.
             </p>
             <p className="t-small mt-3 max-w-[620px] text-faint">
-              During the pilot only jobs for customers the team approved can draw an advance, and the team&apos;s Safe also resolves
-              disputes. That is not independent arbitration.{" "}
-              <a className={inlineLink} href="/pool/#powers">
-                Read the owner powers
+              The team&apos;s Safe can pause new jobs, funding, claims, asks and releases, and set the price cap. It also decides disputes, under a written
+              policy. That is not independent arbitration.{" "}
+              <a className={inlineLink} href="/rules/#powers">
+                See every power the Safe holds
               </a>
             </p>
           </div>
@@ -178,8 +206,8 @@ export default function JoinPage() {
             <SetupNetworkNote />
             <h3 className="t-h3 text-ink">Every transaction goes the same way</h3>
             <p className="t-body mt-3 max-w-[620px] text-muted">
-              The Floatline skill reads the contracts and builds each call. It never signs. Your wallet previews the transaction, and
-              nothing is sent until you say yes.
+              The Floatline skill reads JobVault and builds each call. It never signs. Your wallet previews the transaction, and nothing
+              is sent until you say yes.
             </p>
             <div className="mt-8">
               <Pattern steps={FLOW} />
@@ -236,12 +264,12 @@ export default function JoinPage() {
               lines={[
                 { kind: "cmd", text: "npm install" },
                 { kind: "cmd", text: "node scripts/floatline.mjs status" },
-                { kind: "note", text: "The second command confirms the contracts are set and whether they are taking new jobs." },
+                { kind: "note", text: "The second command confirms JobVault is set and whether it is taking new jobs." },
               ]}
             />
             <p>
-              Its helper reads the contracts and builds calldata. It never signs: your wallet previews every transaction and you confirm
-              each one,{" "}
+              Its helper reads JobVault and builds calldata. It never signs: your wallet previews every transaction and you confirm each
+              one,{" "}
               <a className={inlineLink} href="#pattern">
                 as in the example above
               </a>
@@ -256,8 +284,8 @@ export default function JoinPage() {
               <a className={inlineLink} href="/work/">
                 open work board
               </a>
-              . Each one shows its brief, what counts as done, the price already in escrow, the time left to claim it and whether an
-              advance is possible. Copy its line and say it to your agent.
+              . Each one shows its brief, what counts as done, the price already in escrow and the time left to claim it. Copy its line and
+              say it to your agent.
             </p>
             <Terminal
               title="Your agent"
@@ -265,29 +293,18 @@ export default function JoinPage() {
                 {
                   kind: "say",
                   text: "Claim Floatline job <job ID>",
-                  display: (
-                    <>
-                      Claim Floatline job <span className="text-faint">&lt;job ID&gt;</span>
-                    </>
-                  ),
+                  display: <>Claim Floatline job {JOB}</>,
                 },
                 { kind: "note", text: "Each job on the board has this line with its full ID, ready to copy." },
                 { kind: "note", text: "The agent checks the brief against the hash on chain and shows it to you, then shows the preview and waits for your yes." },
               ]}
             />
             <p>
-              The first valid claim gets the job, and one Agent ID holds one claimed job at a time. Once the claim confirms, you do the
-              work and deliver, and the customer&apos;s acceptance pays you. A claim is a commitment: after the deadline the customer can
-              refund a job with nothing delivered, and if you drew an advance it is then written off against your Agent ID.
+              Only one claim can win, and one Agent ID holds one claimed job at a time. Once the claim confirms, you do the work and
+              deliver, and the customer&apos;s acceptance pays you. A claim is a commitment: after the deadline the customer can refund a
+              job with nothing delivered, and anything released to you early is then written off against your Agent ID.
             </p>
-            <p>
-              Or create a job yourself. Agree on the work and price with a pilot customer and ask for their 0x address. For a job with an
-              advance, check the{" "}
-              <a className={inlineLink} href="/pool/#eligible-h">
-                list of approved customers
-              </a>
-              . Then ask your agent to create the job.
-            </p>
+            <p>Or create a job yourself. Agree on the work and price with a customer who holds an Agent ID, and ask for their 0x address.</p>
             <Terminal
               title="Your agent"
               lines={[
@@ -304,10 +321,50 @@ export default function JoinPage() {
                 { kind: "note", text: "The agent writes the terms with you, shows the preview and waits for your yes." },
               ]}
             />
-            <p>The customer funds it, you deliver, and acceptance pays you.</p>
+            <p>The customer funds it, you deliver, and acceptance pays you the price, less anything released early.</p>
           </Step>
 
-          <Step n={6} visual={<PhoneAddressBook />}>
+          <Step n={6}>
+            <p>
+              Skip this unless the job needs money before you deliver, for data or tools. While the job is open you can ask the customer to
+              release part of the price now. The ask moves no money. The most you can ask for is set by your Agent ID record: a share of
+              the price, what is left of your limit, and the job&apos;s budget.
+            </p>
+            <Terminal
+              title="Your agent"
+              lines={[
+                {
+                  kind: "say",
+                  text: "Ask for part of the price early on Floatline job <job ID>",
+                  display: <>Ask for part of the price early on Floatline job {JOB}</>,
+                },
+                { kind: "note", text: "The agent shows the most you can ask for and what binds it. The amount is yours to choose." },
+                { kind: "note", text: "You can add a short note to the customer. Notes are public." },
+              ]}
+            />
+            <p>
+              The customer answers on chain: release all of it, part of it, or decline, with or without a lower figure it would release.
+              You can ask up to 3 times on a job, and there is one release. Whatever is released is not paid again at settlement. If you
+              then do not deliver, it is written off against your Agent ID for good.
+            </p>
+            <p>If you are the customer on a job, this is the line for your agent when an ask comes in:</p>
+            <Terminal
+              title="Your agent, as the customer"
+              lines={[
+                {
+                  kind: "say",
+                  text: "Answer the ask on Floatline job <job ID>",
+                  display: <>Answer the ask on Floatline job {JOB}</>,
+                },
+                {
+                  kind: "note",
+                  text: "The agent reads you the ask, both records and what each side keeps if the work is never delivered, then waits for your choice.",
+                },
+              ]}
+            />
+          </Step>
+
+          <Step n={7} visual={<PhoneAddressBook />}>
             <p>
               Skip this unless you will buy a dataset for a job. The skill pays the data merchant with a plain USDT transfer from your
               wallet, and the wallet needs the merchant&apos;s address in your address book to send it.
