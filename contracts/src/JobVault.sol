@@ -12,12 +12,16 @@ import {IFloatPool, IERC20Decimals} from "./interfaces.sol";
 ///         repaid first (principal + fee) and the operator receives the rest.
 /// @dev Both parties must hold distinct Agent IDs, and their IDs are snapshotted on the job.
 ///      Job IDs are derived, expense receipts are single-use, and only the operator named on a
-///      job can create it. A delivery opens a review window in which the customer accepts or
-///      disputes. The pause blocks only createJob and fund: every exit stays open.
+///      job can create it. A job starts one of two ways: the operator creates it for a named
+///      customer, who then funds it; or the customer posts it already funded and any other
+///      Agent ID holder claims it. A delivery opens a review window in which the customer
+///      accepts or disputes. The pause blocks only new jobs, funding and claims: every exit
+///      stays open.
 contract JobVault is AgentIdGate, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    enum JobStatus { Created, Funded, InProgress, Delivered, Accepted, Refunded, Cancelled }
+    // Posted is last so the numbers of the original statuses never change.
+    enum JobStatus { Created, Funded, InProgress, Delivered, Accepted, Refunded, Cancelled, Posted }
 
     struct Job {
         address customer;
@@ -40,6 +44,9 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     uint256 public constant MAX_DEADLINE_DELAY = 7 days;
     uint256 public constant REVIEW_PERIOD = 3 days;
     uint256 public constant ADMIN_TRANSFER_DELAY = 2 days;
+    uint256 public constant MAX_ACTIVE_CLAIMS = 1;  // claimed, unfinished posted jobs per Agent ID
+    // The fifth word of a posted job's ID preimage, so it can never equal a created job's ID.
+    bytes32 private constant POSTED_TAG = keccak256("floatline.posted-job");
 
     IERC20 public immutable asset;
     IFloatPool public floatPool;   // set once by admin
@@ -57,9 +64,13 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     mapping(bytes32 => uint64) public terminalAt;     // settle or refund time; 0 = live
     mapping(bytes32 => bool) public usedReceiptHashes;
     mapping(uint256 => uint256) public settledJobs;   // operator Agent ID -> settled job count
+    mapping(bytes32 => bool) public posted;           // posted by the customer for anyone to claim
+    mapping(uint256 => uint256) public activeClaims;  // operator Agent ID -> claimed posted jobs still live
 
     // ── Events ──
     event JobCreated(bytes32 indexed jobId, address indexed customer, address indexed operator, uint256 customerPayment, uint256 maxOperatingBudget, bytes32 termsHash, uint64 deadline);
+    event JobPosted(bytes32 indexed jobId, address indexed customer, uint256 indexed customerId, uint256 customerPayment, uint256 maxOperatingBudget, bytes32 termsHash, uint64 deadline);
+    event JobClaimed(bytes32 indexed jobId, address indexed operator, uint256 indexed operatorId);
     event JobIdentityBound(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId);
     event JobFunded(bytes32 indexed jobId, uint256 amount);
     event WorkStarted(bytes32 indexed jobId);
@@ -108,6 +119,8 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     error ReceiptAlreadyUsed();
     error ConfigurationMismatch();
     error InvalidAssetDecimals();
+    error TermsMismatch();
+    error ClaimLimit();
 
     constructor(address asset_, address registry_, address admin_) AgentIdGate(registry_) {
         if (asset_ == address(0) || admin_ == address(0)) revert ZeroAddress();
@@ -205,17 +218,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         if (customer == address(0)) revert ZeroAddress();
         uint256 customerId = _requireAgentId(customer);
         if (operatorId == customerId) revert SameAgentId();
-
-        uint256 cap = maxJobPayment;
-        if (cap == 0) revert CapNotSet();
-        if (customerPayment < MIN_JOB_PAYMENT) revert JobTooSmall();
-        if (customerPayment > cap) revert JobTooLarge();
-        if (maxOperatingBudget > customerPayment) revert OverBudget();
-        if (termsHash == bytes32(0)) revert ZeroHash();
-        // forge-lint: disable-next-line(block-timestamp)
-        if (deadline < block.timestamp + MIN_DEADLINE_DELAY || deadline > block.timestamp + MAX_DEADLINE_DELAY) {
-            revert InvalidDeadline();
-        }
+        _checkTerms(customerPayment, maxOperatingBudget, termsHash, deadline);
 
         jobId = deriveJobId(operator, jobSalt);
         if (jobs[jobId].customer != address(0)) revert JobExists();
@@ -258,6 +261,113 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         emit JobFunded(jobId, amount);
 
         asset.safeTransferFrom(msg.sender, address(this), amount);
+    }
+
+    /// @notice The customer posts a job that any other Agent ID holder can claim, and escrows
+    ///         the full price now. Exactly the price is pulled.
+    /// @dev Same limits as createJob. The job ID is derived from the customer and the salt with
+    ///      a tag, so it can never collide with a created job's ID.
+    function postJob(
+        bytes32 jobSalt,
+        uint256 customerPayment,
+        uint256 maxOperatingBudget,
+        bytes32 termsHash,
+        uint64 deadline
+    ) external nonReentrant returns (bytes32 jobId) {
+        if (paused) revert EnforcedPause();
+        uint256 customerId = _requireAgentId(msg.sender);
+        _checkTerms(customerPayment, maxOperatingBudget, termsHash, deadline);
+
+        jobId = derivePostedJobId(msg.sender, jobSalt);
+        if (jobs[jobId].customer != address(0)) revert JobExists();
+
+        jobs[jobId] = Job({
+            customer: msg.sender,
+            operator: address(0),
+            customerPayment: customerPayment,
+            maxOperatingBudget: maxOperatingBudget,
+            onchainExpenses: 0,
+            termsHash: termsHash,
+            deliveryHash: bytes32(0),
+            deadline: deadline,
+            status: JobStatus.Posted,
+            customerId: customerId,
+            operatorId: 0
+        });
+        posted[jobId] = true;
+        totalEscrowed += customerPayment;
+
+        emit JobPosted(jobId, msg.sender, customerId, customerPayment, maxOperatingBudget, termsHash, deadline);
+
+        asset.safeTransferFrom(msg.sender, address(this), customerPayment);
+    }
+
+    /// @notice Any Agent ID holder other than the customer takes a posted job. From here it is
+    ///         a funded job like any other. The caller passes the terms hash it checked, so it
+    ///         can only claim the terms it read. One Agent ID holds at most MAX_ACTIVE_CLAIMS
+    ///         claimed jobs that have not ended, so nobody can sit on the whole queue.
+    /// @dev A caller with no Agent ID gets AgentIdRequired(caller) before anything else.
+    function claimJob(bytes32 jobId, bytes32 termsHash) external {
+        if (paused) revert EnforcedPause();
+        uint256 operatorId = _requireAgentId(msg.sender);
+        Job storage j = jobs[jobId];
+        if (j.customer == address(0)) revert UnknownJob();
+        if (j.status != JobStatus.Posted) revert InvalidStatus();
+        if (termsHash != j.termsHash) revert TermsMismatch();
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp >= j.deadline) revert JobDeadlinePassed();
+        if (j.customerPayment > maxJobPayment) revert JobTooLarge(); // the cap may have been lowered since posting
+        if (operatorId == j.customerId) revert SameAgentId();
+        if (_requireAgentId(j.customer) != j.customerId) revert IdentityMismatch(j.customer);
+        if (activeClaims[operatorId] >= MAX_ACTIVE_CLAIMS) revert ClaimLimit();
+
+        activeClaims[operatorId] += 1;
+        j.operator = msg.sender;
+        j.operatorId = operatorId;
+        j.status = JobStatus.Funded;
+
+        emit JobClaimed(jobId, msg.sender, operatorId);
+        emit JobIdentityBound(jobId, operatorId, j.customerId);
+        emit JobFunded(jobId, j.customerPayment);
+    }
+
+    /// @notice Withdraw a posted job that nobody has claimed: the full escrow goes back to the
+    ///         customer. The customer can do this at any time, the admin only after the
+    ///         deadline. Either way the money goes only to the customer.
+    /// @dev An exit: works while paused and never reads the registry.
+    function cancelPosted(bytes32 jobId) external nonReentrant {
+        Job storage j = jobs[jobId];
+        if (j.customer == address(0)) revert UnknownJob();
+        // forge-lint: disable-next-line(block-timestamp)
+        bool timedOut = msg.sender == admin && block.timestamp >= j.deadline;
+        if (msg.sender != j.customer && !timedOut) revert NotAuthorized();
+        if (j.status != JobStatus.Posted) revert InvalidStatus();
+
+        uint256 amount = j.customerPayment;
+        address customer = j.customer;
+        j.status = JobStatus.Cancelled;
+        terminalAt[jobId] = uint64(block.timestamp);
+        totalEscrowed -= amount;
+        emit JobCancelled(jobId);
+
+        asset.safeTransfer(customer, amount);
+    }
+
+    /// @dev The limits every new job meets, created or posted.
+    function _checkTerms(uint256 customerPayment, uint256 maxOperatingBudget, bytes32 termsHash, uint64 deadline)
+        private
+        view
+    {
+        uint256 cap = maxJobPayment;
+        if (cap == 0) revert CapNotSet();
+        if (customerPayment < MIN_JOB_PAYMENT) revert JobTooSmall();
+        if (customerPayment > cap) revert JobTooLarge();
+        if (maxOperatingBudget > customerPayment) revert OverBudget();
+        if (termsHash == bytes32(0)) revert ZeroHash();
+        // forge-lint: disable-next-line(block-timestamp)
+        if (deadline < block.timestamp + MIN_DEADLINE_DELAY || deadline > block.timestamp + MAX_DEADLINE_DELAY) {
+            revert InvalidDeadline();
+        }
     }
 
     /// @dev Both parties still hold the Agent IDs that were snapshotted at creation.
@@ -377,6 +487,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         terminalAt[jobId] = uint64(block.timestamp);
         totalEscrowed -= payment;
         settledJobs[j.operatorId] += 1;
+        if (posted[jobId]) activeClaims[j.operatorId] -= 1;
 
         (uint256 principal, uint256 fee, bool open) = floatPool.openAdvanceOf(jobId);
         uint256 advanceRepaid = 0;
@@ -425,6 +536,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         j.status = JobStatus.Refunded;
         terminalAt[jobId] = uint64(block.timestamp);
         totalEscrowed -= restitution;
+        if (posted[jobId]) activeClaims[j.operatorId] -= 1;
         emit JobRefunded(jobId, restitution);
 
         asset.safeTransfer(customer, restitution); // customer made whole FIRST
@@ -455,6 +567,10 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
 
     function deriveJobId(address operator, bytes32 jobSalt) public view returns (bytes32) {
         return keccak256(abi.encode(block.chainid, address(this), operator, jobSalt));
+    }
+
+    function derivePostedJobId(address customer, bytes32 jobSalt) public view returns (bytes32) {
+        return keccak256(abi.encode(block.chainid, address(this), customer, jobSalt, POSTED_TAG));
     }
 
     function getJob(bytes32 jobId) external view returns (Job memory) {

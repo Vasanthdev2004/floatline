@@ -24,7 +24,7 @@ interface IFloatPool {
 }
 
 interface IJobVaultView {
-    enum JobStatus { Created, Funded, InProgress, Delivered, Accepted, Refunded, Cancelled }
+    enum JobStatus { Created, Funded, InProgress, Delivered, Accepted, Refunded, Cancelled, Posted }
     function jobStatus(bytes32 jobId) external view returns (JobStatus);
     function jobEconomics(bytes32 jobId)
         external

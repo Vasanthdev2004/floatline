@@ -38,6 +38,7 @@ contract Handler is Test {
     uint256 public ghostIneligibleAdvances;
     uint256 public nStressed;
     uint256 public nAdv; uint256 public nAcc; uint256 public nRef; uint256 public nWd; uint256 public nDep; uint256 public nFund;
+    uint256 public nPost; uint256 public nClaim; uint256 public nCancelPosted;
 
     constructor(JobVault v, FloatPool p, MockUSDT u, MockRegistry r) {
         vault = v; pool = p; usdt = u; registry = r;
@@ -78,6 +79,40 @@ contract Handler is Test {
             vm.prank(cu);
             try vault.fund(id) { nFund++; } catch {}
         } catch {}
+    }
+
+    /// A customer posts a funded job for anyone to claim.
+    function postJobFor(uint256 c, uint256 pay, uint256 budget, uint256 dl) external {
+        address cu = custs[c % 3];
+        pay = bound(pay, 1e18, 6e18);
+        budget = bound(budget, 0, pay);
+        uint64 deadline = uint64(block.timestamp + bound(dl, 30 minutes, 8 days));
+        _mint(cu, pay);
+        vm.prank(cu);
+        try vault.postJob(bytes32(nonce++), pay, budget, keccak256("t"), deadline) returns (bytes32 id) {
+            jobIds.push(id);
+            nPost++;
+        } catch {}
+    }
+
+    /// Someone claims a job: an operator, the job's own customer, or a wallet with no Agent ID.
+    function claim(uint256 i, uint256 o) external {
+        (bytes32 id, bool ok) = _job(i); if (!ok) return;
+        (address cu,,,) = vault.jobParties(id);
+        address caller = o % 7 == 0 ? NO_ID : (o % 7 == 1 ? cu : ops[o % 3]);
+        vm.prank(caller);
+        try vault.claimJob(id, keccak256("t")) {
+            nClaim++;
+            if (caller == NO_ID) ghostNoIdJobs++;
+        } catch {}
+    }
+
+    /// The customer (or the admin, after the deadline) withdraws an unclaimed job.
+    function cancelPosted(uint256 i, bool asAdmin) external {
+        (bytes32 id, bool ok) = _job(i); if (!ok) return;
+        (address cu,,,) = vault.jobParties(id);
+        vm.prank(asAdmin ? ADMIN : cu);
+        try vault.cancelPosted(id) { nCancelPosted++; } catch {}
     }
 
     function _job(uint256 i) internal view returns (bytes32 id, bool ok) {
@@ -148,6 +183,30 @@ contract Handler is Test {
             else { vm.prank(cu); vault.dispute(id); vm.prank(ADMIN); vault.resolveDispute(id, true); }
             nRef++;
         }
+    }
+
+    // Biased path for posted jobs: post, claim, maybe advance, deliver; ends in accept or refund.
+    // Leaves the job claimed and live a third of the time, so the claim limit gets hit.
+    function postedCycle(uint256 o, uint256 c, uint256 pay, uint256 ending) external {
+        address op = ops[o % 3];
+        address cu = custs[c % 3];
+        pay = bound(pay, 2e18, 5e18);
+        _mint(cu, pay);
+        vm.prank(cu);
+        bytes32 id;
+        try vault.postJob(bytes32(nonce++), pay, pay, keccak256("t"), uint64(block.timestamp + 1 days)) returns (bytes32 j) {
+            id = j; jobIds.push(id); nPost++;
+        } catch { return; }
+        vm.prank(op);
+        try vault.claimJob(id, keccak256("t")) { nClaim++; } catch { return; }
+        vm.prank(op); try pool.requestAdvance(id) { nAdv++; } catch {}
+        if (ending % 3 == 2) return;
+        vm.startPrank(op);
+        vault.startWork(id);
+        vault.submitDelivery(id, keccak256("d"));
+        vm.stopPrank();
+        if (ending % 3 == 0) { vm.prank(cu); vault.acceptDelivery(id); nAcc++; }
+        else { vm.prank(op); vault.refund(id); nRef++; }
     }
 
     function finalize(uint256 i) external {
@@ -272,11 +331,21 @@ contract InvariantsTest is Test {
         h.advance(5, false);
         h.stressedExit(5, 1);               // refund while paused, registry down
         h.stressedExit(0, 2);               // withdraw while paused, registry down
+        h.postJobFor(0, 3e18, 3e18, 1 days);  // job 6: posted, claimed, advance, accepted
+        h.claim(6, 4);                     // op-b, no losses
+        h.advance(6, false);
+        h.startAndDeliver(6, true);
+        h.accept(6);
+        h.postJobFor(1, 3e18, 3e18, 1 days);  // job 7: posted, then withdrawn unclaimed
+        h.cancelPosted(7, false);
 
-        assertEq(h.nAdv(), 6);
-        assertEq(h.nAcc(), 3);
+        assertEq(h.nAdv(), 7);
+        assertEq(h.nAcc(), 4);
         assertEq(h.nRef(), 3);
         assertEq(h.nStressed(), 3);
+        assertEq(h.nPost(), 2);
+        assertEq(h.nClaim(), 1);
+        assertEq(h.nCancelPosted(), 1);
         assertGt(pool.totalWrittenOff(), 0);
         assertEq(pool.totalOutstanding(), 0);
 
@@ -286,6 +355,7 @@ contract InvariantsTest is Test {
         invariant_lifetimeExposureCeiling();
         invariant_idNeverExceedsItsLimit();
         invariant_vaultHoldsLiveEscrow();
+        invariant_claimsMatchLivePostedJobs();
         invariant_gateHolds();
         invariant_noValueCreated();
         invariant_solvencyOfIdle();
@@ -336,11 +406,37 @@ contract InvariantsTest is Test {
             JobVault.Job memory j = vault.getJob(h.jobIds(i));
             if (
                 j.status == JobVault.JobStatus.Funded || j.status == JobVault.JobStatus.InProgress
-                    || j.status == JobVault.JobStatus.Delivered
+                    || j.status == JobVault.JobStatus.Delivered || j.status == JobVault.JobStatus.Posted
             ) live += j.customerPayment;
         }
         assertEq(usdt.balanceOf(address(vault)), live);
         assertEq(vault.totalEscrowed(), live);
+    }
+
+    /// Each Agent ID's claim count is exactly its live claimed posted jobs, and never over the
+    /// limit. A posted job has no operator until it is claimed.
+    function invariant_claimsMatchLivePostedJobs() public view {
+        uint256[4] memory live;
+        uint256 n = h.jobCount();
+        for (uint256 i; i < n; i++) {
+            bytes32 id = h.jobIds(i);
+            JobVault.Job memory j = vault.getJob(id);
+            if (j.status == JobVault.JobStatus.Posted) {
+                assertEq(j.operator, address(0));
+                assertEq(j.operatorId, 0);
+            }
+            if (!vault.posted(id)) continue;
+            if (
+                j.status == JobVault.JobStatus.Funded || j.status == JobVault.JobStatus.InProgress
+                    || j.status == JobVault.JobStatus.Delivered
+            ) {
+                for (uint256 k; k < 4; k++) if (j.operatorId == opIds[k]) live[k]++;
+            }
+        }
+        for (uint256 k; k < 4; k++) {
+            assertEq(vault.activeClaims(opIds[k]), live[k]);
+            assertLe(live[k], vault.MAX_ACTIVE_CLAIMS());
+        }
     }
 
     /// The Agent ID gate: a wallet with no Agent ID never creates a job or borrows, and a
@@ -369,6 +465,7 @@ contract InvariantsTest is Test {
     function afterInvariant() public view {
         console2.log("deposits withdrawals funded", h.nDep(), h.nWd(), h.nFund());
         console2.log("advances settled refunded", h.nAdv(), h.nAcc(), h.nRef());
+        console2.log("posted claimed cancelledPosted", h.nPost(), h.nClaim(), h.nCancelPosted());
         console2.log("totalWrittenOff reserve stressedExits", pool.totalWrittenOff(), pool.reserve(), h.nStressed());
     }
 }
