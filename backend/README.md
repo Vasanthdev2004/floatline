@@ -29,6 +29,45 @@ environment; see [.env.example](.env.example).
 Before the contracts are deployed the server still runs: the merchant routes work once a
 merchant address is set, and the `/api/*` routes answer `503 not_deployed`.
 
+## Safe setup
+
+Two scripts turn the Safe's setup steps (steps 4 to 9 of the mainnet runbook in the root
+README) into files the owners sign, then read the result back from the chain. Neither one
+signs or sends anything.
+
+```
+export BSC_RPC_URL=...   # read only; never put it in a file
+npm run safe:batches -- --safe 0x.. --vault 0x.. --pool 0x.. --customers 0x..,0x.. --seed 60
+npm run check:deployment -- --safe 0x.. --vault 0x.. --pool 0x.. --customers 0x..,0x.. --seed 60 --stage wired
+npm run check:batches    # proves both on a local chain (port 8575); needs forge build and anvil
+```
+
+`safe:batches` writes two Safe{Wallet} Transaction Builder files to `safe-batches/` (`--out`
+to change it). `batch-a.json` wires the two contracts, sets the caps (100 / 2 USDT) and the
+5 USDT job cap, and approves each customer. `batch-b.json` unpauses the pool, approves exactly
+the seed, deposits it for the Safe and unpauses the vault. Every transaction carries its
+calldata, and each file carries the checksum the app checks on import. The script prints every
+transaction (target, method, arguments, calldata) so the signers can compare it with the Safe
+app before they sign. With `BSC_RPC_URL` set (or the variable `--rpc-env` names) it first
+refuses unless the Safe and both contracts have code, both contracts use BSC USDT and the
+Agent ID registry with the Safe as admin, the seed is within the pool's 100 USDT ceiling, and
+every customer holds an Agent ID. It never writes an approve other than exactly the seed.
+`--verify` checks files someone else wrote against the same flags instead of writing.
+
+`check:deployment` prints a PASS / FAIL table and exits 1 on any FAIL: chain 56, code at all
+three addresses, `asset()` and `registry()`, `admin()` and `pendingAdmin()`, `floatPool()` and
+`jobVault()`, `maxTotalExposure()`, `maxAdvance()` and `maxJobPayment()`, each customer's
+`advanceEligibleCustomer`, both pause flags, and once seeded, `totalAssets()` of at least the
+seed and no USDT allowance left from the Safe to the pool. A queued cap raise fails unless
+`--expect-cap-raise` is given. `--stage` is `deployed` (after `Deploy.s.sol`), `wired` (after
+batch A), `seeded` (pool seeded, vault still paused) or `live` (after batch B, the default).
+
+`check:batches` deploys the contracts with mock USDT and a mock registry on its own anvil, makes
+a contract account the Safe, writes the batches, sends every transaction in them as that Safe
+and runs `check:deployment` at each stage. It also expects the refusals (a seed above the
+ceiling, a customer with no Agent ID, the wrong Safe, an unlimited or inexact approve) and a
+FAIL on a cap lowered on purpose. It stops its anvil when it exits.
+
 ## The RPC needs log history
 
 **Read this before deploying.** Many public BSC nodes keep event logs for only a few hours and
@@ -327,7 +366,9 @@ src/db.mjs         SQLite schema
 src/config.mjs     config.json + environment
 src/abi.mjs        the events and views the backend reads
 scripts/           gate-tracker.mjs, build-datasets.mjs, dev-chain.mjs (the local demo),
-                   demo-reports.mjs (the demo's briefs and reports)
+                   demo-reports.mjs (the demo's briefs and reports), safe-batches.mjs,
+                   check-deployment.mjs and check-batches-local.mjs (Safe setup), and
+                   setup-plan.mjs (the setup steps and numbers they share)
 datasets/          catalog.json and the dataset files
 test/e2e.mjs       the whole thing against a local chain
 ```

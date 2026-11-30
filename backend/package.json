@@ -10,7 +10,10 @@
     "gate": "node scripts/gate-tracker.mjs",
     "demo": "node scripts/dev-chain.mjs",
     "datasets": "node scripts/build-datasets.mjs",
-    "datasets:window": "node scripts/build-window-dataset.mjs"
+    "datasets:window": "node scripts/build-window-dataset.mjs",
+    "safe:batches": "node scripts/safe-batches.mjs",
+    "check:deployment": "node scripts/check-deployment.mjs",
+    "check:batches": "node scripts/check-batches-local.mjs"
   },
   "engines": { "node": ">=22.5" },
   "dependencies": {
