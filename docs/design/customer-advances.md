@@ -1162,3 +1162,137 @@ preview and walk-away line, and removing the false pool claims.
 | Q7 | Keep the ABI names `creditedRepayments`, `repaidJobs` and `CreditRepaymentRecorded` for compatibility, defined in the docs as "early release covered by a settled job". | Keep |
 | Q8 | Launch job cap of 5 USDT, so a customer can lose at most 4.25 on one job. | 5 |
 | Q9 | Should a customer be able to opt out of asks on a job? Today it opts out with budget 0 on a posted job; on a created job it sees the budget before funding and can decline every ask. | No extra flag |
+
+---
+
+## 19. Review amendments (binding; they override the sections above)
+
+An adversarial review of this spec (30 Nov) found the problems below. Each amendment is part of
+the build. Where it conflicts with an earlier section, this section wins.
+
+### Contract
+
+**A1. Exact allowance, enforced on chain.** In `fund` and `postJob`, immediately before the
+`safeTransferFrom`, read `asset.allowance(msg.sender, address(this))` and revert
+`AllowanceNotExact(uint256 allowance, uint256 price)` unless it equals the price exactly. An
+oversized or unlimited allowance cannot fund a job. After the pull the allowance is 0. The
+NatSpec that says "any allowance at or above it works" goes.
+
+**A2. Delivery closes at the deadline.** `submitDelivery` reverts `JobDeadlinePassed()` when
+`block.timestamp >= j.deadline` (checked after the status check, before `ZeroHash`). An
+undelivered job past its deadline can then only be refunded, so the customer's recovery of the
+remaining escrow is not raced by a late delivery. A release at `deadline - 1s` followed by a
+timeout refund is the customer's own choice; the skill and the site warn under 12 hours.
+
+**A3. Penalty counter separate from the write-off count.** `writtenOffJobs[id]` counts every
+write-off, any size, so `Credit.writeOffs` keeps meaning "advances written off" and a consumer
+that requires zero write-offs still excludes an ID with a 0.60 loss. A new mapping
+`penaltyJobs[id]` counts write-offs with `R >= MIN_CREDIT_PRINCIPAL` and is the only write-off
+input to the rate. The `AdvanceWrittenOff` event's last field is `bool penalty`. The examples
+(`CreditGatedList.sol`, `docs/examples/read-credit.ts`) check `lostPrincipal == 0` where the
+policy is "never had a write-off", and say so.
+
+**A4. A penalty always bites.** The rate clamps growth before subtracting penalties:
+
+```
+rate(id) = max(3000, min(8500, 5000 + 500·acceptedJobs[id]) − 1500·penaltyJobs[id])   // saturating
+```
+
+With ten credits and one penalty the rate is 70%, not 85%. The fuzz reference model changes to
+match.
+
+**A5. `releasable` separates asking from releasing.** `AdvanceQuote` replaces `blocker` with
+`askBlocker` and `releaseBlocker`, and adds `minRelease` and `maxRelease` for the open ask
+(both 0 when no release is possible). `maxRelease = min(openAsk, cap)`;
+`minRelease = max(MIN_ADVANCE, ceil(openAsk · 2500 / 10000))`.
+
+| Code | askBlocker | releaseBlocker |
+|---|---|---|
+| 0 | an ask is possible now | a release is possible now |
+| 1 | unknown job | unknown job |
+| 2 | not Funded or InProgress | not Funded or InProgress |
+| 3 | deadline passed | deadline passed |
+| 4 | already released | already released |
+| 5 | 3 asks used | — |
+| 6 | paused | paused |
+| 7 | `cap < MIN_ADVANCE` | — |
+| 8 | — | no open ask |
+| 9 | — | `maxRelease < minRelease` (the cap fell below this ask's minimum) |
+
+**A6. Events carry the cap measured before the money moves.** `releaseAdvance` computes
+`(cap, rate)` in check 11 and passes those exact values to the event emitter; nothing is
+recomputed after the effects. `AdvanceDeclined` carries no cap or rate, and the UI does not claim
+one for a decline.
+
+### Backend
+
+**A7. The holder count is proven by the contract at the time of the call.** A sender counts once,
+by its first qualifying transaction: status success, `tx.to == JobVault`, and the transaction
+emitted one of `JobCreated`, `JobFunded`, `JobPosted` (customer = `tx.from`), `JobClaimed`,
+`AdvanceRequested` (operator = `tx.from`) or `AdvanceReleased` (customer = `tx.from`). Each of
+those functions checks the registry for that party in the same transaction, so holder status is
+established at that block, with no current-time lookup and no cache. Calls through another
+contract (a Safe, a smart wallet) do not count. Tests: an ID that lapses after qualifying still
+counts; a wallet that only ever called non-checking functions (accept, decline, refund) does not;
+an indirect call does not.
+
+**A8. Display status precedence** (first match wins): `WrittenOff` (released > 0, job Refunded),
+`Settled` (released > 0, job Accepted), `Released` (released > 0), `NoRelease` (job ended,
+asks > 0), `Lapsed` (openAsk > 0 and the deadline passed; it can still be declined while the job
+is Funded or InProgress), `Asked` (openAsk > 0), `Declined` (the last move was a decline), `None`.
+
+### Skill
+
+**A9. The customer releases or declines the ask it reviewed.** `calldata releaseAdvance` and
+`calldata declineAdvance` require `--ask-no N`. The helper reads the current ask from chain and
+refuses (and asks for a fresh review) when the current `askNo` is not N. The summary repeats that
+ask's exact amount, its note hash and the hash-checked note text.
+
+**A10. Exact amounts near thresholds.** Confirmation summaries show the exact amount (the
+helper's `exact` field) whenever rounding to 2 decimals would hide a threshold: the 1 USDT
+credit and penalty line, and the minimum release. 0.999 is never shown as 1.00.
+
+### Docs and site copy
+
+**A11.** Remove the sock-puppet cost figures (13.3, 12.7·M) and the "about 1.9 USDT per Agent ID"
+claim; nothing in the repo proves an Agent ID's price. Publish only the enforced limits: one
+credit per operator-customer pair, at most 3 credits granted per customer ID, a credit needs the
+customer's own acceptance and a release of at least 1 USDT, and per-ID exposure never above the
+limit (at most 10). Say plainly that an accepted job is evidence of an on-chain action between two
+IDs, not proof of independent work.
+
+**A12.** "Money moves only in the payer's transaction" applies to the early release only. State
+the signer of every exit: release (customer), accept (customer), finalize after 3 silent days
+(operator), dispute rulings (Safe), refund (operator any time; customer or Safe after the deadline
+if undelivered), cancel and cancelPosted (customer; the Safe after the deadline for an unclaimed
+post). "The Safe never receives tokens" holds unless the Safe is itself a job party.
+
+**A13.** Disputes have no adjudication deadline: a disputed job keeps its escrow and the
+operator's active claim until the customer accepts, the operator concedes a refund, or the Safe
+rules. DISPUTE-POLICY.md and SECURITY.md say so.
+
+**A14.** The honesty text says "Floatline charges no protocol fee; each user pays BSC network
+gas" instead of "no fees". A job has at most 6 successful negotiation transactions (3 asks, 3
+answers). The job timeline is drawn from events, so a release after `startWork` shows in its
+real place.
+
+### Tests (added to section 15)
+
+- Allowance on `fund` and `postJob`: exact passes; short, oversized and unlimited revert
+  `AllowanceNotExact`.
+- Delivery at `deadline - 1` passes; at `deadline` reverts. Release at `deadline - 1`, then a
+  refund at `deadline`, writes off R.
+- Write-offs of 0.60 and 1.00: both count in `writtenOffJobs` and `lostPrincipal`; only 1.00
+  counts in `penaltyJobs` and moves the rate. One base unit either side of 1 USDT and of the
+  minimum release.
+- Ten credits then one penalty gives 70%.
+- An unresolved dispute past the review period, then each permitted exit.
+- A direct token transfer to the vault: `balanceOf(vault) >= totalEscrowed` still holds, and
+  `totalEscrowed` still equals the live liabilities exactly (invariant 1 uses `>=` for the
+  balance). Per-job conservation compares payouts with the amount actually funded (a cancelled
+  Created job funded nothing).
+- `releasable`: every askBlocker and releaseBlocker code, including ask #3 open (askBlocker 5,
+  releaseBlocker 0) and a cap below the open ask's minimum (releaseBlocker 9).
+- `requestAdvance` while paused reverts `EnforcedPause` first.
+- The `AdvanceReleased` event's cap equals the cap before the release (1.50 on a fresh 3.00 job,
+  not the post-release headroom).
