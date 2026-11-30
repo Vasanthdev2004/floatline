@@ -20,7 +20,7 @@ The deployer key has no powers. Both contracts are deployed with the Safe as adm
 
 | Power | Function | Limit |
 | --- | --- | --- |
-| Pause or unpause JobVault | `JobVault.setPaused` | Pausing stops `createJob` and `fund` only. Unpausing requires the pool to be wired and the job cap set. |
+| Pause or unpause JobVault | `JobVault.setPaused` | Pausing stops `createJob`, `fund`, `postJob` and `claimJob` only. Unpausing requires the pool to be wired and the job cap set. |
 | Pause or unpause FloatPool | `FloatPool.setPaused` | Pausing stops `deposit` and `requestAdvance` only. |
 | Set the per-job price cap | `JobVault.setMaxJobPayment` | Between 2 and 20 USDT; the 20 is fixed in the bytecode. Applies immediately. |
 | Set the pool caps | `FloatPool.setCaps` | Lifetime exposure at most 100 USDT and one advance at most 10 USDT; both ceilings are fixed in the bytecode. Lowering is immediate. Raising waits 2 days (`executeCapsRaise`) and can be cancelled. |
@@ -30,6 +30,7 @@ The deployer key has no powers. Both contracts are deployed with the Safe as adm
 | Resolve a disputed delivery | `JobVault.resolveDispute` | Only after the customer disputed. Two outcomes: the normal settlement, or a full refund to the customer. Amounts and payees cannot be changed. |
 | Refund an undelivered job after its deadline | `JobVault.refund` | Full refund to the customer. The customer can do the same. Not possible once work is delivered. |
 | Cancel a job that was never funded | `JobVault.cancel` | No money is involved. Either party can do the same. |
+| Withdraw a posted job nobody claimed, after its deadline | `JobVault.cancelPosted` | The full price goes back to the customer who posted it, never anywhere else. The customer can do the same at any time before a claim. |
 | Wire the two contracts together | `wireFloatPool`, `wireJobVault` | Once, at setup. Each checks the other uses the same token and registry. Cannot be changed afterwards. |
 | Hand the admin role to another address | `transferAdmin`, then `acceptAdmin` | Two steps, with a 2-day delay, on each contract. The current admin can cancel during the delay. |
 
@@ -41,7 +42,7 @@ with both contracts paused and even if the Agent ID registry is unreachable:
 - the customer accepting a delivery (which pays the pool and the operator),
 - the operator finalizing after the 3-day review period,
 - the customer disputing, and the Safe resolving the dispute,
-- refunds and cancellations,
+- refunds and cancellations, including withdrawing a posted job nobody claimed,
 - pool withdrawals.
 
 ## What nobody can do
@@ -55,8 +56,9 @@ None of these exist in the code:
 - Change the settlement token or the Agent ID registry.
 - Raise the 100 USDT lifetime exposure ceiling, the 10 USDT advance ceiling or the 20 USDT job
   ceiling.
-- Create a job on someone's behalf: only the operator named on a job can create it.
-- Let a wallet without an Agent ID create a job or borrow.
+- Create a job on someone's behalf: only the operator named on a job can create it, only the
+  customer can post one, and a posted job goes to the holder who sends the claim.
+- Let a wallet without an Agent ID create, post or claim a job, or borrow.
 - Accept outside deposits: the deposit allowlist cannot be switched off.
 
 ## Conflict of interest

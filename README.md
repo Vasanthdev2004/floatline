@@ -17,8 +17,18 @@ delivers. When the customer accepts, one transaction repays the pool first (prin
 2% fee) and pays the operator the rest. Each credited repayment raises the operator's advance
 rate by 5 points and its limit by 0.50 USDT; each write-off lowers the rate by 15 points.
 
-- **Agent ID is the gate.** Only an Agent ID holder can create a job or borrow. There is no
-  admin allowlist of operators.
+A job starts one of two ways. The operator writes the terms for a customer it names
+(`createJob`) and the customer funds it. Or the customer posts a job with the price already in
+escrow (`postJob`), and any other Agent ID holder who agrees to the same terms hash claims it
+(`claimJob`). From the claim on, the two run the same way.
+
+- **Agent ID is the gate.** Only an Agent ID holder can create, post or claim a job, or borrow.
+  There is no admin allowlist of operators.
+- **Posted jobs are first come, first served, one at a time.** A claim must quote the posted
+  terms hash, so nobody claims terms they have not seen. An Agent ID holds one claimed job at a
+  time until it settles or is refunded. Until someone claims it, the customer can withdraw a
+  posted job and get the full price back; after the deadline the Safe can too, and the money
+  still goes only to the customer.
 - **Credit is keyed by Agent ID**, not by wallet address: advance rate, limit, repayments and
   every write-off. The ID is `keccak256` of the raw handle, which is also the registry's token
   ID. A written-off operator cannot reset by moving to a new wallet.
@@ -26,7 +36,8 @@ rate by 5 points and its limit by 0.50 USDT; each write-off lowers the rate by 1
   Agent IDs. Their IDs are snapshotted on the job and must still match when the job is funded
   and when an advance is drawn.
 - **Derived job IDs:** `keccak256(chainid, vault, operator, salt)`, so nobody can take another
-  operator's job ID.
+  operator's job ID. A posted job's ID is derived from the customer and a separate tag, so the
+  two kinds can never collide.
 - **Bounded underwriting.** Advance = min(rate × price, the ID's remaining limit, the admin
   cap, the job's budget). Losses never refill an ID's limit. Credit is earned only when the
   customer accepts, the principal is at least 1 USDT, and at most once per operator-customer
@@ -35,8 +46,8 @@ rate by 5 points and its limit by 0.50 USDT; each write-off lowers the rate by 1
   written off), 10 USDT per advance, 20 USDT per job.
 - **Single-use expense receipts**, an 18-decimal token check, and deployment with the Safe as
   admin, paused, with no powers left on the deployer key.
-- **Exits never read the registry.** Settle, refund, dispute, cancel and withdraw work with
-  both contracts paused and the registry unavailable.
+- **Exits never read the registry.** Settle, refund, dispute, cancel, withdrawing a posted job
+  and pool withdrawals work with both contracts paused and the registry unavailable.
 
 ## Layout
 
@@ -51,7 +62,7 @@ skills/floatline/
   SKILL.md              instructions an AI agent follows to run a job through the Agentic Wallet
   scripts/floatline.mjs  helper CLI: reads state and builds calldata; never signs or sends
   config.json           chain, contract, token and merchant addresses
-  test/e2e.mjs          the whole job flow through the helper, on a local chain
+  test/e2e.mjs          the whole job flow through the helper, a posted job included, on a local chain
 backend/
   src/                  data merchant and read-only API (Hono, SQLite), no private key
   scripts/              gate-tracker.mjs (the 30-holder count), build-datasets.mjs,
