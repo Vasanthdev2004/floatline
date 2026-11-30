@@ -112,8 +112,24 @@ export type Stats = Meta & {
   pool: { capital: Amount; outstanding: Amount; lifetimeWrittenOff: Amount; reserve: Amount; lending: boolean; acceptingJobs: boolean };
 };
 
-/** GET /api/gate: distinct Agent ID holders that called JobVault or FloatPool inside the submission window. */
-export type GateHolder = { address: string; agentId: string | null; firstInteraction: string | null; transactions: number; url: string; team: string | null };
+/**
+ * GET /api/gate: distinct Agent ID holders that called JobVault or FloatPool inside the submission window.
+ * `firstTx` is the holder's first counted transaction (From is the holder, To is `firstTxContract`), so a
+ * row can be checked on the explorer alone. The fields marked optional are absent from an older API.
+ */
+export type GateHolder = {
+  address: string;
+  agentId: string | null;
+  firstInteraction: string | null;
+  transactions: number;
+  url: string;
+  team: string | null;
+  firstTx?: string;
+  firstTxUrl?: string | null;
+  firstBlock?: number;
+  firstTxContract?: "JobVault" | "FloatPool";
+  agentIdCheckedAt?: string | null;
+};
 export type GateInfo = Meta & {
   chainId: number;
   count: number;
@@ -125,7 +141,10 @@ export type GateInfo = Meta & {
   cumulativeByDay: { date: string; count: number }[];
   holders: GateHolder[];
   outsideTeam?: number;
+  /** Senders the registry said hold no Agent ID. */
   sendersWithoutAgentId: number;
+  /** Senders the registry could not be read for and had never answered for: in neither number, asked again next time. */
+  holderLookupUnavailable?: number;
   method: string;
 };
 

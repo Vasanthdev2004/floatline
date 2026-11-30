@@ -278,16 +278,24 @@ directly to JobVault or FloatPool inside the submission window.
 
 ```
 chainId, count, target, reached
-window: { start, end }, contracts
+window: { start, end }, contracts, contractLinks
 cumulativeByDay: [{ date, count }]
-holders: [{ address, agentId, firstInteraction, transactions, url }]
-sendersWithoutAgentId, method
+holders: [{ address, agentId, firstInteraction, transactions, url, team,
+            firstTx, firstTxUrl, firstBlock, firstTxContract, agentIdCheckedAt }]
+outsideTeam, sendersWithoutAgentId, holderLookupUnavailable, method
 ```
 
-A transaction is only in the index if it emitted a Floatline event, and a reverted transaction
-emits none, so every counted transaction succeeded. Calls routed through another contract
-(the Safe) are not counted. A failed call from a wallet with no Agent ID, like the one in the
-demo, is not counted.
+The sender is the `from` of the outer transaction, and only transactions whose `to` is JobVault
+or FloatPool count. Calls routed through another contract (the Safe, a relayer, a smart-contract
+wallet) have that contract as `to` and are not counted. A transaction is only in the index if it
+emitted a Floatline event, and a reverted transaction emits none, so every counted transaction
+succeeded. A failed call from a wallet with no Agent ID, like the one in the demo, is not counted.
+
+Agent ID is read from the registry when the count is made, not as of the call, and cached for
+up to 10 minutes (`agentIdCheckedAt`). A sender the registry has never answered for is counted in
+`holderLookupUnavailable`, never in `sendersWithoutAgentId`, and is asked about again next time.
+Each holder's `firstTx` is its first counted transaction: on the explorer its From is the
+holder and its To is `firstTxContract`, so the list can be checked without this server.
 
 ### `GET /health`
 

@@ -9,9 +9,10 @@ import { cn } from "@/lib/utils";
 // /proof: who has used Floatline. Every Agent ID holder that sent a successful transaction straight
 // to JobVault or FloatPool inside the hackathon window, read from the chain by the API and checked
 // against the Agent ID registry. Team wallets are flagged, never dropped, so a reader can discount
-// them. Every row links to the wallet on the block explorer to check by hand.
+// them. Every row links to the wallet and to its first counted transaction on the block explorer,
+// so the list can be checked by hand even without this API.
 
-const WHAT = "Each Agent ID holder that has called JobVault or FloatPool since the window opened, when it first did, how many calls it made, and whether it is a team wallet.";
+const WHAT = "Each Agent ID holder that has called JobVault or FloatPool since the window opened, when it first did and in which transaction, how many calls it made, and whether it is a team wallet.";
 
 const DAY = 86_400_000;
 const dayKey = (t: number) => new Date(t).toISOString().slice(0, 10);
@@ -138,6 +139,28 @@ function Growth({ g, now }: { g: GateInfo; now: number }) {
   );
 }
 
+/**
+ * The first-call date, linked to that transaction on the explorer: its From is the holder and its To
+ * the contract named, so the row stands on the chain alone. An older API gives no hash: plain date.
+ */
+function FirstCall({ h }: { h: GateHolder }) {
+  const when = fmtWhen(h.firstInteraction);
+  if (!h.firstTxUrl) return <>{when}</>;
+  const what = `First counted transaction${h.firstTxContract ? `, to ${h.firstTxContract}` : ""}${h.firstBlock ? ` in block ${h.firstBlock}` : ""}, on the explorer`;
+  return (
+    <a
+      href={h.firstTxUrl}
+      target="_blank"
+      rel="noreferrer"
+      title={what}
+      aria-label={`${when}: ${what}`}
+      className="underline decoration-line-strong underline-offset-4 hover:text-ink"
+    >
+      {when}
+    </a>
+  );
+}
+
 function Row({ h, i }: { h: GateHolder; i: number }) {
   return (
     <tr className="border-b border-line align-middle last:border-b-0">
@@ -148,11 +171,19 @@ function Row({ h, i }: { h: GateHolder; i: number }) {
           <span className={cn("truncate", h.agentId ? "text-ink" : "text-faint")}>{h.agentId || "handle not readable"}</span>
           {h.team ? <span className="t-micro shrink-0 rounded-full border border-line-strong px-2 py-0.5 text-muted">team · {h.team}</span> : null}
         </span>
+        {/* Phones have no first-call column, so the date and its transaction sit under the name. */}
+        {h.firstInteraction ? (
+          <span className="t-small mt-1 block truncate pl-[30px] text-faint sm:hidden">
+            First call <FirstCall h={h} />
+          </span>
+        ) : null}
       </td>
       <td className="hidden py-3 pr-4 md:table-cell">
         <Hash value={h.address} href={h.url} label="address" />
       </td>
-      <td className="t-small hidden whitespace-nowrap py-3 pr-4 text-muted sm:table-cell">{fmtWhen(h.firstInteraction)}</td>
+      <td className="t-small hidden whitespace-nowrap py-3 pr-4 text-muted sm:table-cell">
+        <FirstCall h={h} />
+      </td>
       <td className="t-mono py-3 text-right text-ink">{h.transactions}</td>
     </tr>
   );
@@ -164,6 +195,7 @@ function Ready({ g }: { g: GateInfo }) {
   const outside = g.outsideTeam ?? g.count - team;
   const { start, end, bounded } = span(g, now);
   const daysLeft = now && bounded ? Math.max(0, Math.ceil((end - now) / DAY)) : null;
+  const unread = g.holderLookupUnavailable ?? 0;
   const cells: [string, React.ReactNode][] = [
     ["Agent ID holders", <span key="a" className="t-num-md text-ink">{g.count}</span>],
     ["Not team wallets", <span key="b" className="t-num-md text-ink">{outside}</span>],
@@ -180,6 +212,14 @@ function Ready({ g }: { g: GateInfo }) {
           </div>
         ))}
       </dl>
+      {unread ? (
+        <p className="t-small mt-4 text-muted" role="status">
+          {unread} {unread === 1 ? "caller" : "callers"} could not be checked against the Agent ID registry just now and{" "}
+          {unread === 1 ? "has" : "have"} no earlier answer, so {unread === 1 ? "it is" : "they are"} in neither the holder count nor the
+          callers without an Agent ID. Until the registry answers, the holder count may be lower than the real one; the check runs again on
+          the next refresh.
+        </p>
+      ) : null}
 
       <Panel className="mt-8 p-5 sm:p-7">
         <div className="flex flex-wrap items-baseline justify-between gap-3">
@@ -237,12 +277,14 @@ function Ready({ g }: { g: GateInfo }) {
           <h2 className="t-h3 text-ink">How this is counted</h2>
           <p className="t-body mt-3 text-muted">{g.method}</p>
           <p className="t-body mt-3 text-muted">
-            A wallet counts once however many calls it made. Calls made through another contract, such as the team&apos;s Safe, are not counted. Team wallets are the pool&apos;s depositors, the customers the Safe approved for advances, and wallets the team names; they stay in the count and carry a flag.
+            A wallet counts once however many calls it made. Team wallets are the pool&apos;s depositors, the customers the Safe approved for advances, and wallets the team names; they stay in the count and carry a flag.
           </p>
         </Panel>
         <Panel className="p-5 sm:p-7">
           <h2 className="t-h3 text-ink">Check it yourself</h2>
-          <p className="t-body mt-3 text-muted">Open any wallet above on the explorer and look for its transactions to these two contracts. The handle is read from the Agent ID registry.</p>
+          <p className="t-body mt-3 text-muted">
+            Each first-call date opens that wallet&apos;s first counted transaction on the explorer: its From is the wallet and its To is one of these two contracts. The handle is read from the Agent ID registry when the count is made, not as of the call.
+          </p>
           <ul className="mt-4 space-y-2">
             {(g.contractLinks ?? g.contracts.map((address, i) => ({ name: i ? "FloatPool" : "JobVault", address, url: null }))).map((c) => (
               <li key={c.address} className="flex flex-wrap items-center gap-x-3">

@@ -125,9 +125,9 @@ async function main() {
 
     // ── job 1: advance, dataset purchase, delivery, acceptance ──
     const job1 = await jobIdOf(salt(1));
-    await write(vault, 'createJob', [salt(1), customer, operator, u('3'), u('3'), terms, deadline], operator);
+    const operatorFirst = await write(vault, 'createJob', [salt(1), customer, operator, u('3'), u('3'), terms, deadline], operator);
     await write(usdt, 'approve', [vault.address, u('3')], customer);
-    await write(vault, 'fund', [job1], customer);
+    const customerFirst = await write(vault, 'fund', [job1], customer); // the approve went to USDT, so it is not a gate call
     await write(pool, 'requestAdvance', [job1], operator);
     await write(vault, 'startWork', [job1], operator);
     const pay = await write(usdt, 'transfer', [merchant, u('0.25')], operator); // paid, redeemed below
@@ -407,7 +407,44 @@ async function main() {
     assert.equal(gate.sendersWithoutAgentId, 1); // the admin's own configuration calls
     assert.equal(gate.reached, false);
     assert.ok(!gate.holders.some((h) => h.address === stranger));
+    assert.equal(gate.holderLookupUnavailable, 0);
     ok('gate: counts the two Agent ID holders, not the admin and not the failed non-holder');
+
+    // Each holder carries its first counted transaction, so the count can be checked on the
+    // explorer alone: From is the holder, To is the contract named, in the block given.
+    assert.deepEqual(gate.holders.map((h) => h.address), [operator, customer]); // in order of first call
+    assert.deepEqual(gate.holders.map((h) => h.firstTx), [operatorFirst.transactionHash, customerFirst.transactionHash]);
+    assert.deepEqual(gate.holders.map((h) => h.transactions), [8, 3]);
+    for (const h of gate.holders) {
+      const tx = await pub.getTransaction({ hash: h.firstTx });
+      assert.equal(getAddress(tx.from), h.address);
+      assert.equal(h.firstTxContract, 'JobVault');
+      assert.equal(getAddress(tx.to), vault.address);
+      assert.equal(Number(tx.blockNumber), h.firstBlock);
+      assert.equal(h.firstTxUrl, `https://explorer.example/tx/${h.firstTx}`);
+      assert.ok(h.agentIdCheckedAt);
+    }
+    assert.match(gate.method, /From of the outer transaction/);
+    ok('gate: each holder carries its first transaction, block and explorer link, matching the chain');
+
+    // The registry is down and nothing was read before for two senders: the admin (no Agent ID)
+    // and the customer (a holder). Neither is called a sender without an Agent ID; both are
+    // reported apart, nothing is stored for them, and the next count asks the registry again.
+    const unread = [admin.toLowerCase(), customer.toLowerCase()];
+    built.db.run('DELETE FROM holders WHERE address IN (?, ?)', ...unread);
+    await write(registry, 'setBroken', [true], admin);
+    const down = (await get('/api/gate')).body;
+    assert.deepEqual(down.holders.map((h) => h.address), [operator]); // read before, so still known
+    assert.equal(down.count, 1);
+    assert.equal(down.sendersWithoutAgentId, 0);
+    assert.equal(down.holderLookupUnavailable, 2);
+    assert.equal(built.db.get('SELECT COUNT(*) AS n FROM holders WHERE address IN (?, ?)', ...unread).n, 0);
+    await write(registry, 'setBroken', [false], admin);
+    const back = (await get('/api/gate')).body;
+    assert.equal(back.count, 2);
+    assert.equal(back.sendersWithoutAgentId, 1);
+    assert.equal(back.holderLookupUnavailable, 0);
+    ok('gate: an Agent ID lookup that fails with no earlier answer is reported apart, never as "without Agent ID", and retried');
 
     // ── the skill lists jobs through the API when config.apiUrl is set ──
     const apiConfig = join(dir, 'config-api.json');

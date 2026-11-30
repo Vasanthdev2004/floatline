@@ -24,11 +24,14 @@ export function createApi({ cfg, db, client, indexer, documents }) {
 
   // ── Agent ID lookups, address -> handle, cached ──
 
+  /// `unknown` means the registry could not be read and nothing was read before: the address is
+  /// neither a holder nor a non-holder. Nothing is stored for it, so the next call asks again.
   async function holder(address) {
     const key = lower(address);
     const now = Math.floor(Date.now() / 1000);
     const row = db.get('SELECT * FROM holders WHERE address = ?', key);
-    if (row && now - row.fetched_at < HOLDER_TTL_S) return { isHolder: row.is_holder === 1, handle: row.handle || null };
+    const cached = () => ({ isHolder: row.is_holder === 1, handle: row.handle || null, checkedAt: row.fetched_at });
+    if (row && now - row.fetched_at < HOLDER_TTL_S) return cached();
     try {
       const [balance, handle] = await Promise.all([
         client.readContract({ address: cfg.registry, abi: REGISTRY_ABI, functionName: 'balanceOf', args: [address] }),
@@ -39,10 +42,10 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         'INSERT INTO holders (address, handle, is_holder, fetched_at) VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET handle = excluded.handle, is_holder = excluded.is_holder, fetched_at = excluded.fetched_at',
         key, isHolder ? handle : '', isHolder ? 1 : 0, now,
       );
-      return { isHolder, handle: isHolder ? handle : null };
+      return { isHolder, handle: isHolder ? handle : null, checkedAt: now };
     } catch {
       // Registry unreachable: fall back to the last known answer rather than failing the page.
-      return row ? { isHolder: row.is_holder === 1, handle: row.handle || null } : { isHolder: false, handle: null, unknown: true };
+      return row ? cached() : { isHolder: false, handle: null, checkedAt: null, unknown: true };
     }
   }
 
@@ -439,15 +442,35 @@ export function createApi({ cfg, db, client, indexer, documents }) {
 
   /// Distinct Agent ID holders that sent at least one successful transaction directly to
   /// JobVault or FloatPool inside the submission window. A transaction only appears in the
-  /// index if it emitted a Floatline event, and reverted transactions emit none, so every row
-  /// is a successful call. Calls routed through another contract (the Safe) are not counted.
+  /// index if it emitted a Floatline event; every state-changing function emits one and a
+  /// reverted transaction emits none, so every row is a successful call. `sender` is the
+  /// receipt's `from` (the wallet that signed the outer transaction) and `to_addr` its `to`, so a
+  /// call routed through another contract (the Safe, a relayer, a smart-contract wallet) has
+  /// that contract as `to_addr` and is not counted. Holder status is read now, not as of the call.
+  ///
+  /// Each holder carries its first qualifying transaction, so the count can be checked on the
+  /// explorer without this server: that transaction's From is the wallet and its To one of the two.
   async function gate() {
+    // Chain order, not just the timestamp: two calls in one block are ordered by their first log.
     const rows = db.all(
-      'SELECT sender, MIN(ts) AS first_ts, COUNT(*) AS n FROM txs WHERE to_addr IN (?, ?) AND ts >= ? AND ts <= ? GROUP BY sender ORDER BY first_ts',
+      `WITH calls AS (
+         SELECT t.sender, t.tx_hash, t.to_addr, t.block, t.ts,
+                (SELECT MIN(e.log_index) FROM events e WHERE e.tx_hash = t.tx_hash) AS log_index
+         FROM txs t
+         WHERE t.to_addr IN (?, ?) AND t.ts >= ? AND t.ts <= ?
+       ), ranked AS (
+         SELECT calls.*, ROW_NUMBER() OVER (PARTITION BY sender ORDER BY block, log_index) AS k, COUNT(*) OVER (PARTITION BY sender) AS n
+         FROM calls
+       )
+       SELECT sender, tx_hash AS first_tx, to_addr AS first_to, block AS first_block, ts AS first_ts, n
+       FROM ranked WHERE k = 1 ORDER BY first_block, log_index`,
       vault, pool, cfg.windowStart, cfg.windowEnd,
     );
     const checked = await mapLimit(rows, 8, async (r) => ({ ...r, ...(await holder(r.sender)) }));
     const holders = checked.filter((r) => r.isHolder);
+    // A failed lookup with nothing read before proves nothing either way: it is reported on its
+    // own, never as a sender without an Agent ID, and holder() asks the registry again next time.
+    const unavailable = checked.filter((r) => r.unknown).length;
     // Who is on the team, from the chain where it can say so: depositors the Safe allowed and
     // customers it approved for advances (the team supplies them during the pilot). Wallets named
     // in TEAM_ADDRESSES are added. Flagged, never dropped: the count is the same either way.
@@ -483,10 +506,22 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         transactions: r.n,
         url: explorerAddr(getAddress(r.sender)),
         team: team.get(lower(r.sender)) ?? null,
+        firstTx: r.first_tx,
+        firstTxUrl: explorerTx(r.first_tx),
+        firstBlock: r.first_block,
+        firstTxContract: r.first_to === vault ? 'JobVault' : 'FloatPool',
+        agentIdCheckedAt: iso(r.checkedAt),
       })),
       outsideTeam: holders.filter((r) => !team.has(lower(r.sender))).length,
-      sendersWithoutAgentId: checked.length - holders.length,
-      method: 'Distinct senders of successful transactions sent directly to JobVault or FloatPool inside the window, that hold an Agent ID in the registry now.',
+      sendersWithoutAgentId: checked.filter((r) => !r.isHolder && !r.unknown).length,
+      holderLookupUnavailable: unavailable,
+      method:
+        'Counted: each distinct wallet that signed and sent (the From of the outer transaction) at least one successful transaction ' +
+        'whose To is JobVault or FloatPool itself, mined inside the window, and that holds an Agent ID when this count is read: ' +
+        'registry balanceOf above zero and a handle, read at query time, not as of the call (cached up to 10 minutes, and the last ' +
+        'answer is kept while the registry cannot be reached). Not counted: calls that reach the contracts through a Safe, a relayer, ' +
+        'a smart-contract wallet or any other contract, since the To is then that contract; reverted transactions; and senders the ' +
+        'registry has never answered for, which are reported apart and checked again on the next count.',
       ...indexer.state(),
     };
   }

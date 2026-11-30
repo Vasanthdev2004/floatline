@@ -40,15 +40,20 @@ if (process.argv.includes('--json')) {
   console.log(`Indexed through block ${gate.indexedThrough}\n`);
   console.log(`Agent ID holders that interacted: ${gate.count} of ${gate.target}  ${gate.reached ? '(gate reached)' : `(${gate.target - gate.count} to go)`}`);
   if (gate.sendersWithoutAgentId) console.log(`Senders without an Agent ID (not counted): ${gate.sendersWithoutAgentId}`);
+  if (gate.holderLookupUnavailable) {
+    console.log(`Senders the Agent ID registry could not be read for (in neither number, asked again next run): ${gate.holderLookupUnavailable}`);
+  }
   if (gate.cumulativeByDay.length) {
     console.log('\nCumulative by day (UTC):');
     for (const d of gate.cumulativeByDay) console.log(`  ${d.date}  ${d.count}`);
   }
   if (gate.holders.length) {
     console.log('\n  #  first interaction         txs  address                                     Agent ID');
-    gate.holders.forEach((h, i) =>
-      console.log(`${String(i + 1).padStart(3)}  ${h.firstInteraction}  ${String(h.transactions).padStart(3)}  ${h.address}  ${h.agentId ?? ''}`),
-    );
+    // Under each holder, its first qualifying transaction: on the explorer its From is the wallet.
+    gate.holders.forEach((h, i) => {
+      console.log(`${String(i + 1).padStart(3)}  ${h.firstInteraction}  ${String(h.transactions).padStart(3)}  ${h.address}  ${h.agentId ?? ''}`);
+      console.log(`     first: ${h.firstTx} to ${h.firstTxContract}, block ${h.firstBlock}`);
+    });
   }
 }
 db.close();
