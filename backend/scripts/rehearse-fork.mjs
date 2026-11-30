@@ -29,11 +29,13 @@
 // small relay in this process (see startRelay), and every transaction goes to the local fork,
 // from accounts anvil impersonates. Forge's broadcast and cache files go to a temporary folder,
 // so contracts/broadcast/Deploy.s.sol/56/, where the real deploy records its addresses, is never
-// written; it is checked after forge runs, and put back if anything changed it. anvil and the
+// written; it is checked after forge runs and a change is reported as a FAIL, never repaired by
+// deleting or copying files. Forge gets no ETH_* or FOUNDRY_* variable from the caller's shell,
+// so no keystore, sender or profile set there can reach it. anvil and the
 // API are stopped and the temporary folder removed when the script exits, however it exits.
 
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -346,7 +348,9 @@ async function pickHolders(forkBlock) {
   return picked;
 }
 
-/// Snapshots a folder before forge runs, and puts it back exactly if forge changed it.
+/// Lists a folder before forge runs, and says afterwards whether forge changed it. It only reports:
+/// it never deletes, copies or restores anything, so a real deploy record next to it is never
+/// touched by the rehearsal itself.
 function guard(dir) {
   const list = (d) =>
     existsSync(d)
@@ -358,24 +362,7 @@ function guard(dir) {
           .join('\n')
       : null;
   const before = list(dir);
-  const backup = join(tmp, 'guard', String(Math.random()).slice(2));
-  if (before !== null) cpSync(dir, backup, { recursive: true, preserveTimestamps: true });
-  // When the folder is missing, the highest missing folder above it, so a restore leaves no
-  // empty parents behind.
-  let top = dir;
-  while (before === null && !existsSync(dirname(top))) top = dirname(top);
-  return {
-    dir,
-    unchanged() {
-      if (list(dir) === before) return true;
-      if (before === null) rmSync(top, { recursive: true, force: true });
-      else {
-        rmSync(dir, { recursive: true, force: true });
-        cpSync(backup, dir, { recursive: true, preserveTimestamps: true });
-      }
-      return false;
-    },
-  };
+  return { dir, unchanged: () => list(dir) === before };
 }
 
 /// Runs a command to the end and collects its output. Never spawnSync: the relay that feeds the
@@ -421,6 +408,8 @@ async function npmRun(script, args) {
 
 // Lookups of one transaction by its hash.
 const HASH_LOOKUPS = new Set(['eth_getTransactionReceipt', 'eth_getTransactionByHash', 'eth_getRawTransactionByHash']);
+// The relay only reads. Anything that would send or sign is refused before it reaches BSC.
+const WRITES = /^(eth_send|eth_sign|personal_|wallet_|eth_submit)/;
 
 /// The fork reads BSC through this relay. anvil asks the upstream node about any transaction it
 /// does not have yet, including its own while that one is still being mined, and
@@ -430,7 +419,7 @@ const HASH_LOOKUPS = new Set(['eth_getTransactionReceipt', 'eth_getTransactionBy
 /// passes everything else through unchanged. It also keeps the upstream URL, which may hold a
 /// key, out of anvil's command line. It listens on a port the system picks.
 async function startRelay() {
-  const stats = { forwarded: 0, answered: 0 };
+  const stats = { forwarded: 0, answered: 0, refused: 0 };
   const server = createServer(async (req, res) => {
     const reply = (status, payload) => {
       res.writeHead(status, { 'content-type': 'application/json' });
@@ -441,6 +430,12 @@ async function startRelay() {
       for await (const c of req) chunks.push(c);
       const msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const batch = Array.isArray(msg) ? msg : [msg];
+      const refused = batch.filter((m) => WRITES.test(String(m?.method ?? '')));
+      if (refused.length) {
+        stats.refused += refused.length;
+        const no = (m) => ({ jsonrpc: '2.0', id: m?.id ?? null, error: { code: -32601, message: `relay: ${m?.method} is refused; the rehearsal only reads BSC` } });
+        return reply(200, Array.isArray(msg) ? batch.map(no) : no(msg));
+      }
       const local = new Map(batch.filter((m) => HASH_LOOKUPS.has(m?.method)).map((m) => [m, { jsonrpc: '2.0', id: m.id, result: null }]));
       stats.answered += local.size;
       const rest = batch.filter((m) => !local.has(m));
@@ -548,8 +543,11 @@ async function main() {
   section('3. Deploy with the unmodified Deploy.s.sol');
   const guards = [join(CONTRACTS, 'broadcast', 'Deploy.s.sol', String(BSC_CHAIN_ID)), join(CONTRACTS, 'cache', 'Deploy.s.sol', String(BSC_CHAIN_ID))].map(guard);
   const forgeDir = join(tmp, 'forge');
+  // Nothing from the caller's environment that could pick a wallet, a keystore, a profile or a
+  // node: no ETH_* and no FOUNDRY_* variable reaches forge except the ones set here.
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ETH_|FOUNDRY_|DAPP_)/i.test(k)));
   const forgeEnv = {
-    ...process.env,
+    ...inherited,
     FLOATLINE_SAFE: SAFE,
     // Forge's broadcast record, its sensitive-values cache and the build all go to the temporary
     // folder, so nothing the real deploy reads or writes under contracts/ changes.
@@ -559,9 +557,6 @@ async function main() {
     // Forge forks the fork to simulate, and would otherwise keep that state in ~/.foundry/cache.
     FOUNDRY_NO_STORAGE_CACHING: 'true',
   };
-  // Only --rpc-url may name the node forge sends to.
-  delete forgeEnv.ETH_RPC_URL;
-  delete forgeEnv.FOUNDRY_ETH_RPC_URL;
   const forgeArgs = ['script', 'script/Deploy.s.sol', '--rpc-url', FORK, '--broadcast', '--unlocked', '--sender', DEPLOYER];
   console.log(`  $ FLOATLINE_SAFE=${SAFE} forge ${forgeArgs.join(' ')}`);
   const forge = await run(tool('forge'), forgeArgs, { cwd: CONTRACTS, env: forgeEnv });
@@ -836,7 +831,7 @@ function summary(aborted) {
     console.log(`    ${r.ok ? 'PASS' : 'FAIL'}  ${r.what}`);
   }
   if (aborted) console.log(`\n  STOPPED in "${stage}": ${aborted}`);
-  if (relay) console.log(`\n  BSC was only read: ${relay.stats.forwarded} requests passed to ${UPSTREAM_LABEL}, ${relay.stats.answered} hash lookups answered by the relay.`);
+  if (relay) console.log(`\n  BSC was only read: ${relay.stats.forwarded} requests passed to ${UPSTREAM_LABEL}, ${relay.stats.answered} hash lookups answered by the relay, ${relay.stats.refused} sends or signatures refused.`);
   const pass = failed.length === 0 && !aborted;
   console.log(`\n${results.length - failed.length} of ${results.length} checks PASS. Rehearsal ${pass ? 'PASS' : 'FAIL'}.`);
   if (tmp && KEEP_TEMP) console.log(`Temporary files kept in ${tmp}`);

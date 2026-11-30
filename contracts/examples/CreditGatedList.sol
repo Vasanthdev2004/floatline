@@ -36,7 +36,7 @@ contract CreditGatedList {
         return c.agentId;
     }
 
-    /// One entry per Agent ID, so moving the ID to another wallet does not join twice.
+    /// One entry per Agent ID, so the same Agent ID never joins twice.
     function join() external {
         uint256 agentId = eligible(msg.sender);
         if (joined[agentId]) revert AlreadyJoined();

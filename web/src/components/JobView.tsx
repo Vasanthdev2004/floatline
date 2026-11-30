@@ -1401,10 +1401,10 @@ function Facts({ c, now, reviewEnd, startBps }: { c: Ctx; now: number; reviewEnd
               <p className="t-body text-ink">Drawn at {pct(adv.rateBps)} of the price</p>
               <p className="t-small text-faint">
                 {adv.rateBps > startBps
-                  ? `${(adv.rateBps - startBps) / 100} points above the ${pct(startBps)} a new Agent ID starts on, earned on this operator's earlier credited jobs.`
+                  ? `${(adv.rateBps - startBps) / 100} points above the ${pct(startBps)} a new Agent ID starts on, from this operator's earlier credited jobs.`
                   : adv.rateBps < startBps
                     ? `${(startBps - adv.rateBps) / 100} points below the ${pct(startBps)} starting rate, after an earlier write-off.`
-                    : `The ${pct(startBps)} starting rate: nothing earned before this job.`}{" "}
+                    : `The ${pct(startBps)} starting rate: no credited job before this one.`}{" "}
                 {job.operator ? (
                   <a className={inline} href={`/credit/?address=${job.operator.address}`}>
                     The operator&apos;s credit

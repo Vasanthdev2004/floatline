@@ -47,7 +47,8 @@ One-time setup, in this skill's folder: `npm install`.
   Never describe Floatline in those terms.
 - During the pilot, only jobs for team-approved customers can draw an advance, and the team's
   Safe also resolves disputes. That is not independent arbitration.
-- Holders pay their own gas (about 0.002 BNB covers a full job).
+- Holders pay their own gas. A full job used under 800,000 gas on a copy of BSC, under 0.0002 BNB
+  at late-November 2026 prices; keep at least 0.002 BNB so a gas spike does not stop a job halfway.
 
 ## Preflight: every session, before anything else
 

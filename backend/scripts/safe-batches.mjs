@@ -13,7 +13,8 @@
 // With an RPC URL in BSC_RPC_URL (or the variable --rpc-env names) it first reads the chain and
 // refuses on any mismatch: the Safe and both contracts must have code, both contracts must be
 // on USDT and the Agent ID registry with the Safe as admin, and every customer must hold an
-// Agent ID. Without one it says so and checks only what it can offline. --verify checks batch
+// Agent ID. On chain 56 it refuses to run without one unless --offline (drafts only); on a test
+// chain it says so and checks only what it can offline. --verify checks batch
 // files already in --out against what this would write, for a second signer.
 //
 // It writes files only. Nothing is signed or sent here: each batch is loaded into the Safe app,
@@ -61,6 +62,7 @@ const OPTIONS = {
   'rpc-env': { type: 'string' },
   out: { type: 'string' },
   verify: { type: 'boolean' },
+  offline: { type: 'boolean' },
   // A test chain only (check-batches-local.mjs). On chain 56 USDT and the registry are fixed.
   'chain-id': { type: 'string' },
   usdt: { type: 'string' },
@@ -69,7 +71,7 @@ const OPTIONS = {
 };
 
 const USAGE = `Usage: npm run safe:batches -- --safe 0x.. --vault 0x.. --pool 0x.. --customers 0x..,0x.. --seed 60
-         [--rpc-env BSC_RPC_URL] [--out safe-batches] [--verify]`;
+         [--rpc-env BSC_RPC_URL] [--out safe-batches] [--verify] [--offline]`;
 
 async function main() {
   const args = readArgs(OPTIONS);
@@ -108,9 +110,13 @@ async function main() {
   const rpc = rpcFromEnv(rpcEnv, { required: args['rpc-env'] !== undefined });
   if (rpc) {
     await preflight({ client: readClient(rpc.url), source: rpc.source, target, safe, vault, pool, customers, seed, names });
+  } else if (target.chainId === BSC_CHAIN_ID && !args.offline) {
+    // On BSC itself the files are what the Safe signs, so they are written only after the chain
+    // checks have passed. --offline is for drafting, and says so.
+    throw new Refusal(`${rpcEnv} is not set, so nothing could be checked on chain 56. Set it and run again, or pass --offline to write drafts that must not be signed before a run with the RPC`);
   } else {
-    console.log(`No RPC: ${rpcEnv} is not set, so nothing was checked on chain. Set it and run again`);
-    console.log('before anyone signs: the chain checks catch a wrong address or a customer with no Agent ID.');
+    console.log(`No RPC: ${rpcEnv} is not set, so nothing was checked on chain. These files are drafts: run again with`);
+    console.log('the RPC before anyone signs. The chain checks catch a wrong address or a customer with no Agent ID.');
   }
 
   const steps = setupSteps({ safe, vault, pool, usdt: target.usdt, customers, seed });
@@ -229,7 +235,6 @@ async function preflight({ client, source, target, safe, vault, pool, customers,
     // Caps already set lower would make setCaps queue a 2-day raise instead of applying it.
     ok: ([e, a]) => (e === 0n && a === 0n) || (e === MAX_TOTAL_EXPOSURE && a === MAX_ADVANCE),
     show: ([e, a]) => `${usdt(e)} / ${usdt(a)}`,
-    warnOnly: true,
   });
   for (const [label, a, abi] of [['JobVault', vault, VAULT_READ_ABI], ['FloatPool', pool, POOL_READ_ABI]]) {
     await r.check(`${label}.paused()`, { expected: 'true', read: () => read(a, abi, 'paused'), ok: (v) => v === true, warnOnly: true });

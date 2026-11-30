@@ -12,3 +12,6 @@ backend/data/
 
 # Vercel CLI link
 .vercel
+
+# Safe batch files are written per run and loaded into the Safe app; they are not committed
+backend/safe-batches/

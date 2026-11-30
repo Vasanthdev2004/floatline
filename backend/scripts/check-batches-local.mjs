@@ -79,7 +79,8 @@ async function deploy(name, args, from) {
 function run(script, args) {
   const r = spawnSync(process.execPath, [join(here, script), ...args], {
     cwd: resolve(here, '..'),
-    env: { ...process.env, [RPC_ENV]: RPC },
+    // A BSC URL in the reviewer's own environment never reaches the scripts under test.
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'BSC_RPC_URL')), [RPC_ENV]: RPC },
     encoding: 'utf8',
   });
   const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;

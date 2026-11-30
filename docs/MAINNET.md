@@ -29,9 +29,11 @@ read -rs BSC_RPC_URL && export BSC_RPC_URL                # a keyed BSC RPC endp
 read -rs ETHERSCAN_API_KEY && export ETHERSCAN_API_KEY    # an etherscan.io API key (API V2)
 ```
 
-`BSC_RPC_URL` should be a provider endpoint with a key, not a public node. Public BSC nodes drop
+`BSC_RPC_URL` must be a provider endpoint with a key, not a public node. Public BSC nodes drop
 event logs after a few hours, some refuse state older than about a minute, and several steps
-below read both.
+below read both. bsc-rpc.publicnode.com also answers a lookup of a transaction it does not know
+yet with HTTP 403 ("archive requests require a personal token"), so `forge script --broadcast`
+fails while waiting for its own receipt there, even when the transaction went through.
 
 One Etherscan API V2 key covers BscScan: `contracts/foundry.toml` sends it to
 `https://api.etherscan.io/v2/api?chainid=56`. Etherscan says verification stays available to free
@@ -87,36 +89,27 @@ USDT on BSC has 18 decimals, so 60 USDT is `60000000000000000000` on chain.
 ## Optional: rehearse on a local fork
 
 **Who:** the assistant can run it. Nothing leaves the machine: the deployer and the Safe are
-impersonated on a local copy of BSC.
+impersonated on a local copy of BSC, and BSC itself is only read.
 
 ```
-anvil --port 8576 --fork-url "$BSC_RPC_URL" --auto-impersonate
-# in a second shell, once the Safe exists (step 1) and DEPLOYER is known (step 2):
-cast rpc anvil_setBalance "$DEPLOYER" 0x8AC7230489E80000 --rpc-url http://127.0.0.1:8576   # 10 BNB, fork only
-cd contracts
-forge script script/Deploy.s.sol --rpc-url http://127.0.0.1:8576 \
-  --unlocked --sender "$DEPLOYER" --broadcast --slow
-cd ..
-cp skills/floatline/config.json /tmp/floatline-rehearsal-config.json
 cd backend
-BSC_RPC_URL=http://127.0.0.1:8576 npm run apply:deployment -- \
-  --broadcast ../contracts/broadcast/Deploy.s.sol/56/run-latest.json \
-  --config /tmp/floatline-rehearsal-config.json --out /tmp/floatline-rehearsal-manifest.json
+npm ci --no-audit --no-fund
+npm run rehearse:fork
+cd ..
 ```
 
-When `BSC_RPC_URL` is a local test node, `apply:deployment` refuses to run without `--config` and
-`--out`, so a rehearsal can never write the real files. The batches can be rehearsed the same way
-with `cast send --unlocked --from "$FLOATLINE_SAFE" --rpc-url http://127.0.0.1:8576 <contract>
-"<function>" <args>` for each call in step 7's list.
+It forks BSC, deploys with the unmodified `Deploy.s.sol`, runs the Safe batches, one whole job and
+the backend against the fork, and ends with a PASS / FAIL table. Forge's broadcast, cache and
+build files go to a temporary folder, so `contracts/broadcast/Deploy.s.sol/56/`, which the real
+deploy writes, is never touched; the run checks that and fails if it changed. Do not rehearse by
+hand with `forge script --broadcast` against an anvil fork: the fork keeps chain id 56, so forge
+would write its record over the real deploy's `run-latest.json`.
 
-**Check:** both commands end without an error, and the manifest in `/tmp` shows `"safe"` equal to
-`$FLOATLINE_SAFE`.
+**Check:** the last line reads `Rehearsal PASS.` and the command exits 0.
 
 **If the check fails:** `Archive requests require a personal token` means the fork's upstream is
-a public node that has already dropped the fork block's state: use the keyed RPC, restart anvil
-and run again straight away. Anything else is a real problem: fix it before step 3. The real
-deploy overwrites `run-latest.json`, and `apply:deployment` refuses this fork file against the
-real chain, so the rehearsal cannot leak into the real records.
+a public node that has already dropped the fork block's state: export the keyed RPC as
+`BSC_RPC_URL` and run again straight away. Anything else is a real problem: fix it before step 3.
 
 ## 1. Create the Safe
 
@@ -359,7 +352,7 @@ else. `--dry-run` shows the changes without writing.
 **Check:**
 
 ```
-git diff -- skills/floatline/config.json      # only jobVault, floatPool, deploymentBlock, merchant.address, website
+git diff -- ../skills/floatline/config.json   # only jobVault, floatPool, deploymentBlock, merchant.address, website
 node -p "const m = require('../deployments/bsc-mainnet.json'); [m.chainId, m.contracts.JobVault.address, m.contracts.FloatPool.address, m.safe, m.deploymentBlock, m.contracts.JobVault.creationCodeMatchesBuild, m.contracts.FloatPool.creationCodeMatchesBuild, m.git.contractsClean].join('\n')"
 FLOATLINE_RPC_URL="$BSC_RPC_URL" node ../skills/floatline/scripts/floatline.mjs status
 ```
