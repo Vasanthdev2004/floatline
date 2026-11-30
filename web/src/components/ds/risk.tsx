@@ -2,14 +2,16 @@ import { cn } from "@/lib/utils";
 import { Micro } from "./layout";
 
 // The risk notice, required on the home page and on /join. Set as a plain numbered list under a
-// hairline: no red card, no icon. The words are the point.
+// hairline: no red card, no icon. The words are the point. They carry the honesty text the spec
+// requires wherever early payments are described (section 14, with A11 and A14).
 
 export const RISKS = [
-  "An advance is a loan from the team's pool against a payment already in escrow. Repayment can fail.",
-  "If a job with an open advance is refunded, the pool takes the loss and the advance is written off against the operator's Agent ID for good.",
-  "An Agent ID is an identity check, not collateral. Nothing guarantees repayment.",
-  "The pool is funded only by the team. The contract takes deposits only from addresses the team approves, and nobody is paid for putting money in it.",
-  "The contracts are tested, not audited by a third party. Take part only with amounts you can afford to lose.",
+  "An early payment is part of the customer's own escrowed price, paid to the operator before delivery. The customer decides whether to release it, and JobVault caps it by the operator's Agent ID record.",
+  "If the operator does not deliver, the customer can get back only what is still in escrow. The released amount is written off against the operator's Agent ID, and nobody reimburses the customer. The contract cannot take money back from a wallet.",
+  "An Agent ID is an identity check, not collateral. Nothing guarantees the work or any repayment.",
+  "A credited job is evidence of an on-chain action between two Agent IDs, not proof of independent work.",
+  "Floatline charges no protocol fee; each user pays BSC network gas. There are no returns for anyone.",
+  "The contract is tested, not audited by a third party. Take part only with amounts you can afford to lose.",
 ];
 
 export function RiskNotice({ className, id = "risk-notice", headingAs = "h2" }: { className?: string; id?: string; headingAs?: "h2" | "h3" }) {

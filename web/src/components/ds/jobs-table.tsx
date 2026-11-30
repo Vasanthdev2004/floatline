@@ -1,18 +1,20 @@
 "use client";
 
 import { ChevronRight } from "lucide-react";
-import type { Job } from "@/lib/api";
+import type { Amount, Job } from "@/lib/api";
 import { ago, pct, share, short, useNow, when } from "@/lib/api";
+import { advanceStatusState } from "@/lib/negotiation";
 import { cn, jobPriceMorph } from "@/lib/utils";
 import { Identicon } from "./identicon";
 import { Money } from "./money";
-import { advanceState, nextStep, StatusWord } from "./status";
+import { nextStep, StatusWord } from "./status";
 
 // Jobs as a table: one row per job, the row is the only link (to the job page). Each party has its
-// wallet's pixel mark. Under an open job's state is who has to act next and how long they have. An
-// advance shows how much of the price it is as a small bar. Addresses are shortened, the price is
-// right-aligned with tabular figures, the time is relative. Below 1024px every row becomes a compact
-// card. `side` hides the party a list belongs to (the credit page).
+// wallet's pixel mark. Under an open job's state is who has to act next and how long they have. The
+// early payment column carries the negotiation's status (spec 19, A8) and, once anything was asked
+// or released, the amount as a small bar against the price with the cap marked. Addresses are
+// shortened, the price is right-aligned with tabular figures, the time is relative. Below 1024px
+// every row becomes a compact card. `side` hides the party a list belongs to (the credit page).
 
 /** A party: the wallet's mark, the Agent ID name the chain gives, and the shortened address. */
 function Who({ p, empty = "Not given" }: { p: Job["operator"]; empty?: string }) {
@@ -42,36 +44,79 @@ function WhoLine({ p, empty = "Not given" }: { p: Job["operator"]; empty?: strin
 // A posted job's empty operator cell: still open to claim, or ended that way.
 const unclaimed = (job: Job) => (job.posted ? (job.status === "Posted" ? "Not claimed yet" : "Never claimed") : undefined);
 
-type Adv = Extract<Job["advance"], { principal: unknown }>;
-const advanceOf = (job: Job): Adv | null => ("principal" in job.advance ? job.advance : null);
+const isZero = (a: Amount) => {
+  try {
+    return BigInt(a.wei) === 0n;
+  } catch {
+    return true;
+  }
+};
 
-// The bar is the advance as a share of the job's price. Yellow is the pool's money while it is out;
-// once it is repaid the bar goes quiet, and a write-off is red.
-const FILL: Record<string, string> = { Issued: "bg-accent", Repaid: "bg-faint", WrittenOff: "bg-danger" };
+/**
+ * The amount a row's bar draws: what was released early, else the open ask (hatched: asked, nothing
+ * moved). Null when nothing was asked or released, or the last ask was declined or ended unpaid.
+ */
+function shown(job: Job): { amount: Amount; asked: boolean } | null {
+  const a = job.advance;
+  if (!isZero(a.released)) return { amount: a.released, asked: false };
+  if (!isZero(a.openAsk) && (a.status === "Asked" || a.status === "Lapsed")) return { amount: a.openAsk, asked: true };
+  return null;
+}
 
-function ShareBar({ a, price, className }: { a: Adv; price: Job["price"]; className?: string }) {
-  const part = share(a.principal, price);
+// The bar is the amount as a share of the job's price. Released early on an open job is yellow;
+// once the job settled it goes quiet, and a write-off is red. The tick is the cap the latest ask or
+// the release carried.
+const FILL: Record<string, string> = { Released: "bg-accent", Settled: "bg-faint", WrittenOff: "bg-danger" };
+
+function ShareBar({ job, className }: { job: Job; className?: string }) {
+  const s = shown(job);
+  if (!s) return null;
+  const a = job.advance;
+  const cap = a.cap ? share(a.cap, job.price) : null;
   return (
-    <span aria-hidden className={cn("block h-1 w-14 shrink-0 overflow-hidden rounded-full bg-raised-2", className)}>
-      <span className={cn("block h-full rounded-full", FILL[a.status] || "bg-faint")} style={{ width: `${Math.max(4, part * 100).toFixed(1)}%` }} />
+    <span aria-hidden className={cn("relative block h-1 w-14 shrink-0 rounded-full bg-raised-2", className)}>
+      <span
+        className={cn("absolute inset-y-0 left-0 rounded-full", s.asked ? cn("calc-held", a.status === "Lapsed" && "opacity-50") : FILL[a.status] || "bg-faint")}
+        style={{ width: `${Math.max(4, share(s.amount, job.price) * 100).toFixed(1)}%` }}
+      />
+      {cap !== null ? <span className="absolute -inset-y-0.5 w-px bg-ink/60" style={{ left: `${(cap * 100).toFixed(1)}%` }} /> : null}
     </span>
   );
 }
 
-const sharePct = (a: Adv, price: Job["price"]) => `${Math.round(share(a.principal, price) * 100)}%`;
+/** The line under the amount: "40% of the price", "ask #2" for an open ask, or "after 2 asks" when nothing is left to draw. */
+function detail(job: Job): string {
+  const a = job.advance;
+  const s = shown(job);
+  if (s && !s.asked) return `${Math.round(share(s.amount, job.price) * 100)}% of the price`;
+  if (s) return `ask #${a.asks}`;
+  return a.asks ? `after ${a.asks} ${a.asks === 1 ? "ask" : "asks"}` : "";
+}
 
-function AdvanceCell({ job }: { job: Job }) {
-  const a = advanceOf(job);
-  if (!a) return <span className="t-small text-faint">None</span>;
-  const [word, tone] = advanceState(a.status);
+/** The tooltip: the cap and the rate the latest ask or the release carried. */
+const capTitle = (job: Job) => (job.advance.cap ? `Cap ${job.advance.cap.usdt} USDT at a ${pct(job.advance.rateBps)} rate` : undefined);
+
+function EarlyCell({ job }: { job: Job }) {
+  const [word, tone] = advanceStatusState(job.advance.status);
+  if (job.advance.status === "None") return <span className="t-small text-faint">{word}</span>;
+  const s = shown(job);
+  const more = detail(job);
   return (
-    <span className="flex flex-col" title={`Drawn at a ${pct(a.rateBps)} advance rate`}>
-      <span className="flex items-center gap-2.5">
-        <Money a={a.principal} className="text-[14px] leading-5" />
-        <ShareBar a={a} price={job.price} />
-      </span>
-      <span className={cn("text-[12px] leading-4", tone === "danger" ? "text-danger" : "text-faint")}>
-        {word} <span aria-hidden>·</span> <span className="tnum">{sharePct(a, job.price)}</span> of the price
+    <span className="flex flex-col" title={capTitle(job)}>
+      {s ? (
+        <span className="flex items-center gap-2.5">
+          <Money a={s.amount} tone={s.asked ? "muted" : "ink"} className="text-[14px] leading-5" />
+          <ShareBar job={job} />
+        </span>
+      ) : null}
+      <span className={cn(s ? "text-[12px] leading-4" : "text-[13px] leading-5", tone === "danger" ? "text-danger" : s ? "text-faint" : "text-muted")}>
+        {word}
+        {more ? (
+          <span className="text-faint">
+            {" "}
+            <span aria-hidden>·</span> {more}
+          </span>
+        ) : null}
       </span>
     </span>
   );
@@ -101,7 +146,7 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
             {showOperator ? <th scope="col" className={th}>Operator</th> : null}
             {showCustomer ? <th scope="col" className={th}>Customer</th> : null}
             <th scope="col" className={th}>State</th>
-            <th scope="col" className={th}>Advance</th>
+            <th scope="col" className={th}>Early payment</th>
             <th scope="col" className={cn(th, "text-right")}>Price</th>
             <th scope="col" className={cn(th, "text-right")}>Created</th>
             <th scope="col" className="w-11 pr-3">
@@ -138,7 +183,7 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
                 </span>
               </td>
               <td className={td}>
-                <AdvanceCell job={job} />
+                <EarlyCell job={job} />
               </td>
               <td className={cn(td, "text-right")}>
                 <span className="inline-block" style={jobPriceMorph(job.jobId)}>
@@ -163,8 +208,9 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
       {/* Phones and tablets: one card per job. */}
       <ul className="divide-y divide-line lg:hidden" aria-label={label}>
         {jobs.map((job) => {
-          const a = advanceOf(job);
-          const written = a?.status === "WrittenOff";
+          const a = job.advance;
+          const s = shown(job);
+          const [word, tone] = advanceStatusState(a.status);
           return (
             <li key={job.jobId}>
               <a
@@ -195,11 +241,11 @@ export function JobsTable({ jobs, side, label, className }: { jobs: Job[]; side?
                     <span aria-hidden>·</span>
                     <span className="truncate">{ago(job.createdAt, now)}</span>
                   </span>
-                  {a ? (
-                    <span className="flex shrink-0 items-center gap-2 text-[12px] leading-5 text-faint">
-                      <span className={written ? "text-danger" : undefined}>{written ? "Written off" : "Advance"}</span>
-                      <span className="tnum text-muted">{a.principal.usdt}</span>
-                      <ShareBar a={a} price={job.price} className="w-10 max-[359px]:hidden" />
+                  {a.status !== "None" ? (
+                    <span className="flex shrink-0 items-center gap-2 text-[12px] leading-5 text-faint" title={capTitle(job)}>
+                      <span className={tone === "danger" ? "text-danger" : undefined}>{word}</span>
+                      {s ? <span className={cn("tnum", s.asked ? "text-faint" : "text-muted")}>{s.amount.usdt}</span> : null}
+                      {s ? <ShareBar job={job} className="w-10 max-[359px]:hidden" /> : null}
                     </span>
                   ) : null}
                 </span>

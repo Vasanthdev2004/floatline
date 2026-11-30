@@ -62,7 +62,7 @@ const WORD: Record<string, string> = {
 
 const BAD_LOOKUP = "Use a 0x wallet address or a 0x job ID";
 const WHAT =
-  "Every job in JobVault as one row, newest first: its state, the operator and customer with their Agent ID names, any advance from FloatPool, and the price in USDT.";
+  "Every job in JobVault as one row, newest first: its state, the operator and customer with their Agent ID names, where its early payment stands (no ask, asked, declined, released, settled or written off) and the price in USDT.";
 
 type Counts = { total: number; by: Partial<Record<JobStatus, number>> };
 
@@ -121,7 +121,8 @@ function readUrl(): UrlState {
 
 // ---------------------------------------------------------------- stat strip
 
-const LABELS = ["Open jobs", "Advance out now", "Accepted", "Written off"] as const;
+// "Released early, open": what customers released early on jobs not yet settled or refunded.
+const LABELS = ["Open jobs", "Released early, open", "Accepted", "Written off"] as const;
 
 // Hairlines between the cells: 2 x 2 on phones; from 768px one row on the 12-column grid, each
 // divider on the left edge of columns 4, 7 and 10.
@@ -214,7 +215,7 @@ function StatStrip({ got, party, scope }: { got: Loaded<Stats> | null; party: bo
           <Count n={countOf({ total: s.jobs.total, by: s.jobs.byStatus }, "open")} size="md" live />
         </Cell>
         <Cell i={1}>
-          <Money a={s.pool.outstanding} size="md" tone="accent" live />
+          <Money a={s.advances.outstanding} size="md" tone="accent" live />
         </Cell>
         <Cell i={2}>
           <Count n={s.jobs.byStatus.Accepted || 0} size="md" live />
@@ -297,7 +298,7 @@ function Segment({ tab, n, pressed, onPick }: { tab: Tab; n: number | null; pres
 
 // The loading table copies the header band of JobsTable and gives its columns the widths the loaded
 // table settles at, so nothing moves when the rows arrive. Rows are 64px plus the hairline, as loaded.
-const HEAD = ["Job", "Operator", "Customer", "State", "Advance", "Price", "Created", ""];
+const HEAD = ["Job", "Operator", "Customer", "State", "Early payment", "Price", "Created", ""];
 const COL_W = ["13.2%", "16.8%", "16.8%", "12.4%", "17.6%", "10.6%", "8.9%", "3.7%"];
 const BAR_W = ["w-[86px]", "w-[96px]", "w-[96px]", "w-[72px]", "w-[64px]", "w-[64px]", "w-[48px]", ""];
 const FADE = [1, 0.82, 0.64, 0.46];
@@ -526,7 +527,7 @@ export function JobsView({ head = false }: { head?: boolean }) {
   return (
     <div>
       {/* With its own title row the page goes straight to the filters: the strip's counts repeat the
-          segment counts, and the pool's totals live on /pool. */}
+          segment counts, and JobVault's totals live on /rules. */}
       {head ? <Head got={statsGot} party={!!party} /> : <StatStrip got={statsGot} party={!!party} scope />}
 
       <div ref={top} className={cn("grid scroll-mt-24 gap-3 xl:flex xl:items-start", !head && "mt-6 md:mt-8")}>

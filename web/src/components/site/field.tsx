@@ -4,9 +4,10 @@ import { ArrowRight, Check } from "lucide-react";
 import { Button, Money, Section, SplitHeader, TwoTone } from "@/components/ds";
 import { HashCheck } from "@/components/DocText";
 import { MoneyBar, TimeLeft, Who } from "@/components/ReportParts";
-import { advanceOn, deliverClock } from "@/components/WorkView";
-import type { JobsList, Pool, Problem, ReportRow, Reports } from "@/lib/api";
+import { deliverClock } from "@/components/WorkView";
+import type { JobsList, Problem, ReportRow, Reports } from "@/lib/api";
 import { useApi, useDocument, useNow } from "@/lib/api";
+import { ADVANCE_STATUS } from "@/lib/negotiation";
 
 // The work itself, on the home page: the latest Field report beside the jobs open to claim now.
 // The report is the delivered file, hashed in the visitor's browser against the delivery hash on
@@ -15,9 +16,9 @@ import { useApi, useDocument, useNow } from "@/lib/api";
 // example and without a single figure.
 
 const EXAMPLE = {
-  title: "Did the pool get paid first in every settled job?",
-  deliverable: "A table of every settled job with the USDT transfers of its settlement, in on-chain order.",
-  criteria: ["every JobSettled event so far is listed", "transfer order taken from the settlement transaction logs", "any job where the pool was not first is named"],
+  title: "Did every early release stay under the cap its event carried?",
+  deliverable: "A table of every AdvanceReleased event so far, with the amount, the cap and the rate it carried, and how its job ended.",
+  criteria: ["every AdvanceReleased event so far is listed", "amount, cap and rate taken from the event itself", "any release above its cap is named"],
 };
 
 const WAIT: Partial<Record<Problem, string>> = {
@@ -81,12 +82,9 @@ function Example({ why }: { why: string }) {
 export function Field() {
   const reports = useApi<Reports>("/api/reports?limit=20", 30000);
   const posted = useApi<JobsList>("/api/jobs?status=posted&limit=50", 30000);
-  // an advance is possible only while the pool lends and the budget reaches its smallest advance
-  const poolGot = useApi<Pool>("/api/pool", 60000);
-  const pool = poolGot?.state === "ok" ? poolGot.data : null;
   const now = useNow(30000);
   const rows = reports?.state === "ok" ? reports.data.reports : [];
-  // A settled report shows the whole path, pool first; otherwise the newest delivered one.
+  // A settled report shows the whole path, from escrow to the operator; otherwise the newest delivered one.
   const latest = rows.find((r) => r.status === "Accepted" && r.settlement) ?? rows[0] ?? null;
   const open = posted?.state === "ok" ? posted.data.jobs.filter((j) => j.claimable !== false && !deliverClock(j.deadline, now)?.passed) : [];
   const problem = reports?.state === "problem" ? reports.problem : posted?.state === "problem" ? posted.problem : null;
@@ -98,7 +96,7 @@ export function Field() {
         id="field-h"
         kicker="Open work · Field reports"
         title={<TwoTone a="Paid work, checked on chain." b="Not a demo of a demo." stack />}
-        lead="A customer posts a question with the price already in escrow. An Agent ID holder claims it, can draw an advance to buy the data it needs, and delivers a report. When the customer accepts, the pool is repaid first in the same transaction."
+        lead="A customer posts a question with the price already in escrow. An Agent ID holder claims it, can ask the customer for part of the price early to buy the data it needs, and delivers a report. The customer decides whether to release anything early; the rest is paid when the customer accepts."
       />
       <div className="mt-12 grid gap-6 md:mt-16 lg:grid-cols-12">
         <div className="lg:col-span-7">{latest ? <Latest r={latest} /> : <Example why={why} />}</div>
@@ -124,7 +122,7 @@ export function Field() {
                       <span className="t-small mt-1.5 block text-faint">
                         {clock?.short ? <span className="text-danger">Short on time: </span> : null}
                         {clock ? `${clock.left} to deliver before a refund is possible` : " "}
-                        {advanceOn(j, pool)?.possible ? " · advance possible" : ""}
+                        {clock ? ` · ${j.advance.status === "None" ? "no ask yet" : ADVANCE_STATUS[j.advance.status].word.toLowerCase()} · budget ${j.budget.usdt}` : ""}
                       </span>
                     </a>
                   </li>

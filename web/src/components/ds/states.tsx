@@ -11,8 +11,8 @@ import { Micro, Panel } from "./layout";
 
 const WAIT: Record<Problem, { title: string; body: string }> = {
   not_deployed: {
-    title: "Waiting for the contracts to be deployed",
-    body: "JobVault and FloatPool are not on chain yet. Once they are, this fills itself from their events. Nothing here is typed in by hand.",
+    title: "Waiting for the contract to be deployed",
+    body: "JobVault, the one Floatline contract, is not on chain yet. Once it is, this fills itself from its events. Nothing here is typed in by hand.",
   },
   index_unavailable: {
     title: "Waiting for the event index to catch up",

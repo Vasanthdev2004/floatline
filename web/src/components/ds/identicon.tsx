@@ -4,8 +4,9 @@ import { cn } from "@/lib/utils";
 // the same on every page and two addresses are told apart at a glance. Decorative only: the name and
 // the short address next to it carry the meaning, so it is hidden from screen readers.
 
-// Tints that sit on the dark surfaces without competing with the brand yellow or the status colours.
-const TINTS = ["#5aa9e6", "#e8825a", "#9fb0c3", "#4fd1c5", "#e0607e", "#c9b27c", "#8fd16a", "#b7c2ff"];
+// Tints that sit on the dark tile without competing with the brand yellow or the status colours:
+// muted, and none in the coral, red or bright green that would read as a loss or a gain.
+const TINTS = ["#5aa9e6", "#a99bd6", "#9fb0c3", "#6cbfb7", "#c49ab4", "#c9b27c", "#9cb88e", "#b7c2ff"];
 
 function hash(s: string, seed: number): number {
   let h = seed >>> 0;

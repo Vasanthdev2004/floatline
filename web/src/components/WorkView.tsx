@@ -2,16 +2,31 @@
 
 import { Check, CircleSlash, HandCoins } from "lucide-react";
 import { Chip, Copy, Gate, Money, PageHeader, Panel } from "@/components/ds";
-import { sumAmounts, useApi, useNow, type Job, type JobsList, type Pool } from "@/lib/api";
+import { share, sumAmounts, useApi, useNow, type Amount, type Job, type JobsList, type Rules } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { TimeLeft, Who } from "./ReportParts";
 
 // /work: the posted jobs anyone with an Agent ID can take. Each card is what an operator needs to
-// decide: the question, what counts as done, the price already in escrow, whether an advance is
-// possible, how long is left to deliver before a refund is possible, and the one sentence to say to
-// their agent. Nothing here signs anything: claiming happens in the holder's own wallet, through the skill.
+// decide: the question, what counts as done, the price already in escrow, the budget (the most any
+// early payment on the job can be), how long is left to deliver before a refund is possible, and the
+// one sentence to say to their agent. Nothing here signs anything: claiming happens in the holder's
+// own wallet, through the skill.
 
-const WHAT = "Posted jobs with the price already in escrow: the brief, its acceptance criteria, the price, the time left to deliver before a refund is possible and whether an advance is possible.";
+const WHAT =
+  "Posted jobs with the price already in escrow: the brief, its acceptance criteria, the price, the budget and the time left to deliver before a refund is possible.";
+
+/** What the claimer of a posted job can do about an early payment (spec 13, website). */
+export const ADVANCE_LINE =
+  "The holder who claims this can ask the customer for part of the price early, up to the cap its Agent ID record allows; the customer decides.";
+
+/**
+ * @deprecated The pool and its customer eligibility are gone; use ADVANCE_LINE. Kept so a caller that
+ * still passes a second argument compiles. On a posted job it returns the line without its full stop.
+ */
+export function advanceOn(job: Pick<Job, "status">, ...legacy: unknown[]): { text: string } | null {
+  void legacy;
+  return job.status === "Posted" ? { text: ADVANCE_LINE.replace(/\.$/, "") } : null;
+}
 
 // JobVault keeps one clock per job: its deadline is the last moment a posted job can be claimed and
 // the moment its customer (or the team's Safe) can refund work that is not delivered yet. Claiming
@@ -38,7 +53,7 @@ export function deliverClock(deadline: string, now: number): Clock | null {
   return { left: duration(ms), short: ms < SHORT_MS, passed: false };
 }
 
-const wei = (a: { wei: string } | null | undefined) => {
+const wei = (a: Amount | null | undefined) => {
   try {
     return a ? BigInt(a.wei) : 0n;
   } catch {
@@ -47,30 +62,37 @@ const wei = (a: { wei: string } | null | undefined) => {
 };
 
 /**
- * Whether whoever claims a posted job could draw an advance on it, by FloatPool's rules: the pool is
- * lending (not paused), claims are open (JobVault not paused), the customer is approved for advances,
- * and the operating budget reaches the smallest advance, since an advance is never more than the
- * budget. Null when that cannot be said yet: the pool's state is still loading, or the customer's
- * approval could not be read. The operator's own limit and the pool's caps still apply at the draw.
+ * The cap on any early payment is min(price × rate, headroom, budget), so the budget is the most it
+ * can be on this job, whoever claims it. A budget under the smallest ask (JobVault's MIN_ADVANCE)
+ * means no ask is possible at all. `minAdvance` is null until the rules are read.
  */
-export function advanceOn(job: Job, pool: Pool | null): { possible: boolean; text: string } | null {
+function budgetBlocks(job: Job, minAdvance: Amount | null): string | null {
   const budget = wei(job.budget);
-  if (job.advanceEligibleCustomer === false) return { possible: false, text: "No advance on this one: the customer is not approved for advances" };
-  if (budget === 0n) return { possible: false, text: "No advance on this one: its operating budget is zero" };
-  if (!pool) return null;
-  if (pool.floatPool.paused) return { possible: false, text: "No advance right now: the pool is paused" };
-  if (pool.jobVault.paused) return { possible: false, text: "No advance right now: claims are paused" };
-  const min = pool.floatPool.perId.minAdvance;
-  if (budget < wei(min)) return { possible: false, text: `No advance on this one: its operating budget is under the ${min.usdt} USDT smallest advance` };
-  if (job.advanceEligibleCustomer !== true) return null;
-  return { possible: true, text: "An advance from the pool is possible on this job" };
+  if (budget === 0n) return "Its budget is zero, so nothing can be released early on this job.";
+  if (minAdvance && budget < wei(minAdvance)) return `Its budget is under the ${minAdvance.usdt} USDT smallest ask, so nothing can be released early on this job.`;
+  return null;
 }
 
-function Card({ job, now, pool }: { job: Job; now: number; pool: Pool | null }) {
+/** The budget as a share of the price: the most any early payment on this job can reach. */
+function BudgetBar({ job }: { job: Job }) {
+  const part = share(job.budget, job.price);
+  return (
+    <span
+      role="img"
+      aria-label={`Budget ${job.budget.usdt} USDT of a ${job.price.usdt} USDT price.`}
+      className="relative mt-2 block h-1.5 w-full overflow-hidden rounded-full bg-raised-2"
+    >
+      <span className="absolute inset-y-0 left-0 rounded-full bg-accent/70" style={{ width: `${(part * 100).toFixed(1)}%` }} />
+    </span>
+  );
+}
+
+function Card({ job, now, minAdvance }: { job: Job; now: number; minAdvance: Amount | null }) {
   const b = job.brief;
   const line = `Claim Floatline job ${job.jobId}`;
   const clock = deliverClock(job.deadline, now);
-  const adv = advanceOn(job, pool);
+  const blocked = budgetBlocks(job, minAdvance);
+  const whole = wei(job.budget) >= wei(job.price);
   return (
     <Panel as="article" className="card-link flex min-w-0 flex-col p-5 sm:p-6">
       <div className="flex min-h-6 items-start justify-between gap-4">
@@ -115,25 +137,31 @@ function Card({ job, now, pool }: { job: Job; now: number; pool: Pool | null }) 
             <Who p={job.customer} size={18} />
           </dd>
         </div>
-        <div>
-          <dt className="t-micro text-faint">Data budget</dt>
+        <div className="min-w-0">
+          <dt className="t-micro text-faint">Budget</dt>
           <dd className="t-small mt-1.5">
             <Money a={job.budget} />
+            <span className="text-faint">{whole ? ", all of it" : ` of ${job.price.usdt}`}</span>
+            <BudgetBar job={job} />
           </dd>
         </div>
-        {adv ? (
-          <div className="col-span-2">
-            <dt className="sr-only">Advance</dt>
-            <dd className="t-small flex items-start gap-2 text-muted">
-              {adv.possible ? (
-                <HandCoins aria-hidden className="mt-0.5 size-4 shrink-0 text-accent" />
-              ) : (
-                <CircleSlash aria-hidden className="mt-0.5 size-4 shrink-0 text-faint" />
+        <div className="col-span-2">
+          <dt className="sr-only">Early payment</dt>
+          <dd className="t-small flex items-start gap-2 text-muted">
+            {blocked ? (
+              <CircleSlash aria-hidden className="mt-0.5 size-4 shrink-0 text-faint" />
+            ) : (
+              <HandCoins aria-hidden className="mt-0.5 size-4 shrink-0 text-accent" />
+            )}
+            <span>
+              {blocked ?? (
+                <>
+                  {ADVANCE_LINE} It can never be more than the budget.
+                </>
               )}
-              <span>{adv.text}</span>
-            </dd>
-          </div>
-        ) : null}
+            </span>
+          </dd>
+        </div>
       </dl>
       <div className="mt-5 rounded-ctl border border-line bg-raised/60 p-3">
         <p className="t-micro text-faint">Say to your agent</p>
@@ -148,14 +176,14 @@ function Card({ job, now, pool }: { job: Job; now: number; pool: Pool | null }) 
   );
 }
 
-function Summary({ jobs, pool }: { jobs: Job[]; pool: Pool | null }) {
+function Summary({ jobs, now }: { jobs: Job[]; now: number }) {
   const escrow = sumAmounts(...jobs.map((j) => j.price));
-  // counted only once the pool's state is known: before that no job can be said to allow one
-  const withAdvance = pool ? jobs.filter((j) => advanceOn(j, pool)?.possible).length : null;
+  // counted only once the clock has started: before that no job can be said to be short on time
+  const short = now ? jobs.filter((j) => deliverClock(j.deadline, now)?.short).length : null;
   const cells: [string, React.ReactNode][] = [
     ["Open to claim", <span key="n" className="t-num-md text-ink">{jobs.length}</span>],
     ["Already in escrow", <Money key="m" a={escrow} size="md" />],
-    ["Advance possible", withAdvance === null ? <span key="a" className="t-num-md text-faint">–</span> : <span key="a" className="t-num-md text-ink">{withAdvance}</span>],
+    ["Under 12h left", short === null ? <span key="s" className="t-num-md text-faint">–</span> : <span key="s" className="t-num-md text-ink">{short}</span>],
   ];
   return (
     <dl className="grid grid-cols-3 gap-4 border-y border-line py-5">
@@ -171,15 +199,15 @@ function Summary({ jobs, pool }: { jobs: Job[]; pool: Pool | null }) {
 
 export function WorkView() {
   const got = useApi<JobsList>("/api/jobs?status=posted&limit=200", 15000);
-  // the pool's pause and its smallest advance decide whether any advance is possible
-  const poolGot = useApi<Pool>("/api/pool", 60000);
-  const pool = poolGot?.state === "ok" ? poolGot.data : null;
+  // JobVault's pause and its smallest ask: whether claims are open, and whether a budget can carry an ask
+  const rulesGot = useApi<Rules>("/api/rules", 60000);
+  const rules = rulesGot?.state === "ok" ? rulesGot.data : null;
   const now = useNow(30000);
   return (
     <>
       <PageHeader
         title="Open work"
-        lead="Jobs a customer has posted with the price already locked in escrow. Any Agent ID holder can take one through their agent: the first valid claim gets it, and on some jobs the pool can advance part of the price to pay for data."
+        lead="Jobs a customer has posted with the price already locked in escrow. Any Agent ID holder can take one through their agent: the first valid claim gets it. The holder who claims one can ask the customer for part of the price early; the customer decides."
       />
       <Gate got={got} what={WHAT} rows={3}>
         {(data) => {
@@ -194,8 +222,8 @@ export function WorkView() {
             );
           return (
             <>
-              <Summary jobs={open} pool={pool} />
-              {pool?.jobVault.paused ? (
+              <Summary jobs={open} now={now} />
+              {rules?.jobVault.paused ? (
                 <p className="t-small mt-5 flex max-w-[720px] items-start gap-2 text-muted">
                   <CircleSlash aria-hidden className="mt-0.5 size-4 shrink-0 text-faint" />
                   <span>Claims are paused: JobVault is paused, so no job here can be claimed right now. Each price stays in escrow, and its customer can still withdraw it.</span>
@@ -203,12 +231,17 @@ export function WorkView() {
               ) : null}
               <div className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
                 {open.map((j) => (
-                  <Card key={j.jobId} job={j} now={now} pool={pool} />
+                  <Card key={j.jobId} job={j} now={now} minAdvance={rules?.perId.minAdvance ?? null} />
                 ))}
               </div>
-              <p className="t-small mt-8 max-w-[720px] text-faint">
-                Claiming takes one transaction from the holder&apos;s own wallet, after their agent has checked the brief against the hash on chain and they have said yes. One Agent ID holds one claimed job at a time. Each job has one deadline: it is the last moment to claim, and from then on the customer can take a refund of work not yet delivered. Claiming does not move it.
-              </p>
+              <div className="mt-8 grid max-w-[720px] gap-3">
+                <p className="t-small text-faint">
+                  Claiming takes one transaction from the holder&apos;s own wallet, after their agent has checked the brief against the hash on chain and they have said yes. One Agent ID holds one claimed job at a time. Each job has one deadline: it is the last moment to claim, and from then on the customer can take a refund of work not yet delivered. Claiming does not move it.
+                </p>
+                <p className="t-small text-faint">
+                  An early payment is part of the customer&apos;s own escrowed price, paid before delivery. If the work is not delivered, the customer can get back only what is still in escrow; the released amount is written off against the holder&apos;s Agent ID, and nobody reimburses the customer. An Agent ID is not collateral, and nothing guarantees the work. Floatline charges no protocol fee; each user pays BSC network gas.
+                </p>
+              </div>
             </>
           );
         }}
