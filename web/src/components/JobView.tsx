@@ -736,7 +736,7 @@ function DeliverNotice({ c }: { c: Ctx }) {
           Claiming does not restart the clock: a late claim gets only the time that is left.
         </p>
         <p className="mt-2">
-          At the deadline, {due}, claims close. From then on, until the work is delivered, {refund}. An advance can only be drawn before the deadline, and before work starts.
+          At the deadline, {due}, claims close. If nobody has claimed it by then, {c.cust} or the team&apos;s Safe can withdraw it. If it was claimed and the work is not delivered yet, {refund}.
         </p>
       </Notice>
     );
@@ -1668,7 +1668,8 @@ export function JobView() {
   const ev = (name: string) => job.timeline.find((e) => e.event === name);
 
   const pool = poolGot && poolGot.state === "ok" ? poolGot.data : null;
-  const secs = pool ? pool.jobVault.reviewPeriodSeconds : null;
+  // REVIEW_PERIOD is a constant in JobVault (3 days); use it until /api/pool answers.
+  const secs = pool ? pool.jobVault.reviewPeriodSeconds : 3 * 86400;
   const startBps = pool ? pool.floatPool.perId.startingRateBps : null;
   // the review cutoff: JobVault's deliveredAt + REVIEW_PERIOD, the first second a dispute is refused
   const end = secs && job.deliveredAt ? new Date(Date.parse(job.deliveredAt) + secs * 1000) : null;

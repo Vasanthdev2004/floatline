@@ -687,7 +687,8 @@ async function main() {
     assert.ok(resumed.nextStep.timeToDeliver.hoursLeft < 2);
     const lowered = cli('calldata', 'claimJob', '--job', shortPost.jobId, '--terms-file', postedTerms, '--min-hours', '1', '--from', claimer);
     assert.equal(lowered.ok, true);
-    assert.equal(lowered.warning, undefined);
+    // A lower --min-hours moves the refusal line, but the short-deadline warning still shows.
+    assert.match(lowered.warning, /left to deliver before the customer can refund/);
     const accepted = cli('calldata', 'claimJob', '--job', shortPost.jobId, '--terms-file', postedTerms, '--accept-short-deadline', '--from', claimer);
     assert.equal(accepted.ok, true);
     assert.equal(accepted.simulation.ok, true);

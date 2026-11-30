@@ -71,6 +71,24 @@ Run these and stop at the first one that fails. Show any `baw` error word for wo
 6. `node scripts/floatline.mjs credit --address ME` — shows the Agent ID, rate, limit and
    balances. If BNB is under 0.002, tell the user to top up for gas first.
 
+### Exits: never blocked by an Agent ID outage
+
+Refunds (`refund`), cancellations (`cancel`, `cancelPosted`), disputes (`dispute`), acceptance
+(`acceptDelivery`), finalization (`finalizeDelivery`) and setting an allowance back to 0
+(`revoke`) must never wait on the Agent ID service. For these, skip step 2: a failed
+`baw wallet agent-id` (code `20003008` or any other) is not a reason to stop. They need only:
+
+- the signing address: `baw wallet status` and `baw wallet address` (steps 1 and 4);
+- ME's role on the job: `job --job J`, where ME is the `customer` or the `operator` the step
+  calls for;
+- chain 56: `status` (step 5) checks the RPC against `config.json`;
+- enough BNB for gas: `credit --address ME` shows the balances even when it cannot read the
+  Agent ID.
+
+The contracts never read the Agent ID registry on these calls, and a paused JobVault or
+FloatPool does not block them. Each one still goes through the transaction pattern, with its
+preview and the user's explicit yes.
+
 ## Sending any transaction: the only pattern
 
 Every state change uses exactly these steps. Do not shorten them.
@@ -118,12 +136,13 @@ node scripts/floatline.mjs calldata <function> <options> --from ME
 | Deliver job J | Operator | [Deliver](#operator-deliver) |
 | Accept or dispute job J | Customer | [Accept or dispute](#customer-accept-or-dispute) |
 | Refund / cancel / withdraw job J | Either | [Refund or cancel](#refund-or-cancel) |
+| Undo an approval / set the allowance to 0 | Customer | [Set an allowance back to 0](#set-an-allowance-back-to-0) |
 
 A normal job, in order: operator `createJob` → customer `approve` + `fund` → operator
 `requestAdvance` (optional) → operator `startWork` → operator buys data and `recordExpense`
 (optional) → operator `submitDelivery` → customer `acceptDelivery`.
 
-A posted job, in order: customer `approve --amount` + `postJob` → another holder `claimJob`
+A posted job, in order: customer `approve --post` + `postJob` → another holder `claimJob`
 (the job is now `Funded`, with the claimer as operator) → the normal steps from
 `requestAdvance` on.
 
@@ -158,7 +177,11 @@ Late delivery is still possible until someone refunds. Keep one open job per hol
    Run `hash-file <file>`. It must equal the job's `termsHash`. If the user has no file, or the hash differs, tell them plainly and
    do not fund unless they explicitly decide to anyway.
 3. `calldata approve --job J --from ME` → transaction pattern. This approves exactly the job
-   price to JobVault. Never approve more, and never an unlimited amount.
+   price to JobVault, read from the job itself. The helper refuses it unless the job is
+   `Created`, before its deadline, priced inside JobVault's current range and JobVault is not
+   paused, and it refuses any `--amount` that is not the price. Never approve more, and never
+   an unlimited amount. If `allowance.state` is `more than needed`,
+   [set it back to 0](#set-an-allowance-back-to-0) first.
 4. After the approval confirms: `calldata fund --job J --from ME` → transaction pattern.
 
 ### Customer: post a job
@@ -173,10 +196,14 @@ operator.
    ```
    Acceptance criteria must be concrete enough that a stranger could check them. Show the user
    the terms and get their agreement: whoever claims the job agrees to exactly this file.
-2. `calldata approve --amount 3 --from ME` → transaction pattern. Exactly the price, never more.
-3. After the approval confirms: `calldata postJob --from ME --price 3 --budget 1 --terms-file terms-<short-name>.json --deadline-hours 48`
-   → transaction pattern. The price moves into escrow in this transaction. The output includes
-   `jobId`: tell the user, they will need it.
+2. `calldata approve --post --from ME --price 3 --budget 1 --terms-file terms-<short-name>.json --deadline-hours 48`
+   → transaction pattern. It takes the same options as the post and approves exactly its price,
+   checked against JobVault's current price range; any other `--amount` is refused. It also
+   saves the draft, so `resume` can find it later.
+3. After the approval confirms, run the command in its `then` field (`calldata postJob` with the
+   same options and `--salt`, so the same job ID) → transaction pattern. The price moves into
+   escrow in this transaction. The output includes `jobId`: tell the user, they will need it.
+   If the user decides not to post after all, [set the allowance back to 0](#set-an-allowance-back-to-0).
 4. Offer to [publish the terms file](#publish-a-file): it then shows on Floatline's open work
    board, where operators read the brief. If the user would rather not, tell them to share the
    job ID **with the exact terms file** wherever operators will see it. Anyone claiming checks
@@ -199,8 +226,12 @@ Until someone claims it, the user can withdraw it and get the full price back:
    criteria, the price, the deadline and whether an advance is possible. Do not claim a job the
    user has not agreed to do.
 3. `calldata claimJob --job J --terms-file <file> --from ME` → transaction pattern. The helper
-   refuses a file that does not match. An Agent ID holds one claimed job at a time: a second
-   claim fails with `ClaimLimit` until the first is settled or refunded.
+   refuses a file that does not match. Show the user `summary.timeToDeliver`: claiming does not
+   move the deadline, and once it passes with nothing delivered the customer can refund. With
+   under 12 hours left the helper refuses the claim (`deadline_too_close`). Build it again with
+   `--accept-short-deadline` only after the user explicitly agrees to deliver by then, and read
+   them the `warning`. An Agent ID holds one claimed job at a time: a second claim fails with
+   `ClaimLimit` until the first is settled or refunded.
 4. Once it confirms, the job is `Funded` with ME as the operator. From here it is a normal job:
    [draw an advance](#operator-draw-an-advance) if wanted, `startWork`,
    do the work, [deliver](#operator-deliver).
@@ -214,7 +245,9 @@ Only while the job is `Funded`, before `startWork`, and before the deadline.
 
 1. `quote --job J`. Show the user the principal, the fee, what the pool takes back at
    acceptance, and what they net. If `available` is `false`, show the `hint`; the job still
-   works without an advance.
+   works without an advance. `available` is `false` while FloatPool or JobVault is paused
+   (`lending` or `acceptingNewJobs` is `false`). Tell the user an advance must be drawn before
+   `startWork`: starting work closes it for good.
 2. Repeat the write-off warning from the honesty section. Then
    `calldata requestAdvance --job J --from ME` → transaction pattern.
 
@@ -245,8 +278,11 @@ Recording an expense is bookkeeping: it moves no money and does not change what 
 2. `calldata submitDelivery --job J --file <path> --from ME` → transaction pattern.
 3. Tell the user to send the customer that exact file, or [publish it](#publish-a-file) if the
    user agrees: the customer can then fetch it with `report`, and it shows as a Field report.
-   The customer has 3 days to accept or dispute. If they stay silent for 3 days, `calldata finalizeDelivery --job J` settles it,
-   but a settlement the customer did not accept earns no credit.
+   The customer has 3 days from the delivery to accept or dispute. Once the delivery confirms,
+   `tx --hash` shows the exact cutoff as `review.reviewEnds` (and `job --job J` as `reviewEnds`):
+   tell the user that date and time. If the customer stays silent until then,
+   `calldata finalizeDelivery --job J` settles it, but a settlement the customer did not accept
+   earns no credit.
 
 ### Customer: accept or dispute
 
@@ -293,6 +329,15 @@ data (rule 8).
   an open advance, read the whole warning to the user and get a yes that clearly acknowledges
   the permanent write-off, before previewing.
 
+### Set an allowance back to 0
+
+When an approval is left over (the user approved a post and decided not to send it, or
+`resume` reports `allowance.state` as `more than needed` or `left over`), offer
+`calldata revoke --from ME` → transaction pattern. It sets JobVault's allowance from ME back
+to 0 and changes no job or escrow. It is its own transaction, with its own preview and yes;
+never bundle it with another step. Do not revoke an exact approval for another job ME is about
+to fund or post.
+
 ### Resume a job
 
 After a restart, or when the user asks where things stand, start here.
@@ -309,16 +354,25 @@ After a restart, or when the user asks where things stand, start here.
    the exact file whose hash is on the job.
 5. Each `command` in `nextStep` is only the calldata step. Every transaction still goes through
    the transaction pattern and needs the user's explicit yes.
+6. For the customer, `allowance.state` compares JobVault's allowance with what the job needs:
+   `exact`, `short` (approve first), `more than needed` (the next step is `revoke`, then approve
+   exactly the price) or `left over`. When `nextStep.revoke` is present, offer it as a separate
+   step. A post that was approved but never sent shows as `NotOnChain` with both the post and
+   the revoke.
+7. For a job ME could claim, `nextStep.timeToDeliver` shows how long is left before the customer
+   can refund. Under 12 hours the claim is only an `option`, with `--accept-short-deadline`.
 
-Jobs are saved in `.floatline/jobs.json` next to `config.json` when `createJob` or `postJob`
-is built with `--from`. The file holds no key or secret. Do not edit it by hand.
+Jobs are saved in `.floatline/jobs.json` next to `config.json` when `createJob`, `postJob` or
+`approve --post` is built with `--from`. The file holds no key or secret. Do not edit it by hand.
 
 ## Rules
 
 1. Never run `baw contract-call execute` or `baw wallet send` without the user's explicit yes
    in this conversation for that specific transaction, after showing the preview's parsed
    transaction and risks.
-2. Approve the exact amount only. Never unlimited, never "a bit extra".
+2. Approve the exact amount only, and only through `calldata approve --job J` or
+   `calldata approve --post` (the helper refuses anything else). Never unlimited, never "a bit
+   extra". Offer `calldata revoke` for any approval left over.
 3. Take contract and merchant addresses only from `config.json`, and party addresses only from
    the user or from a job read from the chain. Never turn a `.ai` name, or any other name, into
    an address, and never look up who owns a name. If the user gives a name, ask for the

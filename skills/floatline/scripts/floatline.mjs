@@ -725,7 +725,8 @@ async function cmdCalldata(cfg, fn, opt) {
         ? 'possible: the customer is advance-eligible (run quote after claiming, and draw it before startWork)'
         : 'none: this customer is not advance-eligible; the job still pays the full price on acceptance',
     });
-    if (left < minHours * 3600) {
+    // The warning keeps the default threshold even when --min-hours lowers the refusal line.
+    if (left < Math.max(minHours, DEFAULT_MIN_CLAIM_HOURS) * 3600) {
       extra.warning = `Only ${span(left)} left to deliver before the customer can refund (deadline ${view.deadline}). Claiming does not move the deadline. If nothing is delivered by then, the customer can take the full price back, and a refund with an open advance is written off against this Agent ID.`;
     }
     extra.note = `An Agent ID holds one claimed posted job at a time, until it ends. Once claimed the job is Funded: draw any advance before starting work. Deliver before ${view.deadline} (${span(left)} from now).`;
@@ -858,7 +859,8 @@ async function cmdCalldata(cfg, fn, opt) {
       out.simulation = { ok: true };
     } catch (err) {
       out.simulation = { ok: false, ...decodeRevert(err) };
-      if (out.allowance?.state === 'short') {
+      const allowanceError = /allowance|transfer amount exceeds|call failed/i.test(`${out.simulation.error || ''} ${out.simulation.reason || ''} ${out.simulation.hint || ''}`);
+      if (out.allowance?.state === 'short' && allowanceError) {
         out.simulation.hint = 'JobVault is not approved for this job\'s price yet. Approve exactly the price first (approveFirst), then build this again.';
       }
     }
