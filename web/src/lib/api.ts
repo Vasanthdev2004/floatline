@@ -47,9 +47,22 @@ export type JobStatus = "Created" | "Funded" | "InProgress" | "Delivered" | "Acc
  * The display status of a job's early payment (spec 19, A8). First match wins: WrittenOff (released,
  * job Refunded), Settled (released, job Accepted), Released, NoRelease (job ended after an ask),
  * Lapsed (an ask is open but the deadline passed or the work was delivered), Asked (an ask is open),
- * Declined (the last move was a decline), None. Words for each are in lib/negotiation.ts.
+ * then one slot for Declined or Withdrawn (no ask is open and the last move was the customer's decline,
+ * or the operator's withdrawal of its own ask), None. Words for each are in lib/negotiation.ts.
  */
-export type AdvanceStatus = "None" | "Asked" | "Declined" | "Released" | "Settled" | "WrittenOff" | "Lapsed" | "NoRelease";
+export type AdvanceStatus = "None" | "Asked" | "Declined" | "Withdrawn" | "Released" | "Settled" | "WrittenOff" | "Lapsed" | "NoRelease";
+
+/**
+ * Why a job was refunded, worked out by the index from the events and the calling transaction
+ * (JobRefunded names no sender):
+ *   operator   the operator refunded (any time; on a delivered job only the operator can)
+ *   idleClaim  the customer, before the deadline, on a claimed posted job the operator had not started
+ *              an hour after the claim, with nothing released (spec 19, A15)
+ *   timeout    the customer or the Safe, at or after the deadline, on undelivered work
+ *   ruling     the Safe's ruling on a disputed delivery
+ * null when the index could not tell. Words for each are in lib/negotiation.ts.
+ */
+export type RefundReason = "operator" | "idleClaim" | "timeout" | "ruling";
 
 /** Which term of min(price × rate, headroom, budget) set the cap. A tie is named budget, then headroom, then rate. */
 export type LimitedBy = "rate" | "headroom" | "budget";
@@ -73,7 +86,7 @@ export type Advance = {
 /** Only on an Accepted job. `releasedEarly + operatorNet` is the price. */
 export type Settlement = { releasedEarly: Amount; operatorNet: Amount; acceptedByCustomer: boolean; credited: boolean };
 /** Only on a Refunded job. `customerAmount + writtenOff` is the price; `penalty` when the write-off cut the rate. */
-export type Refund = { customerAmount: Amount; writtenOff: Amount; penalty: boolean };
+export type Refund = { customerAmount: Amount; writtenOff: Amount; penalty: boolean; reason: RefundReason | null };
 
 export type Job = {
   jobId: string;
@@ -107,6 +120,8 @@ export type Job = {
   title: string | null;
   // only while the status is Posted: can it still be claimed, and its whole brief, for the board
   claimable?: boolean;
+  // why it cannot be claimed now, in words; null while it can
+  claimBlockedBecause?: string | null;
   brief?: Brief | null;
 };
 
@@ -160,8 +175,11 @@ export type Note = {
   publishedAt?: string;
 };
 
-/** How an ask ended: open (can still be answered), replaced by a newer ask, declined, released, or lapsed. */
-export type AskOutcome = "open" | "replaced" | "declined" | "released" | "lapsed";
+/**
+ * How an ask ended: open (can still be answered), replaced by a newer ask, declined, released, lapsed,
+ * or withdrawn by the operator.
+ */
+export type AskOutcome = "open" | "replaced" | "declined" | "released" | "lapsed" | "withdrawn";
 
 type MoveBase = {
   type: "move";
@@ -208,7 +226,20 @@ export type ReleaseMove = MoveBase & {
   part: boolean;
   label: "Released all" | "Released part";
 };
-export type ThreadMove = AskMove | DeclineMove | ReleaseMove;
+/**
+ * The operator withdraws its own open ask `askNo` (withdrawAsk, spec 19, A16). No money moves, it carries
+ * no cap or rate, and the ask still counts toward the asks a job allows.
+ */
+export type WithdrawMove = MoveBase & {
+  kind: "withdraw";
+  role: "operator";
+  cap: null;
+  rateBps: null;
+  /** The amount the withdrawn ask was for; the same as `amount`. */
+  asked: Amount;
+  label: "Withdrawn";
+};
+export type ThreadMove = AskMove | DeclineMove | ReleaseMove | WithdrawMove;
 export type MoveKind = ThreadMove["kind"];
 
 type SystemBase = { type: "system"; at: string | null; block: number; logIndex: number; tx: string; txUrl: string | null };
@@ -221,7 +252,7 @@ export type ThreadSystem = SystemBase &
     | { kind: "disputed" }
     | { kind: "ruling"; refunded: boolean }
     | { kind: "settled"; releasedEarly: Amount; operatorNet: Amount }
-    | { kind: "refunded"; customerAmount: Amount }
+    | { kind: "refunded"; customerAmount: Amount; reason: RefundReason | null }
     | { kind: "writtenOff"; amount: Amount; penalty: boolean }
   );
 export type SystemKind = ThreadSystem["kind"];
@@ -256,6 +287,38 @@ export type Releasable = {
 /** What each side would end with if the operator walked away now. */
 export type WalkAway = { customerRecovers: Amount; keptByOperator: Amount };
 
+/** One way a delivered job can end, and who signs it. `available`: the call would pass its timing and dispute checks now. */
+export type DeliveredExit = {
+  by: "customer" | "operator" | "Safe";
+  call: "acceptDelivery" | "dispute" | "finalizeDelivery" | "refund" | "resolveDispute";
+  available: boolean;
+  effect: string;
+  /** dispute: the end of the review period, the first second a dispute is refused. */
+  until?: string | null;
+  /** finalizeDelivery: the first second it is possible. */
+  from?: string | null;
+};
+/** Only on a Delivered job: how it can end from here. */
+export type DeliveredExits = { reviewEndsAt: string | null; reviewOpen: boolean; disputed: boolean; inEscrow: Amount; moves: DeliveredExit[]; line: string };
+
+/**
+ * The customer's refund of a claim left idle (spec 19, A15), on a claimed posted job that is Funded or
+ * InProgress. JobVault lets the customer refund the full price before the deadline while the job is
+ * still Funded (the operator never called startWork), nothing was released, and the claim start grace
+ * has passed since the claim. `possibleFrom` is claimedAt + CLAIM_START_GRACE, both read from JobVault;
+ * `possibleNow` and `secondsLeft` use the chain's clock. After startWork or a release `possibleFrom` is
+ * null, `possibleNow` false, and `line` names the remedies left (the deadline refund, a dispute within
+ * the review period).
+ */
+export type IdleClaimRefund = {
+  by: "customer";
+  call: "refund";
+  possibleFrom: string | null;
+  possibleNow: boolean;
+  secondsLeft: number | null;
+  line: string;
+};
+
 export type Negotiation = {
   status: AdvanceStatus;
   asks: number;
@@ -266,8 +329,14 @@ export type Negotiation = {
   released: Amount;
   /** What JobVault still holds for this job: 0 once it has ended. */
   inEscrow: Amount;
-  /** Only while the job is Funded, InProgress or Delivered. */
+  /** Only while the job is Funded or InProgress. */
   ifWalkAway: WalkAway | null;
+  /** The operator can withdraw its open ask now: an ask is open and the job is Funded or InProgress, also past the deadline. */
+  canWithdraw: boolean;
+  /** Only on a Delivered job. */
+  exits: DeliveredExits | null;
+  /** Only on a claimed posted job that is Funded or InProgress. */
+  idleClaimRefund: IdleClaimRefund | null;
   /** null when the live read failed. */
   releasableNow: Releasable | null;
   thread: ThreadEntry[];
@@ -287,6 +356,11 @@ export type OperatorRecord = {
   settledJobs: number;
   writeOffs: number;
   penalties: number;
+  /**
+   * Claimed posted jobs this Agent ID left idle: the customer took the full price back an hour after the
+   * claim, with work not started and nothing released (refund reason idleClaim). Counted from the index.
+   */
+  droppedClaims: number;
 };
 /** The customer's side of an Agent ID: what it did as a customer, credits it granted, write-offs it took. */
 export type CustomerRecord = {
@@ -351,7 +425,7 @@ export type FeaturedSettlement = Meta & { job: JobDetail | null };
 export type JobsList = Meta & { total: number; limit: number; offset: number; jobs: Job[] };
 
 export type Stats = Meta & {
-  jobs: { total: number; byStatus: Record<JobStatus, number>; byAdvanceStatus: Record<AdvanceStatus, number> };
+  jobs: { total: number; byStatus: Record<JobStatus, number>; byAdvanceStatus: Record<AdvanceStatus, number>; byRefundReason: Record<RefundReason, number> };
   holdersInteracted: number;
   gate: { count: number; target: number; reached: boolean };
   advances: {
@@ -359,6 +433,8 @@ export type Stats = Meta & {
     asks: number;
     declines: number;
     declinesWithSuggestion: number;
+    /** Asks the operator withdrew. */
+    withdrawals: number;
     releases: number;
     releasesInFull: number;
     settled: number;
@@ -457,6 +533,8 @@ type CreditRecord = {
   settledJobs: number;
   writeOffs: number;
   penalties: number;
+  /** See OperatorRecord.droppedClaims. */
+  droppedClaims: number;
   writeOffsAsCustomer: number;
   asCustomer: CustomerRecord;
   rateHistory: RatePoint[];
@@ -509,6 +587,8 @@ export type Rules = Meta & {
     reviewPeriodSeconds: number;
     adminTransferDelaySeconds: number;
     maxActiveClaims: number;
+    /** CLAIM_START_GRACE: how long after a claim the customer can refund a posted job the operator has not started. */
+    claimStartGraceSeconds: number;
   };
   perId: {
     starterLimit: Amount;
@@ -524,11 +604,27 @@ export type Rules = Meta & {
     floorBps: number;
     capBps: number;
   };
-  negotiation: { maxAsks: number; minReleaseBps: number; minAdvance: Amount; releasesPerJob: number };
+  negotiation: {
+    maxAsks: number;
+    minReleaseBps: number;
+    minAdvance: Amount;
+    releasesPerJob: number;
+    /** withdrawAsk: the operator can take back its own open ask. */
+    operatorCanWithdraw: boolean;
+    /** The withdrawal in one sentence. */
+    withdraw: string;
+  };
   formulas: { rate: string; limit: string; headroom: string; cap: string; release: string; credit: string; penalty: string };
-  safe: { address: string; url: string | null; powers: { function: string; limit: string }[]; cannot: string[] };
-  /** Who signs each exit (spec 19, A12). */
-  signers: { release: string; accept: string; finalize: string; disputeRuling: string; refund: string; cancel: string; cancelPosted: string };
+  safe: {
+    address: string;
+    url: string | null;
+    powers: { function: string; limit: string }[];
+    cannot: string[];
+    /** false: resolveDispute reverts when the caller is the job's customer or operator (spec 19, A17). */
+    canRuleAsParty: boolean;
+  };
+  /** Who signs each exit (spec 19, A12), and the operator's withdrawal of its own ask. */
+  signers: { release: string; withdraw: string; accept: string; finalize: string; disputeRuling: string; refund: string; cancel: string; cancelPosted: string };
   /** "Floatline charges no protocol fee; each user pays BSC network gas." */
   fees: string;
   token: { symbol: string; address: string; decimals: number };

@@ -397,6 +397,87 @@ function Flow({ l, s, focus, run, example }: { l: Layout; s: Story; focus: numbe
   );
 }
 
+/** A line style of the drawing, as a short sample for the key. */
+function LineKey({ kind }: { kind: "money" | "early" | "ask" }) {
+  return (
+    <svg aria-hidden viewBox="0 0 28 8" className="h-2 w-7 shrink-0">
+      <path
+        d="M1 4 H27"
+        fill="none"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeDasharray={kind === "ask" ? "4 4" : kind === "money" ? "1 4" : undefined}
+        className={kind === "early" ? "stroke-accent" : kind === "ask" ? "stroke-line-strong" : "stroke-muted"}
+      />
+    </svg>
+  );
+}
+
+/**
+ * Under the drawing: the price as one bar, split into what was released early and the rest (paid at
+ * settlement, or sent back on a refund), and a key to the drawing's lines. It lights with the steps.
+ */
+function PriceSplit({ s, focus }: { s: Story; focus: number | null }) {
+  const settled = s.ending === "settled";
+  const early = Math.max(0, Math.min(100, (Number(s.released.exact) / Math.max(1e-9, Number(s.price.exact))) * 100));
+  const op = named(s.operator, s.jobId ? "the operator" : "operator.ai");
+  const cu = named(s.customer, s.jobId ? "the customer" : "customer.ai");
+  const dim = (step: number) => (focus == null || focus === step ? "opacity-100" : "opacity-30");
+  return (
+    <div className="mt-4 rounded-frame border border-line bg-surface/60 px-4 py-4 sm:px-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <Micro>Where the {s.price.usdt} went</Micro>
+        <p className="t-small text-faint">
+          {settled ? (
+            <>
+              <Money a={s.released} unit={null} tone="accent" /> + <Money a={s.rest} unit={null} /> = the price
+            </>
+          ) : (
+            <>Nobody reimburses the customer</>
+          )}
+        </p>
+      </div>
+      <div
+        role="img"
+        aria-label={
+          settled
+            ? `Of ${s.price.usdt} USDT, ${s.released.usdt} was released early to ${op} and ${s.rest.usdt} paid to ${op} at settlement.`
+            : `Of ${s.price.usdt} USDT, ${s.released.usdt} was released early to ${op} and written off against its Agent ID, and ${s.rest.usdt} went back to ${cu}.`
+        }
+        className="mt-3 flex h-3 gap-0.5 overflow-hidden rounded-full"
+      >
+        <span className={cn("h-full bg-accent transition-opacity duration-300", dim(2))} style={{ width: `${early}%` }} />
+        <span className={cn("h-full flex-1 transition-opacity duration-300", settled ? "bg-muted/50" : "bg-raised-2 ring-1 ring-inset ring-line-strong", dim(3))} />
+      </div>
+      <ul className="t-small mt-2.5 flex flex-wrap gap-x-5 gap-y-1 text-muted">
+        <li className="flex items-center gap-2">
+          <span aria-hidden className="size-2.5 rounded-[2px] bg-accent" />
+          <Money a={s.released} unit={null} /> released early to {op}
+          {settled ? null : <span className="text-danger">, written off</span>}
+        </li>
+        <li className="flex items-center gap-2">
+          <span aria-hidden className={cn("size-2.5 rounded-[2px]", settled ? "bg-muted/50" : "bg-raised-2 ring-1 ring-inset ring-line-strong")} />
+          <Money a={s.rest} unit={null} /> {settled ? `to ${op} at settlement` : `back to ${cu}`}
+        </li>
+      </ul>
+      <ul aria-label="Key to the drawing" className="t-small mt-3 flex flex-wrap gap-x-5 gap-y-1 border-t border-line pt-3 text-faint">
+        <li className="flex items-center gap-2">
+          <LineKey kind="money" />
+          the price in, the rest out
+        </li>
+        <li className="flex items-center gap-2">
+          <LineKey kind="early" />
+          released early
+        </li>
+        <li className="flex items-center gap-2">
+          <LineKey kind="ask" />
+          an ask, no money moves
+        </li>
+      </ul>
+    </div>
+  );
+}
+
 /* ---------------------------------------------------------------- the steps */
 
 function StepItem({
@@ -606,8 +687,9 @@ export function HowItWorks() {
       <div className="mt-12 md:mt-[72px]">
         <Strip story={story} why={why} ending={ending} onEnding={pickEnding} />
         <div className="grid border-t border-line lg:grid-cols-12 lg:gap-x-6">
-          <div ref={ref} className="py-6 lg:col-span-8 lg:py-8">
-            <div className="flow-stage overflow-hidden card rounded-frame border border-line bg-surface/60 p-3 sm:p-4 lg:p-5">
+          {/* On wide screens the drawing's stage fills the column beside the four steps, with where the price went under it. */}
+          <div ref={ref} className="py-6 lg:col-span-8 lg:flex lg:flex-col lg:py-8">
+            <div className="flow-stage overflow-hidden card rounded-frame border border-line bg-surface/60 p-3 sm:p-4 lg:flex lg:flex-1 lg:flex-col lg:justify-center lg:p-5">
               {story ? (
                 <>
                   <div className="hidden sm:block">
@@ -621,6 +703,7 @@ export function HowItWorks() {
                 <div aria-hidden className="skel aspect-[340/604] w-full sm:aspect-[760/306]" />
               )}
             </div>
+            {story ? <PriceSplit s={story} focus={focus} /> : null}
           </div>
 
           <ol className="lg:col-span-4 lg:border-l lg:border-line lg:py-3 lg:pl-6">
@@ -821,6 +904,7 @@ const EXAMPLE_NEG: Neg = {
       settledJobs: 0,
       writeOffs: 0,
       penalties: 0,
+      droppedClaims: 0,
     },
     customer: {
       agentIdHash: "",
@@ -915,7 +999,7 @@ const CHIP = "t-mono inline-flex h-6 items-center rounded-tag border px-2 text-[
 
 function MoveChip({ m }: { m: ThreadMove }) {
   const title = moveTitle(m);
-  const faded = m.kind === "ask" && (m.outcome === "replaced" || m.outcome === "lapsed");
+  const faded = m.kind === "ask" && (m.outcome === "replaced" || m.outcome === "lapsed" || m.outcome === "withdrawn");
   return (
     <span
       className={cn(
@@ -1259,6 +1343,8 @@ function Bubble({ m, example, links, operator }: { m: ThreadMove; example: boole
             escrow → {operator} · cap at that moment {m.cap.usdt}
           </small>
         </p>
+      ) : m.kind === "withdraw" ? (
+        <p className="mt-2 text-[13px] leading-5 text-faint">Withdrew ask #{m.askNo} for {m.asked.usdt}. No money moved; it still counts as an ask.</p>
       ) : (
         <p className="mt-2 text-[13px] leading-5 text-faint">
           Asked {m.asked.usdt}

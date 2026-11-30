@@ -5,6 +5,7 @@ import { Chip, Copy, Gate, Money, PageHeader, Panel } from "@/components/ds";
 import { share, sumAmounts, useApi, useNow, type Amount, type Job, type JobsList, type Rules } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { TimeLeft, Who } from "./ReportParts";
+import { ClaimClock, PostingAdvice, span } from "./ClaimClock";
 
 // /work: the posted jobs anyone with an Agent ID can take. Each card is what an operator needs to
 // decide: the question, what counts as done, the price already in escrow, the budget (the most any
@@ -227,7 +228,7 @@ export function WorkView() {
               </div>
               <div className="mt-8 grid max-w-[720px] gap-3">
                 <p className="t-small text-faint">
-                  Claiming takes one transaction from the holder&apos;s own wallet, after their agent has checked the brief against the hash on chain and they have said yes. One Agent ID holds one claimed job at a time. Each job has one deadline: it is the last moment to claim, and from then on the customer can take a refund of work not yet delivered. Claiming does not move it.
+                  Claiming takes one transaction from the holder&apos;s own wallet, after their agent has checked the brief against the hash on chain and they have said yes. One Agent ID holds one claimed job at a time, and should start work within {span(rules?.jobVault.claimStartGraceSeconds ?? 3600)} of claiming. Each job has one deadline: it is the last moment to claim, and from then on the customer can take a refund of work not yet delivered. Claiming does not move it.
                 </p>
                 <p className="t-small text-faint">
                   An early payment is part of the customer&apos;s own escrowed price, paid before delivery. If the work is not delivered, the customer can get back only what is still in escrow; the released amount is written off against the holder&apos;s Agent ID, and nobody reimburses the customer. An Agent ID is not collateral, and nothing guarantees the work. Floatline charges no protocol fee; each user pays BSC network gas.
@@ -237,6 +238,41 @@ export function WorkView() {
           );
         }}
       </Gate>
+      <ClaimRules rules={rules} />
     </>
+  );
+}
+
+/** How a claimed posted job runs, and what a customer who posts one should do: shown with or without open work. */
+function ClaimRules({ rules }: { rules: Rules | null }) {
+  const v = rules?.jobVault;
+  const grace = v?.claimStartGraceSeconds ?? 3600;
+  const review = v?.reviewPeriodSeconds ?? 259200;
+  return (
+    <section aria-labelledby="claim-rules-h" className="mt-16 md:mt-20">
+      <div className="max-w-[720px]">
+        <p className="t-micro text-faint">Posting or claiming a job</p>
+        <h2 id="claim-rules-h" className="t-h3 mt-2 text-ink">
+          One clock from the claim
+        </h2>
+        <p className="t-body mt-2 text-muted">
+          A claim does not move the deadline. The operator has {span(grace)} after claiming to start work; a claim left idle, with nothing released, can be refunded in full by the
+          customer.{" "}
+          <a href="/rules/#claims" className="text-ink underline decoration-line-strong underline-offset-4 transition-colors hover:decoration-ink">
+            The rules in full
+          </a>
+        </p>
+      </div>
+      <Panel className="mt-8 p-6 md:p-8">
+        <ClaimClock grace={grace} review={review} deadlines={v?.deadlineDelaySeconds} />
+        <div className="mt-8 grid gap-6 border-t border-line pt-6 lg:grid-cols-12">
+          <div className="lg:col-span-4">
+            <h3 className="t-body font-medium text-ink">If you post a job</h3>
+            <p className="t-small mt-1 text-muted">Once the operator starts work, the idle-claim refund is gone and the escrow stays until delivery or the deadline.</p>
+          </div>
+          <PostingAdvice grace={grace} review={review} className="md:grid-cols-3 lg:col-span-8" />
+        </div>
+      </Panel>
+    </section>
   );
 }

@@ -18,13 +18,16 @@ import {
   type Amount,
   type JobDetail,
   type Party as Who,
+  type RefundReason,
   type Rules,
   type TimelineEvent,
 } from "@/lib/api";
 import { cn, jobPriceMorph } from "@/lib/utils";
+import { REFUND_REASON, refundLine, refundTag } from "@/lib/negotiation";
 import { HashCheck } from "./DocText";
 import { Negotiation } from "./Negotiation";
 import { isZero, shown } from "./negotiation/amounts";
+import { SayLine } from "./negotiation/SayToAgent";
 
 // One job, read from the API: the price and state, one sentence that says how it ended (or what it
 // waits for), the Early payment panel (the job's steps, the escrow bar with the cap, both Agent ID
@@ -106,6 +109,12 @@ function later(from: string | null, to: string | null): string {
   if (h < 24) return m % 60 ? `${h}h ${m % 60}m later` : `${h}h later`;
   const d = Math.floor(h / 24);
   return h % 24 ? `${d}d ${h % 24}h later` : `${d}d later`;
+}
+
+/** "30 Nov, 14:02 UTC". */
+function clockTime(iso: string | null | undefined): string {
+  const p = whenParts(iso);
+  return p ? `${p.day.replace(/ \d{4}$/, "")}, ${p.time}` : "";
 }
 
 /** "2d 4h left" until a deadline, "Passed" after it, "" before the clock starts. */
@@ -193,6 +202,12 @@ function say(e: TimelineEvent, c: Ctx, rich = false): ReactNode {
           {who.cust} released {M("amount")} early to {who.op}, on ask #{String(a.askNo)}
         </>
       );
+    case "AdvanceWithdrawn":
+      return (
+        <>
+          {who.op} withdrew ask #{String(a.askNo)} for {M("amount")}; no money moved
+        </>
+      );
     case "AdvanceSettled":
       return <>The {M("amount")} released early is settled: it no longer counts against {who.op}&apos;s limit</>;
     case "WorkStarted":
@@ -209,12 +224,15 @@ function say(e: TimelineEvent, c: Ctx, rich = false): ReactNode {
       return <>{who.cust} disputed the delivery</>;
     case "DisputeResolved":
       return a.refunded ? "The team's Safe ruled to refund the rest of the escrow" : "The team's Safe ruled to settle";
-    case "JobRefunded":
+    case "JobRefunded": {
+      const why = refundTag(c.job.refund?.reason);
       return (
         <>
           JobVault returned {M("customerAmount")} to {who.cust}
+          {why ? `, ${why}` : ""}
         </>
       );
+    }
     case "AdvanceWrittenOff":
       return (
         <>
@@ -284,13 +302,14 @@ function headline(st: Step, c: Ctx): ReactNode {
   }
   if (has("JobRefunded")) {
     const off = has("AdvanceWrittenOff");
+    const why = refundTag(c.job.refund?.reason);
     return off ? (
       <>
-        The job was refunded to <Name p={c.job.customer} />, and the <Amt a={usdt(off.args.amount)} tone="danger" /> released early was written off
+        The job was refunded{why ? ` ${why}` : ""} to <Name p={c.job.customer} />, and the <Amt a={usdt(off.args.amount)} tone="danger" /> released early was written off
       </>
     ) : (
       <>
-        The job was refunded and <Name p={c.job.customer} /> got the full price back
+        The job was refunded{why ? ` ${why}` : ""} and <Name p={c.job.customer} /> got the full price back
       </>
     );
   }
@@ -304,6 +323,7 @@ function waitingFor(c: Ctx): string | null {
   if (status === "Posted") return unclaimedLate(c) ? `Waiting for ${c.cust} or the team's Safe to withdraw it` : "Waiting for an Agent ID holder to claim it";
   if (status === "Created") return `Waiting for ${c.cust} to fund the job`;
   if ((status === "Funded" || status === "InProgress") && late) return `Delivery is closed: waiting for a refund to ${c.cust}`;
+  if (status === "Funded" && c.job.negotiation.idleClaimRefund?.possibleNow) return `Waiting for ${c.op} to start work, or for ${c.cust} to refund the idle claim`;
   if (status === "Funded") return c.job.negotiation.status === "Asked" ? `Waiting for ${c.op} to start work and ${c.cust} to answer the ask` : `Waiting for ${c.op} to start work`;
   if (status === "InProgress") return c.job.negotiation.status === "Asked" ? `Waiting for ${c.op} to deliver and ${c.cust} to answer the ask` : `Waiting for ${c.op} to deliver`;
   if (status === "Delivered") {
@@ -352,19 +372,27 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
   }
   if (job.status === "Refunded") {
     const back = job.refund?.customerAmount ?? job.price;
+    const reason = job.refund?.reason ?? null;
+    const why = refundLine(reason, c.op, c.cust);
     return {
       tone: released ? "danger" : "ended",
       icon: released ? TriangleAlert : Undo2,
       lead: "Refunded.",
       body: released ? (
         <>
+          {why ? `${why} ` : ""}
           {cust} got back <Amt a={back} />, what was still in escrow.{" "}
           <span className="text-danger">
             The <Amt a={n.released} tone="danger" /> released early is written off against {c.op}&apos;s Agent ID.
           </span>
         </>
+      ) : reason === "idleClaim" ? (
+        <>
+          {cust} took back the idle claim: {op} claimed the posted job and had not started work an hour later. {cust} got the full <Amt a={back} /> back, and nothing is written off.
+        </>
       ) : (
         <>
+          {why ? `${why} ` : ""}
           {cust} got the full <Amt a={back} /> back. Nothing was released early.
         </>
       ),
@@ -452,13 +480,25 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
   }
   if (job.status === "InProgress") return { tone: "live", icon: Hourglass, lead: "In progress.", body: <>{op} delivers next.{early}</> };
   if (job.status === "Funded") {
+    // a claimed posted job: the customer can take back a claim left idle (spec 19, A15)
+    const idle = n.idleClaimRefund;
+    const idleText =
+      idle?.possibleFrom && idle.possibleNow ? (
+        <> {c.op} has not started work an hour after claiming, so {c.cust} can refund the full price now.</>
+      ) : idle?.possibleFrom ? (
+        <>
+          {" "}
+          If {c.op} has not started by {clockTime(idle.possibleFrom)}, {c.cust} can refund the full price.
+        </>
+      ) : null;
     return {
       tone: "live",
       icon: Hourglass,
       lead: "Funded.",
       body: (
         <>
-          <Amt a={job.price} /> is in escrow. {op} starts work next.{early}
+          <Amt a={job.price} /> is in escrow. {op} starts work next.{idleText}
+          {early}
         </>
       ),
     };
@@ -591,19 +631,165 @@ function DeliverNotice({ c }: { c: Ctx }) {
   );
 }
 
+// JobVault.CLAIM_START_GRACE is a constant (1 hour); used until /api/rules answers.
+const GRACE_SECS = 3600;
+
+/**
+ * A claimed posted job before delivery: the customer's refund of a claim left idle (spec 19, A15).
+ * While the job is Funded with nothing released, a track runs from the claim to the moment the
+ * customer can take the full price back, by the chain's clock; after that the customer's line to say.
+ * Once work starts or something is released, the remedies that are left.
+ */
+function IdleClaimNotice({ c, grace, reviewSecs }: { c: Ctx; grace: number; reviewSecs: number }) {
+  const { job } = c;
+  const idle = job.negotiation.idleClaimRefund;
+  // past the deadline the refund is the deadline's, and the notice above says so
+  if (!idle || deliverClock(job.deadline, c.now)?.passed) return null;
+  const j = `Floatline job ${job.jobId}`;
+  const review = period(reviewSecs);
+
+  // after startWork or a release: the idle refund is gone; say what is left
+  if (!idle.possibleFrom) {
+    const started = job.status === "InProgress";
+    return (
+      <Notice label="What the customer can still do" aside={<Chip tone="ended">Idle-claim refund closed</Chip>}>
+        <p>
+          {started ? `${c.op} has started work` : "An amount was released early"}, so {c.cust} can no longer refund the claim as idle. Two remedies are left:
+        </p>
+        <ul className="mt-3 grid gap-2 sm:grid-cols-2">
+          <li className="rounded-ctl border border-line px-3.5 py-3">
+            <p className="flex items-center gap-2 text-ink">
+              <Hourglass aria-hidden strokeWidth={1.75} className="size-4 text-muted" />
+              Deadline refund
+            </p>
+            <p className="t-small mt-1 text-faint">
+              If nothing is delivered by {when(job.deadline)}, {c.cust} can refund what is still in escrow.
+            </p>
+          </li>
+          <li className="rounded-ctl border border-line px-3.5 py-3">
+            <p className="flex items-center gap-2 text-ink">
+              <Scale aria-hidden strokeWidth={1.75} className="size-4 text-muted" />
+              Dispute within {review}
+            </p>
+            <p className="t-small mt-1 text-faint">If the delivery does not meet the brief, {c.cust} can dispute it within {review} of delivery, and the team&apos;s Safe rules.</p>
+          </li>
+        </ul>
+      </Notice>
+    );
+  }
+
+  const left = Math.max(0, idle.secondsLeft ?? 0);
+  const done = idle.possibleNow || left === 0;
+  const share = done ? 1 : Math.max(0, Math.min(1, 1 - left / Math.max(1, grace)));
+  const claimed = clockTime(job.claimedAt);
+  const from = clockTime(idle.possibleFrom);
+  return (
+    <Notice
+      label="If the claim sits idle"
+      aside={done ? <Chip tone="funded">Refund possible now</Chip> : <Chip tone="open">{duration(left * 1000)} to go</Chip>}
+    >
+      <p>
+        {done ? (
+          <>
+            {c.op} claimed this job over an hour ago and has not started work, with nothing released. {c.cust} can refund now and get the full <Amt a={job.price} /> back; nothing is
+            written off.
+          </>
+        ) : (
+          <>
+            {c.op} claimed this job and has not started work yet. If work has still not started and nothing is released by <span className={strong}>{from}</span>, {c.cust} can refund and get
+            the full <Amt a={job.price} /> back.
+          </>
+        )}
+      </p>
+      <div className="mt-4" role="img" aria-label={done ? `The hour after the claim has passed: the idle-claim refund is possible since ${from}.` : `${duration(left * 1000)} of the hour after the claim left, by the chain's clock.`}>
+        <div className="relative h-2 rounded-full bg-raised-2">
+          <span className={cn("absolute inset-y-0 left-0 rounded-full", done ? "bg-muted" : "bg-info/70")} style={{ width: `${share * 100}%` }} />
+          <span aria-hidden className="absolute -inset-y-1 right-0 w-0.5 rounded-full bg-ink" />
+        </div>
+        <div aria-hidden className="t-small mt-1.5 flex justify-between gap-3 text-faint">
+          <span>Claimed {claimed}</span>
+          <span className="text-right text-muted">Refund possible from {from}</span>
+        </div>
+      </div>
+      {done ? (
+        <ul className="mt-4">
+          <SayLine s={{ role: "Customer says", text: `Refund the idle claim on ${j}` }} jobId={job.jobId} />
+        </ul>
+      ) : null}
+      <p className="t-small mt-3 text-faint">
+        {done
+          ? `If ${c.op} starts work first, this refund closes; then only the deadline refund and a dispute within ${review} of delivery are left.`
+          : `By the chain's clock. Once ${c.op} starts work this refund closes; then only the deadline refund and a dispute within ${review} of delivery are left.`}
+      </p>
+    </Notice>
+  );
+}
+
+const REASONS: RefundReason[] = ["operator", "idleClaim", "timeout", "ruling"];
+
+// A refunded job: which of JobVault's four ways to refund it was, said in words. The index works the
+// reason out from the events and the calling transaction, since JobRefunded names no sender.
+function RefundNotice({ c }: { c: Ctx }) {
+  const { job } = c;
+  const reason = job.refund?.reason ?? null;
+  const released = !isZero(job.negotiation.released);
+  const off = released ? (
+    <>
+      {" "}
+      The <Amt a={job.negotiation.released} tone="danger" /> released early is written off against {c.op}&apos;s Agent ID.
+    </>
+  ) : (
+    " Nothing was released early, so nothing is written off."
+  );
+  let body: ReactNode;
+  if (reason === "idleClaim") {
+    body = (
+      <>
+        {c.cust} refunded the claim {c.op} left idle. JobVault allows that only on a claimed posted job the operator has not started, with nothing released, from an hour after the claim. The
+        full <Amt a={job.price} /> went back to {c.cust} and nothing is written off. It shows as a dropped claim on{" "}
+        <a className={inline} href={job.operator ? `/credit/?address=${job.operator.address}` : "/credit/"}>
+          {c.op}&apos;s credit page
+        </a>
+        ; its rate and limit do not change.
+      </>
+    );
+  } else if (reason === "timeout") {
+    body = <>The deadline passed with the work not delivered. From then the customer or the team&apos;s Safe can refund what is still in escrow, and the money goes only to the customer.{off}</>;
+  } else if (reason === "operator") {
+    body = <>{c.op} refunded the job. The operator can refund at any time, even after delivering, and the money goes only to the customer.{off}</>;
+  } else if (reason === "ruling") {
+    body = <>After the dispute, the team&apos;s Safe ruled to refund the rest of the escrow to {c.cust}. The Safe can rule only on a disputed delivery, and never on a job it is itself a party to.{off}</>;
+  } else {
+    body = <>The index could not tell who refunded this job.{off}</>;
+  }
+  return (
+    <Notice label="Why it was refunded" aside={reason ? null : <Chip tone="ended">Reason not known</Chip>}>
+      <ul aria-label="The four ways JobVault refunds a job; this job's is marked" className="mb-3 mt-1 flex flex-wrap gap-1.5">
+        {REASONS.map((r) => (
+          <li
+            key={r}
+            aria-current={r === reason ? "true" : undefined}
+            className={cn(
+              "t-small inline-flex h-7 items-center gap-1.5 rounded-tag border px-2",
+              r === reason ? "border-line-strong bg-raised-2 text-ink" : "border-dashed border-line text-faint",
+            )}
+          >
+            {r === reason ? <Check aria-hidden strokeWidth={2.5} className="size-3.5 text-ink" /> : null}
+            {REFUND_REASON[r].label}
+          </li>
+        ))}
+      </ul>
+      <p>{body}</p>
+    </Notice>
+  );
+}
+
 function noticeOf(c: Ctx, reviewEnd: Date | null, reviewSecs: number | null): ReactNode {
   const { job, ev } = c;
   const n = job.negotiation;
   const released = !isZero(n.released);
   if (job.status === "Posted" || job.status === "Funded" || job.status === "InProgress") return <DeliverNotice c={c} />;
-  if (job.status === "Refunded") {
-    if (!c.ruled) return null;
-    return (
-      <Notice label="The ruling">
-        <p>After the dispute, the team&apos;s Safe ruled to refund the rest of the escrow to {c.cust}.</p>
-      </Notice>
-    );
-  }
+  if (job.status === "Refunded") return <RefundNotice c={c} />;
   if (job.status === "Delivered" && job.disputed) {
     const d = ev("DeliveryDisputed");
     return (
@@ -827,6 +1013,7 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
   const expenses = job.timeline.filter((e) => e.event === "ExpenseRecorded");
   const delivered = ev("DeliverySubmitted");
   const ended = job.status === "Accepted" ? "Settlement tx" : job.status === "Refunded" ? "Refund tx" : job.status === "Cancelled" ? "Cancel tx" : "Ended tx";
+  const reason = job.refund?.reason ?? null;
   // the deadline only governs a job until it is delivered; after that the review cutoff does
   const delivering = job.status === "Posted" || job.status === "Funded" || job.status === "InProgress";
   const clock = delivering ? deliverClock(job.deadline, now) : null;
@@ -871,6 +1058,12 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
                   The early payment
                 </a>
               </p>
+            </Fact>
+          ) : null}
+          {job.status === "Refunded" ? (
+            <Fact wide label="Why it was refunded">
+              <p className="t-body text-ink">{reason ? REFUND_REASON[reason].label : "Not known"}</p>
+              {reason ? <p className="t-small text-faint">Signed by {REFUND_REASON[reason].by}</p> : null}
             </Fact>
           ) : null}
           {delivering ? (
@@ -1190,6 +1383,7 @@ export function JobView() {
       <div className="mt-16 grid gap-12 lg:grid-cols-12 lg:grid-rows-[auto_1fr] lg:gap-x-6">
         <div className="space-y-6 lg:col-span-8">
           {notice}
+          <IdleClaimNotice c={c} grace={rules?.jobVault.claimStartGraceSeconds ?? GRACE_SECS} reviewSecs={secs} />
           <BriefPanel job={job} />
         </div>
         <div className="order-last lg:sticky lg:top-24 lg:order-none lg:col-span-4 lg:col-start-9 lg:row-span-2 lg:row-start-1 lg:self-start">

@@ -1,5 +1,6 @@
 // Serves the static export in out/ for a local look, with the same two rewrites as vercel.json:
-// /job/0x... and /credit/0x... open the job and credit pages. Usage: node scripts/serve-out.mjs [port]
+// /job/0x... and /credit/0x... open the job and credit pages; and its one redirect, /pool to /rules/.
+// Usage: node scripts/serve-out.mjs [port]
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,6 +13,7 @@ const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", "
 http
   .createServer((req, res) => {
     let p = decodeURIComponent(new URL(req.url, "http://x").pathname);
+    if (/^\/pool\/?$/.test(p)) { res.writeHead(308, { location: "/rules/" }).end(); return; }
     p = p.replace(/^\/(job|credit)\/0x[0-9a-fA-F]+\/?$/, "/$1/");
     let file = path.join(root, p);
     if (!file.startsWith(root)) { res.writeHead(403).end(); return; }

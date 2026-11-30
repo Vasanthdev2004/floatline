@@ -161,6 +161,16 @@ function OperatorCard({ job, cap }: { job: JobDetail; cap: CapWork | null }) {
               {r.writeOffs} · {shown(r.lostPrincipal)} lost
               {r.penalties ? <span className="block text-[12.5px] text-faint">{plural(r.penalties, "penalty", "penalties")} on the rate</span> : null}
             </Row>
+            <Row
+              label={
+                <span title="Posted jobs it claimed and had not started an hour later, which the customer then refunded in full. Counted from the event index; the rate and limit do not change.">
+                  Dropped claims
+                </span>
+              }
+            >
+              {r.droppedClaims}
+              {r.droppedClaims ? <span className="block text-[12.5px] text-faint">left idle, refunded by the customer</span> : null}
+            </Row>
           </dl>
           <LimitBar r={r} />
         </>

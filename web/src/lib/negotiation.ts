@@ -9,6 +9,7 @@ import type {
   LimitedBy,
   NoteMismatch,
   NoteStatus,
+  RefundReason,
   ReleaseBlocker,
   ThreadEntry,
   ThreadMove,
@@ -19,14 +20,19 @@ import type {
 /** The same hues as StatusTone in components/ds/status.tsx, so a chip can take these directly. */
 export type NegotiationTone = "open" | "funded" | "working" | "delivered" | "good" | "danger" | "ended";
 
-/** Every display status, in A8's order of precedence (first match wins). */
-export const ADVANCE_STATUSES: readonly AdvanceStatus[] = ["WrittenOff", "Settled", "Released", "NoRelease", "Lapsed", "Asked", "Declined", "None"];
+/** Every display status, in A8's order of precedence (first match wins). Declined and Withdrawn share one slot: the last move decides. */
+export const ADVANCE_STATUSES: readonly AdvanceStatus[] = ["WrittenOff", "Settled", "Released", "NoRelease", "Lapsed", "Asked", "Declined", "Withdrawn", "None"];
 
 /** The word, tone and one-line meaning of each early-payment status. */
 export const ADVANCE_STATUS: Record<AdvanceStatus, { word: string; tone: NegotiationTone; meaning: string }> = {
   None: { word: "No ask", tone: "open", meaning: "Nobody has asked for an early payment on this job." },
   Asked: { word: "Asked", tone: "working", meaning: "The operator asked for part of the price early. The customer can release it or decline." },
   Declined: { word: "Declined", tone: "ended", meaning: "The customer declined the last ask. Nothing was released." },
+  Withdrawn: {
+    word: "Withdrawn",
+    tone: "ended",
+    meaning: "The operator withdrew its last ask. Nothing was released, and the withdrawn ask still counts toward the 3 a job allows.",
+  },
   Released: { word: "Released early", tone: "funded", meaning: "The customer released part of the price early. The rest stays in escrow until the job ends." },
   Settled: { word: "Settled", tone: "good", meaning: "Part of the price was released early, and the job settled. The operator got the rest at settlement." },
   WrittenOff: {
@@ -70,6 +76,33 @@ export const ASK_BLOCKER: Record<AskBlocker, string> = {
   6: "JobVault is paused",
   7: "The cap is under the smallest ask",
 };
+
+/**
+ * Why a job was refunded, in words: `label` for a fact or a chip ("Idle claim"), `phrase` to follow
+ * "refunded" in a line ("refunded for an idle claim"), `by` for who signed it, and `line(op, cust)` as
+ * one sentence. Spec 19, A15 for the idle claim.
+ */
+export const REFUND_REASON: Record<RefundReason, { label: string; phrase: string; by: string; line: (op: string, cust: string) => string }> = {
+  operator: { label: "The operator refunded", phrase: "by the operator", by: "the operator", line: (op) => `${op} refunded the job itself.` },
+  idleClaim: {
+    label: "Idle claim",
+    phrase: "for an idle claim",
+    by: "the customer",
+    line: (op, cust) => `${cust} refunded an idle claim: ${op} claimed the posted job and had not started work an hour later, with nothing released.`,
+  },
+  timeout: {
+    label: "Deadline passed",
+    phrase: "after the deadline",
+    by: "the customer or the team's Safe",
+    line: () => "The deadline passed with the work not delivered, so the job could only be refunded.",
+  },
+  ruling: { label: "The Safe's ruling", phrase: "on the Safe's ruling", by: "the team's Safe", line: () => "After a dispute, the team's Safe ruled to refund the rest of the escrow." },
+};
+
+/** The reason as a phrase that follows "refunded", or "" when the index could not tell. */
+export const refundTag = (r: RefundReason | null | undefined): string => (r ? (REFUND_REASON[r]?.phrase ?? "") : "");
+/** The reason as one sentence, or "" when the index could not tell. */
+export const refundLine = (r: RefundReason | null | undefined, op: string, cust: string): string => (r && REFUND_REASON[r] ? REFUND_REASON[r].line(op, cust) : "");
 
 /** Short words for why no release is possible. The API also sends a full sentence, releaseBlockedBecause. */
 export const RELEASE_BLOCKER: Record<ReleaseBlocker, string> = {
@@ -118,8 +151,10 @@ export function moveTitle(m: ThreadMove): string {
     const n = `Ask #${m.askNo}`;
     if (m.outcome === "replaced") return `${n} · replaced`;
     if (m.outcome === "lapsed") return `${n} · lapsed`;
+    if (m.outcome === "withdrawn") return `${n} · withdrawn`;
     return m.acceptsSuggestion ? `${n} · accepted the suggestion` : n;
   }
+  if (m.kind === "withdraw") return `Ask #${m.askNo} withdrawn`;
   if (m.kind === "decline") return m.suggested ? `Declined · suggested ${m.suggested.usdt}` : "Declined";
   return m.part ? "Released part" : "Released all";
 }
@@ -143,8 +178,10 @@ export function systemLine(e: ThreadSystem): { word: string; detail: string | nu
       const early = isZero(e.releasedEarly) ? "" : `, after ${e.releasedEarly.usdt} released early`;
       return { word: "settled", detail: `${e.operatorNet.usdt} to the operator${early}` };
     }
-    case "refunded":
-      return { word: "refunded", detail: `${e.customerAmount.usdt} back to the customer` };
+    case "refunded": {
+      const why = refundTag(e.reason);
+      return { word: "refunded", detail: `${e.customerAmount.usdt} back to the customer${why ? `, ${why}` : ""}` };
+    }
     case "writtenOff":
       return {
         word: "written off",

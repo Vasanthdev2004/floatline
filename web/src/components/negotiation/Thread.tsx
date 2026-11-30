@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import { pct, useDocument, whenParts, type JobDetail, type Note, type ThreadEntry, type ThreadMove, type ThreadSystem } from "@/lib/api";
-import { NOTE_MISMATCH } from "@/lib/negotiation";
+import { NOTE_MISMATCH, refundTag } from "@/lib/negotiation";
 import { Hash, Money } from "@/components/ds";
 import { cn } from "@/lib/utils";
 import { ASKING as ASKABLE, isZero, movesOf, nameOf, shown } from "./amounts";
@@ -51,8 +51,10 @@ function systemWords(e: ThreadSystem | ClaimLine, op: string, cust: string): str
       return e.refunded ? "Safe ruled: refund the rest of the escrow" : "Safe ruled: settle, with no credit";
     case "settled":
       return isZero(e.releasedEarly) ? `settled · ${shown(e.operatorNet)} to ${op}` : `settled · ${shown(e.operatorNet)} to ${op}, after ${shown(e.releasedEarly)} early`;
-    case "refunded":
-      return `refunded · ${shown(e.customerAmount)} back to ${cust}`;
+    case "refunded": {
+      const why = refundTag(e.reason);
+      return `refunded · ${shown(e.customerAmount)} back to ${cust}${why ? ` · ${why}` : ""}`;
+    }
     case "writtenOff":
       return `written off · ${shown(e.amount)} against ${op}'s Agent ID${e.penalty ? ", rate cut" : ""}`;
   }
@@ -117,18 +119,39 @@ function MoveChip({ m }: { m: ThreadMove }) {
   if (m.kind === "ask") {
     if (m.outcome === "replaced") return <span className={cn(CHIP, "border-line-strong text-faint line-through")}>Replaced</span>;
     if (m.outcome === "lapsed") return <span className={cn(CHIP, "border-line-strong text-faint")}>Lapsed</span>;
+    if (m.outcome === "withdrawn") return <span className={cn(CHIP, "border-line-strong text-faint")}>Ask #{m.askNo}</span>;
     return <span className={cn(CHIP, "border-line-strong text-ink")}>Ask #{m.askNo}</span>;
   }
+  if (m.kind === "withdraw") return <span className={cn(CHIP, "border-dashed border-line-strong text-muted")}>Withdrawn</span>;
   if (m.kind === "decline") return <span className={cn(CHIP, "border-line-strong text-muted")}>{m.suggested ? `Suggested ${shown(m.suggested)}` : "Declined"}</span>;
   return <span className={cn(CHIP, "border-transparent bg-accent text-accent-ink")}>{m.part ? "Released part" : "Released all"}</span>;
+}
+
+/** What the bubble says beside its chip: the ask it answers, or what became of an ask. */
+function extraOf(m: ThreadMove, who: string): string | null {
+  if (m.kind === "ask") {
+    if (m.outcome === "replaced" || m.outcome === "lapsed") return `Ask #${m.askNo}`;
+    if (m.outcome === "withdrawn") return "withdrawn later";
+    return m.acceptsSuggestion ? "accepted the suggestion" : null;
+  }
+  if (m.kind === "withdraw") return `Ask #${m.askNo} withdrawn by ${who}`;
+  return `on ask #${m.askNo}`;
 }
 
 function Bubble({ m, op }: { m: ThreadMove; op: string }) {
   const { text, foot } = useNote(m.note);
   const left = m.role === "operator";
   const who = nameOf(m.actor);
+  const withdraw = m.kind === "withdraw";
   let amount: ReactNode;
-  if (m.kind === "ask") {
+  if (m.kind === "withdraw") {
+    amount = (
+      <>
+        <Money value={shown(m.asked)} a={m.asked} size="md" tone="muted" />
+        <small className="t-mono ml-2 text-[12px] font-normal text-faint">withdrawn · no money moved · still counts as an ask</small>
+      </>
+    );
+  } else if (m.kind === "ask") {
     amount = (
       <>
         <Money value={shown(m.amount)} a={m.amount} size="md" />
@@ -157,22 +180,21 @@ function Bubble({ m, op }: { m: ThreadMove; op: string }) {
       </>
     );
   }
-  const extra =
-    m.kind === "ask" && (m.outcome === "replaced" || m.outcome === "lapsed") ? `Ask #${m.askNo}` : m.kind === "ask" && m.acceptsSuggestion ? "accepted the suggestion" : m.kind !== "ask" ? `on ask #${m.askNo}` : null;
+  const extra = extraOf(m, who);
   return (
     <li
       className={cn(
-        "max-w-[min(560px,92%)] rounded-card border border-line px-4 py-3.5",
-        left ? "self-start rounded-tl-[4px] bg-raised" : "self-end rounded-tr-[4px] bg-[color-mix(in_oklab,var(--color-raised)_70%,var(--color-surface))]",
+        "max-w-[min(560px,92%)] rounded-card border px-4 py-3.5",
+        withdraw ? "border-dashed border-line-strong" : "border-line",
+        left ? "self-start rounded-tl-[4px]" : "self-end rounded-tr-[4px] bg-[color-mix(in_oklab,var(--color-raised)_70%,var(--color-surface))]",
+        left && !withdraw && "bg-raised",
       )}
     >
       <p className="sr-only">{left ? "Operator" : "Customer"}:</p>
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[12.5px] text-faint">
         <MoveChip m={m} />
         {extra ? <span className="text-muted">{extra}</span> : null}
-        <span>
-          {who} · {stamp(m.at)}
-        </span>
+        <span>{withdraw ? stamp(m.at) : `${who} · ${stamp(m.at)}`}</span>
       </div>
       <p className="mt-2 leading-tight">{amount}</p>
       {text !== null ? (
@@ -183,7 +205,8 @@ function Bubble({ m, op }: { m: ThreadMove; op: string }) {
         </p>
       ) : null}
       <div className="t-mono mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[12px] text-faint">
-        <span>{foot}</span>
+        {/* withdrawAsk carries no note hash, so there is no note to check */}
+        {withdraw ? null : <span>{foot}</span>}
         <Hash value={m.tx} href={m.txUrl} label="transaction hash" className="-my-1" />
       </div>
     </li>

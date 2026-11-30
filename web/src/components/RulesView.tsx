@@ -20,6 +20,7 @@ import type { Amount, LimitedBy, Meta, Problem, Rules, Stats } from "@/lib/api";
 import { ago, amountFromWei, short, useApi, useNow, when } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Copy, Ext, Leader, Micro, Money, Panel, Waiting, useHealth } from "@/components/ds";
+import { ClaimClock, PostingAdvice } from "./ClaimClock";
 
 // /rules: what JobVault, the one Floatline contract, enforces. The contract card leads: its address,
 // whether it takes new jobs, what a job can cost and the money it holds now, all read from
@@ -35,7 +36,7 @@ import { Copy, Ext, Leader, Micro, Money, Panel, Waiting, useHealth } from "@/co
 type Consts = {
   perId: Rules["perId"];
   negotiation: Rules["negotiation"];
-  job: Pick<Rules["jobVault"], "jobPrice" | "deadlineDelaySeconds" | "reviewPeriodSeconds" | "adminTransferDelaySeconds" | "maxActiveClaims">;
+  job: Pick<Rules["jobVault"], "jobPrice" | "deadlineDelaySeconds" | "reviewPeriodSeconds" | "adminTransferDelaySeconds" | "maxActiveClaims" | "claimStartGraceSeconds">;
 };
 
 const amt = (cents: number) => amountFromWei(BigInt(cents) * 10n ** 16n);
@@ -59,13 +60,22 @@ const SOURCE: Consts = {
     floorBps: 3000,
     capBps: 8500,
   },
-  negotiation: { maxAsks: 3, minReleaseBps: 2500, minAdvance: amt(10), releasesPerJob: 1 },
+  negotiation: {
+    maxAsks: 3,
+    minReleaseBps: 2500,
+    minAdvance: amt(10),
+    releasesPerJob: 1,
+    operatorCanWithdraw: true,
+    withdraw:
+      "The operator can withdraw its own open ask (withdrawAsk) while the job is Funded or InProgress, also after the deadline. No money moves, and the withdrawn ask still counts toward the 3 asks a job allows.",
+  },
   job: {
     jobPrice: { min: amt(200), max: amt(500), hardCeiling: amt(2000) },
     deadlineDelaySeconds: { min: 3600, max: 604800 },
     reviewPeriodSeconds: 259200,
     adminTransferDelaySeconds: 172800,
     maxActiveClaims: 1,
+    claimStartGraceSeconds: 3600,
   },
 };
 
@@ -581,6 +591,7 @@ function Rail({ r }: { r: Rules }) {
             {duration(v.deadlineDelaySeconds.min)} <span className="text-faint">to</span> {duration(v.deadlineDelaySeconds.max)}
           </Leader>
           <Leader label="Review after delivery">{duration(v.reviewPeriodSeconds)}</Leader>
+          <Leader label="Start work after a claim">within {duration(v.claimStartGraceSeconds)}</Leader>
           <Leader label="Posted jobs claimed at once">
             <span className="tnum">{v.maxActiveClaims}</span> <span className="text-faint">per Agent ID</span>
           </Leader>
@@ -1003,7 +1014,7 @@ function AskingSection({ c, formula }: { c: Consts; formula?: string }) {
       <Head
         id="asking-h"
         title="Asking and releasing"
-        lead="Only the operator asks, and only the customer answers: release all, release part, or decline. Saying nothing is also an answer: the ask lapses at delivery or at the deadline."
+        lead="Only the operator asks, and only the customer answers: release all, release part, or decline. Saying nothing is also an answer: the ask lapses at delivery or at the deadline. Until the customer answers, the operator can withdraw its own ask."
       />
       <div className="mt-8 grid gap-6 lg:grid-cols-2">
         <Panel className="p-6 md:p-8">
@@ -1038,7 +1049,7 @@ function AskingSection({ c, formula }: { c: Consts; formula?: string }) {
                 ))}
               </span>
               <p className="t-small mt-1.5 text-faint">
-                {n.maxAsks}, counting replacements. Here 2 are used.
+                {n.maxAsks}, counting replacements and withdrawn asks. Here 2 are used.
               </p>
             </div>
             <div>
@@ -1104,6 +1115,96 @@ function AskingSection({ c, formula }: { c: Consts; formula?: string }) {
           </div>
           {formula ? <p className="t-small mt-auto pt-4 text-faint">JobVault: {formula}.</p> : null}
         </Panel>
+
+        <WithdrawPanel n={n} first={ask1} second={suggested} className="lg:col-span-2" />
+      </div>
+    </section>
+  );
+}
+
+/** The operator's withdraw (spec 19, A16): an open ask taken back, no money moved, a new ask after it. */
+function WithdrawPanel({ n, first, second, className }: { n: Consts["negotiation"]; first: bigint; second: bigint; className?: string }) {
+  if (!n.operatorCanWithdraw) return null;
+  const steps: { chip: string; amount: bigint; note: string; kind: "ask" | "withdrawn" }[] = [
+    { chip: "Ask #1", amount: first, note: "Open. The customer has not answered.", kind: "ask" },
+    { chip: "Ask #1 withdrawn", amount: first, note: "By the operator. No money moves.", kind: "withdrawn" },
+    { chip: "Ask #2", amount: second, note: `A new ask: 2 of the ${n.maxAsks} used.`, kind: "ask" },
+  ];
+  return (
+    <Panel className={cn("p-6 md:p-8", className)}>
+      <div className="grid gap-6 lg:grid-cols-12 lg:items-center">
+        <div className="lg:col-span-5">
+          <div className="flex items-center justify-between gap-3">
+            <h3 className="t-body font-medium text-ink">The operator can withdraw an open ask</h3>
+            <Tag>Example</Tag>
+          </div>
+          <p className="t-small mt-1 text-muted">{n.withdraw}</p>
+        </div>
+        <ol aria-label="Example: an ask, the same ask withdrawn, then a new ask" className="grid gap-2 sm:grid-cols-3 lg:col-span-7">
+          {steps.map((s, i) => (
+            <li
+              key={s.chip}
+              className={cn("relative min-w-0 rounded-ctl border p-3", s.kind === "withdrawn" ? "border-dashed border-line-strong" : "border-line bg-raised/50")}
+            >
+              {i > 0 ? <span aria-hidden className="absolute -left-2 top-1/2 hidden h-px w-2 bg-line-strong sm:block" /> : null}
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+                <span className="t-micro text-faint">{s.chip}</span>
+                {s.kind === "withdrawn" ? (
+                  <Money a={A(s.amount)} unit={null} tone="faint" className="text-[14px]" />
+                ) : (
+                  <Money a={A(s.amount)} unit={null} className="text-[14px]" />
+                )}
+              </div>
+              <p className="t-small mt-1 text-muted">{s.note}</p>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </Panel>
+  );
+}
+
+// ---------------------------------------------------------------- a claimed posted job
+
+function ClaimSection({ c }: { c: Consts }) {
+  const j = c.job;
+  return (
+    <section aria-labelledby="claims-h" id="claims" className="mt-20 scroll-mt-24 md:mt-28">
+      <Head
+        id="claims-h"
+        title="A claimed job, on one clock"
+        lead={`A posted job has one deadline, set by the customer. After a claim the operator has ${duration(j.claimStartGraceSeconds)} to start work: a claim left idle can be refunded in full by the customer.`}
+        note={<Tag>Bytecode</Tag>}
+      />
+      <div className="mt-8 grid gap-6">
+        <Panel className="p-6 md:p-8">
+          <h3 className="t-body font-medium text-ink">From claim to settlement</h3>
+          <ClaimClock grace={j.claimStartGraceSeconds} review={j.reviewPeriodSeconds} deadlines={j.deadlineDelaySeconds} className="mt-6" />
+          <div className="mt-6 grid gap-x-10 gap-y-3 border-t border-line pt-4 lg:grid-cols-2">
+            <div>
+              <Leader label="Start work after a claim">within {duration(j.claimStartGraceSeconds)}</Leader>
+              <Leader label="Idle-claim refund">the full price</Leader>
+              <Leader label="Claimed jobs at once">
+                <span className="tnum">{j.maxActiveClaims}</span> <span className="text-faint">per Agent ID</span>
+              </Leader>
+            </div>
+            <p className="t-small text-faint lg:pt-2">
+              The idle-claim refund needs all three: the job was posted and claimed, the operator never called startWork, and nothing was released. Only the customer can send it, and nothing is
+              written off. It frees the operator&apos;s claim, and it shows as a dropped claim on the operator&apos;s credit page.
+            </p>
+          </div>
+        </Panel>
+        <Panel className="p-6 md:p-8">
+          <div className="grid gap-6 lg:grid-cols-12">
+            <div className="lg:col-span-4">
+              <h3 className="t-body font-medium text-ink">If you post a job</h3>
+              <p className="t-small mt-1 text-muted">
+                The limit to know: once the operator calls startWork, the idle-claim refund is gone. The escrow then stays in the job until delivery, or until the deadline passes undelivered.
+              </p>
+            </div>
+            <PostingAdvice grace={j.claimStartGraceSeconds} review={j.reviewPeriodSeconds} className="md:grid-cols-3 lg:col-span-8" />
+          </div>
+        </Panel>
       </div>
     </section>
   );
@@ -1116,6 +1217,15 @@ type Exit = { key: keyof Rules["signers"]; name: string; customer: Who; operator
 
 const EXITS: Exit[] = [
   { key: "release", name: "Release early", customer: "any", operator: null, safe: null, money: "The amount released, from escrow to the operator", flow: "release", when: "customer" },
+  {
+    key: "withdraw",
+    name: "Withdraw an open ask",
+    customer: null,
+    operator: "any",
+    safe: null,
+    money: "None; the withdrawn ask still counts as one of the job's asks",
+    when: "operator, its own open ask",
+  },
   { key: "accept", name: "Accept the delivery", customer: "any", operator: null, safe: null, money: "What is still in escrow, to the operator", when: "customer" },
   {
     key: "finalize",
@@ -1126,7 +1236,15 @@ const EXITS: Exit[] = [
     money: "What is still in escrow, to the operator, with no credit",
     when: "operator, after the review period passes with no dispute",
   },
-  { key: "disputeRuling", name: "Rule on a dispute", customer: null, operator: null, safe: "any", money: "What is still in escrow, to the operator or to the customer", when: "Safe" },
+  {
+    key: "disputeRuling",
+    name: "Rule on a dispute",
+    customer: null,
+    operator: null,
+    safe: "any",
+    money: "What is still in escrow, to the operator or to the customer",
+    when: "Safe, never on a job where the Safe is the customer or the operator",
+  },
   {
     key: "refund",
     name: "Refund",
@@ -1135,7 +1253,7 @@ const EXITS: Exit[] = [
     safe: "wait",
     money: "What is still in escrow, to the customer; an early release is written off",
     flow: "loss",
-    when: "operator at any time; customer or Safe after the deadline if undelivered",
+    when: "operator at any time; customer or Safe after the deadline if undelivered; customer also on a claimed posted job the operator has not started, with nothing released, 1 hour after the claim",
   },
   { key: "cancel", name: "Cancel a job never funded", customer: "any", operator: "any", safe: "any", money: "None", when: "customer, operator or Safe, on a job never funded" },
   {
@@ -1254,7 +1372,7 @@ function DisputeExits({ className }: { className?: string }) {
   const ways: { who: string; does: string; to: string }[] = [
     { who: "The customer", does: "accepts after all", to: "What is still in escrow goes to the operator." },
     { who: "The operator", does: "refunds", to: "What is still in escrow goes back to the customer." },
-    { who: "The Safe", does: "rules", to: "Settle to the operator with no credit, or refund the customer." },
+    { who: "The Safe", does: "rules", to: "Settle to the operator with no credit, or refund the customer. Never on a job where the Safe is a party." },
   ];
   return (
     <Panel className={cn("p-5 md:p-6", className)}>
@@ -1303,15 +1421,17 @@ const SOURCE_POWERS: Rules["safe"]["powers"] = [
   { function: "transferAdmin / acceptAdmin", limit: "Two steps; the new admin can accept only after 2 days. Transferring to the current admin cancels." },
   {
     function: "resolveDispute",
-    limit: "Only on a disputed delivery, and only two outcomes: settle the remaining escrow to the operator with no credit, or refund it to the customer and write off any release. It cannot change amounts or payees.",
+    limit:
+      "Only on a disputed delivery, and only two outcomes: settle the remaining escrow to the operator with no credit, or refund it to the customer and write off any release. It cannot change amounts or payees, and it cannot rule on a job where the Safe is itself the customer or the operator.",
   },
   { function: "refund", limit: "Only after the deadline and only if the work was never delivered. The money goes only to the customer." },
   { function: "cancel / cancelPosted", limit: "cancel: a job that was never funded; no money moves. cancelPosted: an unclaimed posted job, only after its deadline; the money goes only to the customer." },
 ];
 const SOURCE_CANNOT = [
-  "ask for, decline or release an early payment",
+  "ask for, decline, release or withdraw an early payment",
   "change a job's amounts or payees",
   "edit any Agent ID record",
+  "rule on a dispute in a job it is itself a party to, as the customer or the operator",
   "receive tokens from JobVault, unless it is itself a party to a job",
 ];
 
@@ -1360,15 +1480,23 @@ function PowerVisual({ fn, c, live }: { fn: string; c: Consts; live: Rules | nul
     );
   if (/resolveDispute/.test(fn))
     return (
-      <div className="grid grid-cols-2 gap-2">
-        <div className="rounded-ctl border border-line px-3 py-2">
-          <p className="t-micro text-faint">Settle</p>
-          <p className="t-small mt-1 text-muted">Rest to the operator, no credit</p>
+      <div>
+        <div className="grid grid-cols-2 gap-2">
+          <div className="rounded-ctl border border-line px-3 py-2">
+            <p className="t-micro text-faint">Settle</p>
+            <p className="t-small mt-1 text-muted">Rest to the operator, no credit</p>
+          </div>
+          <div className="rounded-ctl border border-line px-3 py-2">
+            <p className="t-micro text-faint">Refund</p>
+            <p className="t-small mt-1 text-muted">Rest to the customer, release written off</p>
+          </div>
         </div>
-        <div className="rounded-ctl border border-line px-3 py-2">
-          <p className="t-micro text-faint">Refund</p>
-          <p className="t-small mt-1 text-muted">Rest to the customer, release written off</p>
-        </div>
+        {live?.safe.canRuleAsParty === true ? null : (
+          <p className="t-small mt-2 flex items-start gap-2 text-faint">
+            <X aria-hidden strokeWidth={2} className="mt-0.5 size-3.5 shrink-0" />
+            Never on a job where the Safe is the customer or the operator.
+          </p>
+        )}
       </div>
     );
   if (/^refund/.test(fn))
@@ -1465,7 +1593,7 @@ function SafeSection({ c, live }: { c: Consts; live: Rules | null }) {
 // ---------------------------------------------------------------- pause
 
 const PAUSE_STOPS = ["createJob", "fund", "postJob", "claimJob", "requestAdvance", "releaseAdvance"];
-const PAUSE_OPEN = ["declineAdvance", "startWork", "recordExpense", "submitDelivery", "acceptDelivery", "finalizeDelivery", "dispute", "resolveDispute", "refund", "cancel", "cancelPosted"];
+const PAUSE_OPEN = ["declineAdvance", "withdrawAsk", "startWork", "recordExpense", "submitDelivery", "acceptDelivery", "finalizeDelivery", "dispute", "resolveDispute", "refund", "cancel", "cancelPosted"];
 
 function PauseSection({ live }: { live: Rules | null }) {
   const paused = live?.jobVault.paused;
@@ -1504,7 +1632,7 @@ function PauseSection({ live }: { live: Rules | null }) {
             <Check aria-hidden strokeWidth={2} className="size-4 text-muted" />
             <h3 className="t-body font-medium text-ink">Always open</h3>
           </div>
-          <p className="t-small mt-1 text-muted">Declining an ask, working, delivering, settling, disputing, refunding and cancelling.</p>
+          <p className="t-small mt-1 text-muted">Declining or withdrawing an ask, working, delivering, settling, disputing, refunding and cancelling.</p>
           <div className="mt-5 flex flex-wrap gap-2">
             {PAUSE_OPEN.map((f) => (
               <Fn key={f}>{f}</Fn>
@@ -1549,6 +1677,7 @@ const INDEX: { id: string; label: string }[] = [
   { id: "record", label: "Rate and limit" },
   { id: "credit", label: "Credit" },
   { id: "asking", label: "Asking" },
+  { id: "claims", label: "Claims" },
   { id: "signers", label: "Who signs" },
   { id: "safe", label: "The Safe" },
   { id: "pause", label: "Pause" },
@@ -1632,6 +1761,7 @@ export function RulesView() {
       <RecordSection c={c} live={live} />
       <CreditSection c={c} />
       <AskingSection c={c} formula={live?.formulas.release} />
+      <ClaimSection c={c} />
       <SignersSection live={live} review={c.job.reviewPeriodSeconds} />
       <SafeSection c={c} live={live} />
       <PauseSection live={live} />

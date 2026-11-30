@@ -51,14 +51,15 @@ Set at build time; see [.env.example](.env.example).
 | `/jobs/` | Every job with its status, price and parties |
 | `/job/?id=0x…` | The timeline of one job, its brief and its settlement receipt |
 | `/credit/?address=0x…` | Rate, limit, headroom, repayments, write-offs and rate history of one Agent ID |
-| `/pool/` | Caps, outstanding advances, lifetime losses, eligible customers, the Safe, every admin power and the dispute policy |
+| `/rules/` | What JobVault enforces: the cap on one job, rate and limit, credit, asking and withdrawing, claims, who signs each exit, the Safe's powers and what a pause stops |
+| `/pool/` | Moved: redirects to `/rules/` (a server redirect in vercel.json, and a client redirect page for other hosts) |
 | `/proof/` | Who has used it: every Agent ID holder that has sent a transaction to the contracts since the hackathon opened, team wallets flagged |
 | `/verify/` | Check it yourself: each claim, its live value from the chain where there is one, and where to check it by hand |
 | `/join/` | The onboarding guide for holders |
 | `/privacy/`, `/terms/` | What the site reads and keeps, and the terms |
 
 `/job/0x…` and `/credit/0x…` also work where the host applies the rewrites in
-[vercel.json](vercel.json); `scripts/serve-out.mjs` applies the same two.
+[vercel.json](vercel.json); `scripts/serve-out.mjs` applies the same two, and the same `/pool` redirect.
 
 ## Hosting
 

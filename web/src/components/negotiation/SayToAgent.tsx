@@ -1,7 +1,7 @@
 "use client";
 
 import { Fragment, type ReactNode } from "react";
-import { short, type JobDetail, type Rules } from "@/lib/api";
+import { amountFromWei, short, type JobDetail, type Rules } from "@/lib/api";
 import { Copy } from "@/components/ds";
 import { cn } from "@/lib/utils";
 import { ASKING, isZero, shareOf, shown, weiOf } from "./amounts";
@@ -54,14 +54,20 @@ export function sayLines(job: JobDetail, now: number): Say[] {
     return out;
   }
   if (ASKING.has(job.status)) {
+    // the operator can take back its own open ask, also past the deadline (spec 19, A16)
+    const withdraw: Say | null = n.canWithdraw && n.openAskNo ? { role: "Operator", text: `Withdraw ask #${n.openAskNo} on ${j}` } : null;
     if (late) {
       out.push({ role: "Customer", text: `Refund ${j}` });
+      if (withdraw) out.push(withdraw);
       return out;
     }
+    // a claimed posted job the operator has not started an hour after the claim (spec 19, A15)
+    if (n.idleClaimRefund?.possibleNow) out.push({ role: "Customer", text: `Refund the idle claim on ${j}` });
     if (r?.askBlocker === 0 && isZero(n.openAsk)) {
       out.push({ role: "Anyone", text: `What could be released early on ${j}` });
       out.push({ role: "Operator", text: `Ask for part of the price early on ${j}` });
     }
+    if (withdraw) out.push(withdraw);
     if (job.status === "Funded") out.push({ role: "Operator", text: `Start work on ${j}` });
     else out.push({ role: "Operator", text: `Deliver ${j}` });
     return out;
@@ -92,12 +98,28 @@ export function SayBox({ lines, jobId }: { lines: Say[]; jobId: string }) {
 
 /* ------------------------------------------------------------------ the customer's choices on an open ask */
 
-function Tile({ title, children, off, reason }: { title: string; children: ReactNode; off?: boolean; reason?: string | null }) {
+// Each tile is as tall as what it says: the row never stretches a short tile to the tallest one.
+function Tile({ title, children, off, reason, className }: { title: string; children?: ReactNode; off?: boolean; reason?: string | null; className?: string }) {
   return (
-    <li className={cn("flex min-w-0 flex-col rounded-card border p-4", off ? "border-dashed border-line-strong" : "border-line bg-raised")}>
+    <li className={cn("flex min-w-0 flex-col rounded-card border p-4", off ? "border-dashed border-line-strong" : "border-line bg-raised", className)}>
       <p className={cn("text-[15px] font-medium leading-6", off ? "text-faint" : "text-ink")}>{title}</p>
-      {off && reason ? <p className="t-small mt-1 text-faint">{reason}</p> : <div className="mt-1 flex flex-1 flex-col">{children}</div>}
+      {off && reason ? <p className="t-small mt-1 text-faint">{reason}</p> : <div className="mt-1 flex flex-col">{children}</div>}
     </li>
+  );
+}
+
+/** What releasing the whole ask does to the price: the ask leaves escrow, the rest stays. */
+function AfterBar({ part, rest, op }: { part: number; rest: string; op: string }) {
+  return (
+    <div className="mt-3">
+      <span aria-hidden className="flex h-2 gap-0.5 overflow-hidden rounded-full">
+        <span className="h-full bg-accent" style={{ width: `${Math.max(2, part * 100)}%` }} />
+        <span className="h-full flex-1 bg-bg ring-1 ring-inset ring-line" />
+      </span>
+      <p className="t-small mt-1.5 text-faint">
+        then {rest} stays in escrow until the job ends; the release goes to {op} at once
+      </p>
+    </div>
   );
 }
 
@@ -123,36 +145,45 @@ export function Choices({ job, rules, op, cust }: { job: JobDetail; rules: Rules
   const all = canRelease && r ? weiOf(r.maxRelease) === weiOf(ask) : false;
   const part = canRelease && r ? weiOf(r.minRelease) < weiOf(r.maxRelease) : false;
   const minSuggest = rules?.negotiation.minAdvance ?? null;
+  const rest = amountFromWei(weiOf(n.inEscrow) - weiOf(ask));
   return (
     <div className="mt-5">
-      <ul className="grid gap-3 md:grid-cols-3">
-        <Tile title="Release all" off={!all} reason={canRelease ? `The cap now is below the ask: at most ${shown(r?.maxRelease)} can be released.` : blocked}>
-          <p className="tnum text-[22px] leading-8 text-ink">{shown(ask)}</p>
-          <p className="t-small text-muted">from escrow to {op}, now</p>
-          <ul className="mt-auto pt-3">
-            <SayLine s={{ role: "Customer says", text: `Answer the ask on ${j}: release all of ask #${no}` }} jobId={job.jobId} ground="bg-surface" />
-          </ul>
-        </Tile>
-        <Tile title="Release part" off={!part} reason={canRelease ? "Only one amount can be released on this ask." : blocked}>
-          {r ? (
-            <>
-              <p className="tnum text-[22px] leading-8 text-ink">
-                {shown(r.minRelease)} <span className="text-[15px] text-faint">to</span> {shown(r.maxRelease)}
-              </p>
-              <p className="t-small text-muted">any amount in this range; the rest stays in escrow</p>
-              <RangeBar min={shareOf(r.minRelease, ask)} max={shareOf(r.maxRelease, ask)} ask={1} />
-            </>
-          ) : null}
-          <ul className="mt-auto pt-3">
-            <SayLine s={{ role: "Customer says", text: `Answer the ask on ${j}: release <amount> of ask #${no}` }} jobId={job.jobId} ground="bg-surface" />
-          </ul>
-        </Tile>
+      <ul className="grid gap-3 md:grid-cols-3 md:items-start">
+        {canRelease ? (
+          <>
+            <Tile title="Release all" off={!all} reason={`The cap now is below the ask: at most ${shown(r?.maxRelease)} can be released.`}>
+              <p className="tnum text-[22px] leading-8 text-ink">{shown(ask)}</p>
+              <p className="t-small text-muted">from escrow to {op}, now</p>
+              <AfterBar part={shareOf(ask, job.price)} rest={shown(rest)} op={op} />
+              <ul className="pt-3">
+                <SayLine s={{ role: "Customer says", text: `Answer the ask on ${j}: release all of ask #${no}` }} jobId={job.jobId} ground="bg-surface" />
+              </ul>
+            </Tile>
+            <Tile title="Release part" off={!part} reason="Only one amount can be released on this ask.">
+              {r ? (
+                <>
+                  <p className="tnum text-[22px] leading-8 text-ink">
+                    {shown(r.minRelease)} <span className="text-[15px] text-faint">to</span> {shown(r.maxRelease)}
+                  </p>
+                  <p className="t-small text-muted">any amount in this range; the rest stays in escrow</p>
+                  <RangeBar min={shareOf(r.minRelease, ask)} max={shareOf(r.maxRelease, ask)} ask={1} />
+                </>
+              ) : null}
+              <ul className="pt-4">
+                <SayLine s={{ role: "Customer says", text: `Answer the ask on ${j}: release <amount> of ask #${no}` }} jobId={job.jobId} ground="bg-surface" />
+              </ul>
+            </Tile>
+          </>
+        ) : (
+          // nothing can be released (past the deadline, paused, the cap fell): one closed tile, as tall as its reason
+          <Tile title="Release all or part" off reason={blocked} className="md:col-span-2" />
+        )}
         <Tile title="Decline">
           <p className="tnum text-[22px] leading-8 text-muted">0.00</p>
           <p className="t-small text-muted">
             nothing moves. {cust} can suggest a lower amount{minSuggest ? `, at least ${shown(minSuggest)}` : ""}; a suggestion binds nobody.
           </p>
-          <ul className="mt-auto space-y-2 pt-3">
+          <ul className="space-y-2 pt-3">
             <SayLine s={{ role: "Customer says", text: `Answer the ask on ${j}: decline ask #${no}` }} jobId={job.jobId} ground="bg-surface" />
             <SayLine s={{ role: "Or", text: `Answer the ask on ${j}: decline ask #${no} and suggest <amount>` }} jobId={job.jobId} ground="bg-surface" />
           </ul>

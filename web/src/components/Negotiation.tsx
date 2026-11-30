@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import { TriangleAlert } from "lucide-react";
-import { when, type DeclineMove, type JobDetail, type Rules } from "@/lib/api";
+import { when, type DeclineMove, type JobDetail, type Rules, type WithdrawMove } from "@/lib/api";
 import { advanceStatusState, limitedByTag, releaseNearDeadline } from "@/lib/negotiation";
 import { Chip, Panel } from "@/components/ds";
 import { ASKING, capWorkOf, isZero, lastAskOf, movesOf, nameOf, releaseOf, shown, type CapWork } from "./negotiation/amounts";
@@ -41,7 +41,7 @@ function standing(job: JobDetail, rules: Rules | null, now: number, op: string, 
       text = (
         <>
           <B>{op}</B> asked <B>{cust}</B> to release <B>{shown(n.openAsk)}</B> of the {shown(job.price)} early, ask #{n.openAskNo} of {n.maxAsks}. {cust} decides: release all, release part, or
-          decline. Nothing moves until {cust} answers.
+          decline. Nothing moves until {cust} answers.{n.canWithdraw ? ` Until then ${op} can withdraw the ask; it still counts as one of the ${n.maxAsks}.` : ""}
         </>
       );
       if (releaseNearDeadline(job.deadline, now)) {
@@ -74,6 +74,24 @@ function standing(job: JobDetail, rules: Rules | null, now: number, op: string, 
             </>
           ) : null}
           . Nothing was released.{again}
+        </>
+      );
+      break;
+    }
+    case "Withdrawn": {
+      const w = [...movesOf(job)].reverse().find((m): m is WithdrawMove => m.kind === "withdraw");
+      const again =
+        live && r?.askBlocker === 0 ? (
+          <>
+            {" "}
+            {op} can ask again: {asksWord(left)} left, since the withdrawn ask still counts.
+          </>
+        ) : r?.askBlockedBecause ? (
+          <> {r.askBlockedBecause}</>
+        ) : null;
+      text = (
+        <>
+          <B>{op}</B> withdrew ask #{w?.askNo ?? n.asks} for <B>{shown(w?.asked)}</B> before <B>{cust}</B> answered it. Nothing was released and no money moved.{again}
         </>
       );
       break;
@@ -119,7 +137,7 @@ function standing(job: JobDetail, rules: Rules | null, now: number, op: string, 
       text = (
         <>
           Ask #{n.openAskNo ?? n.asks} for <B>{shown(n.openAsk)}</B> is still open, but nothing can be released on it: {job.status === "Delivered" ? "the work was delivered" : "the deadline passed"}.
-          {live ? ` ${cust} can still decline it.` : ""}
+          {live ? (n.canWithdraw ? ` ${cust} can still decline it, and ${op} can withdraw it.` : ` ${cust} can still decline it.`) : ""}
         </>
       );
       break;
@@ -128,7 +146,13 @@ function standing(job: JobDetail, rules: Rules | null, now: number, op: string, 
       text = (
         <>
           The job ended after {asksWord(n.asks)}, and nothing was released early.
-          {last?.outcome === "declined" ? ` ${cust} declined the last one.` : last?.outcome === "lapsed" ? " The last one lapsed unanswered." : ""}
+          {last?.outcome === "declined"
+            ? ` ${cust} declined the last one.`
+            : last?.outcome === "withdrawn"
+              ? ` ${op} withdrew the last one.`
+              : last?.outcome === "lapsed"
+                ? " The last one lapsed unanswered."
+                : ""}
         </>
       );
       break;
@@ -219,7 +243,7 @@ export function Negotiation({ job, rules, now, reviewOver }: { job: JobDetail; r
             <div className="mt-9">
               <Thread job={job} op={op} cust={cust} />
             </div>
-            <div className="mt-9 grid gap-4 lg:grid-cols-[1.2fr_1fr]">
+            <div className="mt-9 grid gap-4 lg:grid-cols-[1.2fr_1fr] lg:items-start">
               <TwoStepReceipt job={job} rules={rules} op={op} cust={cust} now={now} />
               <SayBox lines={sayLines(job, now)} jobId={job.jobId} />
             </div>

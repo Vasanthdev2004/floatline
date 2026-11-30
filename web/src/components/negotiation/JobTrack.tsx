@@ -2,6 +2,7 @@
 
 import type { CSSProperties } from "react";
 import { whenParts, type JobDetail } from "@/lib/api";
+import { REFUND_REASON } from "@/lib/negotiation";
 import { cn } from "@/lib/utils";
 import { ASKING, shown, weiOf } from "./amounts";
 
@@ -41,6 +42,7 @@ function stamp(iso?: string | null): string {
 const ASK_NOTE: Record<string, string> = {
   Asked: "open",
   Declined: "declined",
+  Withdrawn: "withdrawn",
   Lapsed: "lapsed",
   NoRelease: "no release",
 };
@@ -97,9 +99,11 @@ function nodesOf(job: JobDetail, now: number, reviewOver: boolean): TrackNode[] 
         at("settled", "Settled", e.at, "won", { note: [stamp(e.at), how].join(" · ") });
         break;
       }
-      case "JobRefunded":
-        at("refunded", "Refunded", e.at, "end");
+      case "JobRefunded": {
+        const why = job.refund?.reason ? REFUND_REASON[job.refund.reason].label.toLowerCase() : "";
+        at("refunded", "Refunded", e.at, "end", { note: [stamp(e.at), why].filter(Boolean).join(" · ") });
         break;
+      }
       case "AdvanceWrittenOff":
         at("writtenoff", "Written off", e.at, "lost");
         break;

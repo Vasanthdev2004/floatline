@@ -2,7 +2,7 @@
 
 import type { CSSProperties, ReactNode } from "react";
 import { amountFromWei, type Amount, type JobDetail } from "@/lib/api";
-import { limitedByTag } from "@/lib/negotiation";
+import { limitedByTag, refundTag } from "@/lib/negotiation";
 import { Money } from "@/components/ds";
 import { cn } from "@/lib/utils";
 import { capWhen, isZero, shareOf, shown, weiOf, type CapWork } from "./amounts";
@@ -62,6 +62,11 @@ export function EscrowBar({ job, cap, op, cust, now }: { job: JobDetail; cap: Ca
   const summary: string[] = [];
   if (!isZero(released)) summary.push(`Released early ${shown(released)}`);
   if (ask) summary.push(`asked ${shown(ask)}`);
+  // a withdrawn ask moved nothing: the bar is the same as before it, so say it here
+  if (n.status === "Withdrawn") {
+    const w = [...n.thread].reverse().find((e) => e.type === "move" && e.kind === "withdraw");
+    summary.push(w && w.type === "move" ? `ask #${w.askNo} withdrawn, nothing moved` : "ask withdrawn, nothing moved");
+  }
   if (job.status === "Accepted") summary.push(`at settlement ${shown(rest)}`);
   else if (job.status === "Refunded") summary.push(`refunded ${shown(rest)}`);
   else if (!unfunded) summary.push(`still in escrow ${shown(n.inEscrow)}`);
@@ -91,7 +96,7 @@ export function EscrowBar({ job, cap, op, cust, now }: { job: JobDetail; cap: Ca
       <div
         role="img"
         aria-label={aria}
-        className={cn("relative mb-2.5 flex h-[46px] rounded-ctl border", cap ? "mt-9" : "mt-5", unfunded ? "border-dashed border-line-strong bg-transparent" : "border-line bg-raised")}
+        className={cn("relative mb-2.5 flex h-[46px] rounded-ctl border", cap ? "mt-5 sm:mt-9" : "mt-5", unfunded ? "border-dashed border-line-strong bg-transparent" : "border-line bg-raised")}
       >
         {[...parts, restPart].map((p, i, all) => {
           const share = shareOf(p.amount, price);
@@ -119,8 +124,9 @@ export function EscrowBar({ job, cap, op, cust, now }: { job: JobDetail; cap: Ca
           );
         })}
         {cap && capShare !== null ? (
-          <div aria-hidden className="absolute -bottom-2 -top-[26px] w-0 border-l-[1.5px] border-dashed border-ink" style={{ left: `${capShare * 100}%` }}>
-            <span className={cn("t-mono absolute top-0 whitespace-nowrap bg-surface text-[11.5px] font-medium leading-4 text-ink", flip ? "right-1.5 pl-1" : capShare > 0.35 ? "left-1.5 pr-1 max-sm:left-auto max-sm:right-1.5 max-sm:pl-1 max-sm:pr-0" : "left-1.5 pr-1")}>{capLabel}</span>
+          // on phones the label sits in the key below, where it cannot run past the panel's edge
+          <div aria-hidden className="absolute -bottom-2 -top-2 w-0 border-l-[1.5px] border-dashed border-ink sm:-top-[26px]" style={{ left: `${capShare * 100}%` }}>
+            <span className={cn("t-mono absolute top-0 whitespace-nowrap bg-surface text-[11.5px] font-medium leading-4 text-ink max-sm:hidden", flip ? "right-1.5 pl-1" : "left-1.5 pr-1")}>{capLabel}</span>
           </div>
         ) : null}
       </div>
@@ -143,8 +149,9 @@ export function EscrowBar({ job, cap, op, cust, now }: { job: JobDetail; cap: Ca
           {restText}
         </li>
         {cap ? (
-          <li className="flex items-center gap-1.5">
+          <li className="flex flex-wrap items-center gap-x-1.5">
             <i aria-hidden className="inline-block h-2.5 w-0 border-l-[1.5px] border-dashed border-ink" />
+            <span className="t-mono whitespace-nowrap text-[12px] text-ink sm:hidden">{capLabel}</span>
             {cap.when === "now"
               ? "the most the record allows now"
               : cap.when === "if-funded"
@@ -223,14 +230,16 @@ function EndsLine({ job, op, cust, late }: { job: JobDetail; op: string; cust: s
     );
   } else if (job.status === "Refunded") {
     const back = job.refund?.customerAmount ?? null;
+    const why = refundTag(job.refund?.reason);
+    const head = why ? `Refunded ${why}.` : "Refunded.";
     body = hasRelease ? (
       <>
-        Refunded. <B>{cust}</B> got back <B>{shown(back)}</B>, what was still in escrow. The <B>{shown(released)}</B> released early stayed with {op} and is written off against its Agent ID.
+        {head} <B>{cust}</B> got back <B>{shown(back)}</B>, what was still in escrow. The <B>{shown(released)}</B> released early stayed with {op} and is written off against its Agent ID.
         Nobody reimbursed {cust}.
       </>
     ) : (
       <>
-        Refunded. <B>{cust}</B> got the full <B>{shown(back ?? job.price)}</B> back.
+        {head} <B>{cust}</B> got the full <B>{shown(back ?? job.price)}</B> back.
       </>
     );
   }

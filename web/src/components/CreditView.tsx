@@ -726,6 +726,61 @@ function EarlyReleases({ c, rules, who }: { c: Held; rules: PerId | null; who: s
   );
 }
 
+/**
+ * Posted jobs this ID claimed and left idle: the customer took the full price back because it had not
+ * started work an hour after claiming, with nothing released (spec 19, A15). One square per posted job
+ * it claimed, the dropped ones marked. Counted from the event index; no contract keeps it.
+ */
+function DroppedClaims({ c, who }: { c: Held; who: string }) {
+  const n = c.droppedClaims ?? 0;
+  const claimed = c.jobsAsOperator.filter((j) => j.posted);
+  const dropped = new Set(claimed.filter((j) => j.status === "Refunded" && j.refund?.reason === "idleClaim").map((j) => j.jobId));
+  // the API's count is the one shown; the squares follow the jobs listed here
+  const squares = claimed.length >= n ? claimed.map((j) => dropped.has(j.jobId)) : Array.from({ length: n }, () => true);
+  return (
+    <section aria-labelledby="dropped-h" className="grid gap-4 border-t border-line px-6 py-5 md:grid-cols-12 md:gap-6 md:px-8">
+      <div className="md:col-span-5">
+        <h3 id="dropped-h" className="text-[13px] leading-5 text-muted">
+          Dropped claims
+        </h3>
+        <p className="mt-1.5 flex items-baseline gap-2">
+          <Count n={n} size="md" />
+          <span className="t-small text-faint">
+            of {squares.length} posted {plural(squares.length, "job", "jobs")} claimed
+          </span>
+        </p>
+      </div>
+      <div className="md:col-span-7">
+        {squares.length ? (
+          <>
+            <span role="img" aria-label={`${n} of the ${squares.length} posted jobs ${who} claimed were refunded as idle claims.`} className="flex flex-wrap gap-1.5">
+              {squares.map((d, i) => (
+                <span key={i} className={cn("h-2 w-5 rounded-[2px]", d ? "bg-muted" : "border border-line-strong")} />
+              ))}
+            </span>
+            <ul aria-hidden className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[12px] leading-4 text-muted">
+              <li className="flex items-center gap-2">
+                <LegendKey className="bg-muted" />
+                dropped, refunded as idle
+              </li>
+              <li className="flex items-center gap-2">
+                <LegendKey className="border border-line-strong" />
+                not dropped
+              </li>
+            </ul>
+          </>
+        ) : null}
+        <p className={cn("text-[12px] leading-4 text-faint", squares.length ? "mt-3" : "")}>
+          {n
+            ? `${n === 1 ? "A posted job" : `${n} posted jobs`} ${who} claimed and had not started an hour later, so the customer took the full price back.`
+            : `No posted job ${who} claimed has been taken back as idle.`}{" "}
+          Nothing is written off and the rate does not change. Counted from the event index.
+        </p>
+      </div>
+    </section>
+  );
+}
+
 /** What this Agent ID did as a customer: releases it granted, credits it gave (of at most 3), write-offs on its side. */
 function AsCustomer({ c, rules, who }: { c: Held; rules: PerId | null; who: string }) {
   const k = c.asCustomer;
@@ -934,6 +989,8 @@ function Report({ c, rules }: { c: Held; rules: PerId | null }) {
           </div>
 
           <QuoteBox c={c} />
+
+          <DroppedClaims c={c} who={who} />
 
           <dl className="mt-auto grid grid-cols-2 divide-x divide-line border-t border-line sm:grid-cols-4 max-sm:[&>div:nth-child(n+3)]:border-t max-sm:[&>div:nth-child(n+3)]:border-line max-sm:[&>div:nth-child(3)]:border-l-0">
             <Tally n={credited} sub={`from ${c.creditedFromCustomers} ${plural(c.creditedFromCustomers, "customer", "customers")}`}>

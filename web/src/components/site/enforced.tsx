@@ -490,7 +490,7 @@ function Split({ w, x0, x1, price, early, late, p, n, side }: { w: number; x0: n
 
 // What a pause stops (each reverts with EnforcedPause) and what it never touches.
 const WAYS_IN = ["createJob(…)", "fund(…) · postJob(…)", "claimJob(…)", "requestAdvance(…)", "releaseAdvance(…)"];
-const WAYS_OUT = ["acceptDelivery(…)", "finalizeDelivery(…)", "refund(…)", "declineAdvance(…)", "cancel(…) · cancelPosted(…)"];
+const WAYS_OUT = ["acceptDelivery(…)", "finalizeDelivery(…)", "refund(…)", "declineAdvance(…) · withdrawAsk(…)", "cancel(…) · cancelPosted(…)"];
 
 function Lane({ fn, blocked }: { fn: string; blocked: boolean }) {
   return (
@@ -619,7 +619,7 @@ export function Enforced() {
           n="1.4"
           link={vault}
           title="A pause never blocks an exit"
-          body="A pause stops new jobs, funding, claims, asks and releases, nothing else. Declining, settling, refunding and cancelling keep working."
+          body="A pause stops new jobs, funding, claims, asks and releases, nothing else. Declining or withdrawing an ask, settling, refunding and cancelling keep working."
         >
           <PauseFigure />
         </Fig>

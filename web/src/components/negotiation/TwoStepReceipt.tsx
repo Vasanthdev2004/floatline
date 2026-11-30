@@ -3,6 +3,7 @@
 import { useEffect, type ReactNode } from "react";
 import { amountFromWei, short, when, type Amount, type JobDetail, type ReceiptStep, type Rules } from "@/lib/api";
 import { Chip, Hash } from "@/components/ds";
+import { refundTag } from "@/lib/negotiation";
 import { cn } from "@/lib/utils";
 import { isZero, shown, weiOf } from "./amounts";
 
@@ -18,8 +19,12 @@ function label(to: string | null, op: string, cust: string, addr: string): strin
   return to || short(addr);
 }
 
-function stepTitle(s: ReceiptStep): string {
-  return s.kind === "release" ? "Release" : s.kind === "settlement" ? "Settlement" : "Refund";
+/** "Release", "Settlement", or "Refund for an idle claim": a refund carries its reason in words. */
+function stepTitle(s: ReceiptStep, job: JobDetail): string {
+  if (s.kind === "release") return "Release";
+  if (s.kind === "settlement") return "Settlement";
+  const why = refundTag(job.refund?.reason);
+  return why ? `Refund ${why}` : "Refund";
 }
 
 export function TwoStepReceipt({ job, rules, op, cust, now }: { job: JobDetail; rules: Rules | null; op: string; cust: string; now: number }) {
@@ -39,7 +44,7 @@ export function TwoStepReceipt({ job, rules, op, cust, now }: { job: JobDetail; 
         rows.push({
           key: `${s.tx}:${t.logIndex}`,
           n: i + 1,
-          title: j === 0 ? `${stepTitle(s)}, ${when(s.at)}` : null,
+          title: j === 0 ? `${stepTitle(s, job)}, ${when(s.at)}` : null,
           amount: t.amount,
           to: `${t.fromLabel || short(t.from)} → ${label(t.toLabel, op, cust, t.to)}`,
           tx: j === 0 ? s.tx : null,
@@ -94,7 +99,9 @@ export function TwoStepReceipt({ job, rules, op, cust, now }: { job: JobDetail; 
       amount: rest,
       to: `JobVault → ${who}`,
       pending: true,
-      note: (
+      note: n.idleClaimRefund?.possibleNow ? (
+        <>or a refund of the same {shown(rest)} to {cust}, possible now: the claim has sat idle for an hour</>
+      ) : (
         <>
           or a refund of the same {shown(rest)} to {cust}
           {!isZero(released) ? <>, with the {shown(released)} written off</> : null}

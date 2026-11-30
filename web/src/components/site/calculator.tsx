@@ -179,11 +179,15 @@ function Slider({
         style={{ "--track": track } as CSSProperties}
       />
       <div aria-hidden className="relative -mt-2 h-5">
-        {ticks.map((t) => (
-          <span key={t} className="t-mono absolute top-0 -translate-x-1/2 text-[12px] text-faint" style={{ left: at(t, min, max) }}>
-            {tickLabel(t)}
-          </span>
-        ))}
+        {ticks.map((t) => {
+          // the end labels sit flush with the track's ends, so they never reach past the content edge
+          const style: CSSProperties = t <= min ? { left: 0 } : t >= max ? { right: 0 } : { left: at(t, min, max) };
+          return (
+            <span key={t} className={cn("t-mono absolute top-0 text-[12px] text-faint", t > min && t < max && "-translate-x-1/2")} style={style}>
+              {tickLabel(t)}
+            </span>
+          );
+        })}
       </div>
     </div>
   );
