@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 // figure of the rule itself instead of an icon: the check a wallet without an Agent ID cannot pass,
 // the ceilings as bars a cap can fill but never cross, a real settlement split in the order the chain
 // recorded it, and the switch that stops the ways in while every way out stays open. The drawings
-// run once when they scroll into view and again when pointed at; nothing loops.
+// run once, the first time they scroll into view, and then rest: pointing at a figure never restarts it.
 
 /** "Agent ID" with a no-break space, so the name never splits across two lines. */
 const AGENT_ID = "Agent ID";
@@ -25,8 +25,8 @@ const HIT = "before:absolute before:content-[''] md:before:hidden";
 
 const MICRO = "fill-faint font-mono text-[10px] font-medium uppercase tracking-[0.08em]";
 
-/** Counts up once when the element first scrolls into view, and again on each `replay()`. */
-function useReplay<T extends HTMLElement>() {
+/** Counts up once, when the element first scrolls into view. */
+function useRunOnce<T extends HTMLElement>() {
   const ref = useRef<T>(null);
   const [n, setN] = useState(0);
   useEffect(() => {
@@ -44,7 +44,7 @@ function useReplay<T extends HTMLElement>() {
     io.observe(el);
     return () => io.disconnect();
   }, []);
-  return { ref, n, replay: () => setN((v) => v + 1) };
+  return { ref, n };
 }
 
 // ---------------------------------------------------------------- one cell
@@ -65,7 +65,6 @@ function Fig({
   title,
   body,
   className,
-  onReplay,
   children,
 }: {
   n: string;
@@ -74,12 +73,11 @@ function Fig({
   title: string;
   body: ReactNode;
   className?: string;
-  onReplay?: () => void;
   children: ReactNode;
 }) {
   const id = `fig-${n.replace(".", "-")}`;
   return (
-    <article aria-labelledby={id} onPointerEnter={onReplay} className={cn("flex min-w-0 flex-col p-6 md:p-8", className)}>
+    <article aria-labelledby={id} className={cn("flex min-w-0 flex-col p-6 md:p-8", className)}>
       <div className="flex min-h-7 items-center justify-between gap-4">
         <Micro>
           FIG {n} · {contract}
@@ -550,7 +548,7 @@ export function Enforced() {
   const pool = read.state === "ok" ? read.pool : null;
   const vault = { href: explorer ? pool?.jobVault.url : null, label: "JobVault on BscScan" };
   const floatPool = { href: explorer ? pool?.floatPool.url : null, label: "FloatPool on BscScan" };
-  const { ref, n, replay } = useReplay<HTMLDivElement>();
+  const { ref, n } = useRunOnce<HTMLDivElement>();
 
   return (
     <Section id="enforced" label="enforced-title">
@@ -568,7 +566,6 @@ export function Enforced() {
           title={`No ${AGENT_ID}, no job, no advance`}
           body={`A wallet without an ${AGENT_ID} cannot create a job, fund one or draw an advance. The two parties must hold different ${AGENT_ID}s.`}
           className="border-b border-line lg:border-r"
-          onReplay={replay}
         >
           <GateFigure n={n} />
         </Fig>
@@ -579,7 +576,6 @@ export function Enforced() {
           title="Ceilings fixed in the bytecode"
           body="Constants, so no transaction can raise them. Exposure is what is out plus every write-off, so losses use it up for good."
           className="border-b border-line"
-          onReplay={replay}
         >
           <CeilingsFigure read={read} n={n} />
         </Fig>
@@ -590,7 +586,6 @@ export function Enforced() {
           title="The pool is repaid first"
           body="On settlement the advance and its 2% fee go to FloatPool, then the operator gets the rest, in the same transaction."
           className="border-b border-line lg:border-b-0 lg:border-r"
-          onReplay={replay}
         >
           <WaterfallFigure n={n} />
         </Fig>

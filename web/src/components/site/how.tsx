@@ -454,10 +454,9 @@ export function HowItWorks() {
     setPicked((p) => (p === i ? null : i));
     play(i);
   };
-  const hoverStep = (i: number) => (on: boolean) => {
-    setHover(on ? i : null);
-    if (on) play(i);
-  };
+  // Pointing at a step only lights it; a pulse runs again only on a click, so moving the pointer
+  // across the list never restarts the drawing.
+  const hoverStep = (i: number) => (on: boolean) => setHover(on ? i : null);
 
   return (
     <Section id="how" label="how-title">
