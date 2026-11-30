@@ -75,6 +75,15 @@ const VAULT_ABI = parseAbi([
   'function MIN_RELEASE_BPS() view returns (uint16)',
   'function MAX_CREDITS_GRANTED() view returns (uint32)',
   'function PAIR_CREDIT_CAP() view returns (uint32)',
+  // the rate curve and the limit, so effects of a credit or a penalty are computed, never assumed
+  'function BASE_BPS() view returns (uint16)',
+  'function GROWTH_BPS() view returns (uint16)',
+  'function PENALTY_BPS() view returns (uint16)',
+  'function FLOOR_BPS() view returns (uint16)',
+  'function CAP_BPS() view returns (uint16)',
+  'function STARTER_LIMIT() view returns (uint256)',
+  'function LIMIT_STEP() view returns (uint256)',
+  'function MAX_ID_LIMIT() view returns (uint256)',
   'function createJob(bytes32 jobSalt, address customer, address operator, uint256 customerPayment, uint256 maxOperatingBudget, bytes32 termsHash, uint64 deadline) returns (bytes32 jobId)',
   'function fund(bytes32 jobId)',
   'function startWork(bytes32 jobId)',
@@ -496,6 +505,18 @@ function allowanceView(cfg, current, needed) {
   return { spender: contractAddress(cfg, 'jobVault'), current: money(current), needed: money(needed), state };
 }
 
+/// A1 in words, for fund and postJob alike: JobVault takes a job's price only when its allowance
+/// from the wallet is exactly that price; any other allowance makes the call revert and nothing
+/// moves. `approveHow` names the approval step for this job.
+function allowanceTooHighText(current, price, from, call, approveHow) {
+  const step = call === 'postJob' ? 'post' : 'fund';
+  return (
+    `JobVault may spend ${money(current).usdt} USDT from this wallet, more than this job's price (${money(price).usdt}). ` +
+    `JobVault takes a job's price only when its allowance is exactly the price: with this allowance ${call} reverts AllowanceNotExact and nothing moves (no escrow, no job change). ` +
+    `Set the allowance to exactly the price first: set it back to 0 (${CLI_PREFIX} calldata revoke --from ${from}), then approve exactly the price (${approveHow}), then ${step}.`
+  );
+}
+
 /// The options that rebuild one posted job: approve --post and postJob both take them, so the
 /// approval and the post always come from the same draft (and, with --salt, the same job ID).
 function postFlags({ price, budget, termsFile, termsHash, deadlineHours, salt, from }) {
@@ -631,16 +652,85 @@ async function rulesOf(cfg) {
   const c = client(cfg);
   const vault = contractAddress(cfg, 'jobVault');
   const r = (functionName) => c.readContract({ address: vault, abi: VAULT_ABI, functionName });
-  const [minAdvance, creditLine, maxAsks, minReleaseBps, maxCreditsGranted, pairCreditCap] = await Promise.all([
+  const [minAdvance, creditLine, maxAsks, minReleaseBps, maxCreditsGranted, pairCreditCap, base, growth, penalty, floor, cap, starter, step, maxLimit] = await Promise.all([
     r('MIN_ADVANCE'),
     r('MIN_CREDIT_PRINCIPAL'),
     r('MAX_ASKS'),
     r('MIN_RELEASE_BPS'),
     r('MAX_CREDITS_GRANTED'),
     r('PAIR_CREDIT_CAP'),
+    r('BASE_BPS'),
+    r('GROWTH_BPS'),
+    r('PENALTY_BPS'),
+    r('FLOOR_BPS'),
+    r('CAP_BPS'),
+    r('STARTER_LIMIT'),
+    r('LIMIT_STEP'),
+    r('MAX_ID_LIMIT'),
   ]);
-  _rules = { minAdvance, creditLine, maxAsks: Number(maxAsks), minReleaseBps: BigInt(minReleaseBps), maxCreditsGranted: Number(maxCreditsGranted), pairCreditCap: Number(pairCreditCap) };
+  _rules = {
+    minAdvance,
+    creditLine,
+    maxAsks: Number(maxAsks),
+    minReleaseBps: BigInt(minReleaseBps),
+    maxCreditsGranted: Number(maxCreditsGranted),
+    pairCreditCap: Number(pairCreditCap),
+    rate: { base: Number(base), growth: Number(growth), penalty: Number(penalty), floor: Number(floor), cap: Number(cap) },
+    limit: { starter, step, max: maxLimit },
+  };
   return _rules;
+}
+
+/// JobVault.advanceRate for a given history (A4): growth is capped at CAP_BPS before the
+/// penalties come off, and the result never goes below FLOOR_BPS.
+function rateOf(rules, credited, penalties) {
+  const r = rules.rate;
+  const grown = Math.min(r.cap, r.base + r.growth * credited);
+  const off = r.penalty * penalties;
+  return Math.max(r.floor, off >= grown ? 0 : grown - off);
+}
+
+/// JobVault.idLimit for a given number of credits: it grows per credit up to MAX_ID_LIMIT.
+function limitOf(rules, credited) {
+  const l = rules.limit.starter + rules.limit.step * BigInt(credited);
+  return l > rules.limit.max ? rules.limit.max : l;
+}
+
+/// What one more credited settlement, and one more penalty, would do to an Agent ID's rate and
+/// limit, computed from its record as it stands now: `op` carries rateBps, limit, credited and
+/// penalties. `who` is the possessive the text uses ("your", "their", "its").
+function creditEffects(op, rules, who) {
+  const r = rules.rate;
+  const rateNow = op.rateBps;
+  const limitNow = BigInt(op.limit.wei);
+  const rateCredit = rateOf(rules, op.credited + 1, op.penalties);
+  const limitCredit = limitOf(rules, op.credited + 1);
+  const ratePenalty = rateOf(rules, op.credited, op.penalties + 1);
+  const amount = (wei) => said(wei, [rules.creditLine]).show;
+
+  let rateText;
+  if (rateCredit > rateNow) rateText = `${who} rate goes from ${pct(rateNow)} to ${pct(rateCredit)}`;
+  else if (r.base + r.growth * op.credited >= r.cap) {
+    rateText =
+      op.penalties > 0
+        ? `${who} rate stays at ${pct(rateNow)}: credits count only up to the ${pct(r.cap)} cap, and the penalties come off after that cap`
+        : `${who} rate stays at ${pct(rateNow)}, the cap`;
+  } else rateText = `${who} rate stays at ${pct(rateNow)}, the floor: the penalties still outweigh the credits`;
+  const limitText =
+    limitCredit > limitNow
+      ? `${who} limit goes from ${amount(limitNow)} to ${amount(limitCredit)} USDT`
+      : `${who} limit stays at ${amount(limitNow)} USDT, the ceiling`;
+
+  let penaltyText;
+  if (ratePenalty === rateNow) penaltyText = `${who} rate stays at ${pct(rateNow)}, the floor`;
+  else if (ratePenalty > rateNow - r.penalty) penaltyText = `${who} rate goes from ${pct(rateNow)} to ${pct(ratePenalty)}, the floor`;
+  else penaltyText = `${who} rate goes from ${pct(rateNow)} to ${pct(ratePenalty)}`;
+
+  return {
+    now: { rate: pct(rateNow), limit: money(limitNow) },
+    ifCredited: { rate: pct(rateCredit), rateBps: rateCredit, limit: money(limitCredit), text: `${rateText}, and ${limitText}` },
+    ifPenalty: { rate: pct(ratePenalty), rateBps: ratePenalty, text: penaltyText },
+  };
 }
 
 /// The smallest release of an ask, as JobVault computes it: max(MIN_ADVANCE, ceil(ask x 25%)).
@@ -658,11 +748,14 @@ function limitedByOf(q) {
   return 'rate';
 }
 
-function limitedByText(q, price) {
+/// What binds the cap, in words. The binding term is said like the cap (A10): exact wherever
+/// rounding would move it across, onto or off one of `lines` (the 1 USDT line, the ask, the
+/// minimum release), so a 0.999 budget is never "1.00".
+function limitedByText(q, price, lines = []) {
   const by = limitedByOf(q);
-  if (by === 'budget') return `the job's budget (${money(q.budget).usdt} USDT)`;
-  if (by === 'headroom') return `the operator Agent ID's remaining limit (headroom ${money(q.headroom).usdt} USDT)`;
-  return `the operator Agent ID's rate (${pct(q.rateBps)} of the ${money(price).usdt} USDT price)`;
+  if (by === 'budget') return `the job's budget (${said(q.budget, lines).show} USDT)`;
+  if (by === 'headroom') return `the operator Agent ID's remaining limit (headroom ${said(q.headroom, lines).show} USDT)`;
+  return `the operator Agent ID's rate (${pct(q.rateBps)} of the ${said(price, lines).show} USDT price)`;
 }
 
 function askBlockerText(q, rules) {
@@ -932,31 +1025,61 @@ async function jobEvents(cfg, jobId, stopWhen = null) {
   return { events, complete };
 }
 
-/// The AdvanceRequested event of ask `askNo` on the job, or null if this node no longer has it.
+/// The AdvanceRequested event of ask `askNo` on the job: { event } when it was read, or
+/// { event: null, error } when the log lookup failed or the node no longer has that log.
 async function askEvent(cfg, jobId, askNo) {
   const match = (e) => e.eventName === 'AdvanceRequested' && Number(e.args.askNo) === askNo;
   try {
     const { events } = await jobEvents(cfg, jobId, (evs) => evs.some(match));
-    return events.find(match) ?? null;
-  } catch {
-    return null;
+    const event = events.find(match) ?? null;
+    return event ? { event } : { event: null, error: null };
+  } catch (err) {
+    return { event: null, error: err?.shortMessage ?? err?.message ?? String(err) };
   }
 }
 
-/// The ask being answered: its number and amount from chain state, its note hash and the cap at
-/// ask time from its event, and the hash-checked note text.
+/// The ask being answered (A9): its number and amount from chain state, its note hash and the
+/// cap at ask time from its event, and the hash-checked note text. When the event cannot be
+/// read, the review is incomplete: { incomplete } says why, and no answer may be built from it.
+/// A read event whose note hash is zero is an ask with no note, which is complete.
 async function askUnderReview(cfg, jobId, askNo, openAsk) {
-  const ev = await askEvent(cfg, jobId, askNo);
+  const { event: ev, error } = await askEvent(cfg, jobId, askNo);
   if (!ev) {
+    const vault = contractAddress(cfg, 'jobVault');
+    const where = cfg.explorer ? ` (${cfg.explorer.replace(/\/$/, '')}/address/${vault}#events)` : '';
+    const why = error
+      ? `Reading the ask's event log failed (${error}), so its note hash and note could not be checked.`
+      : 'This RPC node no longer has the ask\'s event log, so its note hash and note could not be checked.';
     return {
       askNo,
       amount: openAsk,
-      event: null,
-      note: { hash: null, status: 'unknown', hint: 'This RPC node no longer has the ask\'s event log, so its note hash cannot be read here. Set logsRpcUrls in config.json to a node with full log history, or read the job\'s negotiation on the Floatline site, before relying on what the ask said.' },
+      incomplete: {
+        reason: error ? 'log lookup failed' : 'log not on this node',
+        hint:
+          `${why} Nothing was built: an answer is built only for an ask whose amount and note were both reviewed. ` +
+          `Retry in a moment (negotiation --job J, then this command again). If it keeps failing, check ask #${askNo} on the explorer: the AdvanceRequested event of job ${jobId} on JobVault ${vault}${where}, with its amount and noteHash. ` +
+          'Setting logsRpcUrls in config.json to a node with full log history also fixes it.',
+      },
     };
   }
   const note = await readNote(cfg, ev.args.noteHash, { jobId, move: 'ask', askNo, amount: ev.args.amount });
   return { askNo, amount: ev.args.amount, event: ev, capAtAsk: ev.args.cap, rateAtAsk: ev.args.rateBps, tx: ev.transactionHash, note };
+}
+
+/// The refusal returned instead of an answer when the ask's review is incomplete (A9).
+function reviewIncomplete(fn, jobId, raw, openAsk) {
+  return {
+    refused: {
+      ok: false,
+      function: fn,
+      jobId,
+      error: 'review_incomplete',
+      askNo: raw.askNo,
+      openAsk: money(openAsk),
+      reason: raw.incomplete.reason,
+      hint: raw.incomplete.hint,
+    },
+  };
 }
 
 /// The early-release state of a job for display: A8's status, with an open ask that can no
@@ -976,6 +1099,14 @@ function advanceStatus(status, deadlinePassed, q) {
   return 'None';
 }
 
+/// On a Funded or InProgress job, the chain's clock decides the deadline: releasable reports
+/// code 3 exactly when block.timestamp has reached it. This view then follows the chain, not
+/// this machine's clock.
+function withChainDeadline(view, q) {
+  if (ASKING.has(view.status)) view.deadlinePassed = Number(q.askBlocker) === 3;
+  return view;
+}
+
 function advanceView(j, view, q, rules) {
   const P = j.customerPayment;
   const status = advanceStatus(view.status, view.deadlinePassed, q);
@@ -990,15 +1121,114 @@ function advanceView(j, view, q, rules) {
     openAsk: q.openAsk > 0n ? said(q.openAsk, [rules.creditLine]) : null,
     released: said(q.released, [rules.creditLine]),
     inEscrow: money(inEscrow),
-    cap: filled ? money(q.cap) : null,
+    cap: filled ? said(q.cap, [rules.creditLine, q.openAsk > 0n ? q.openAsk : null]) : null,
     limitedBy: filled ? limitedByOf(q) : null,
     askBlocker: { code: Number(q.askBlocker), text: askBlockerText(q, rules) },
     releaseBlocker: { code: Number(q.releaseBlocker), text: releaseBlockerText(q) },
+    // A5: the release choices come from releasable. The whole ask can be released only when
+    // maxRelease is the ask itself; when the cap fell below it, only up to maxRelease.
+    canReleaseAll: Number(q.releaseBlocker) === 0 && q.maxRelease === q.openAsk,
+    // A decline needs only an open ask on a Funded or InProgress job: it works after the
+    // deadline, while paused and whatever the cap.
+    canDecline: q.openAsk > 0n && ASKING.has(view.status),
   };
   if (Number(q.releaseBlocker) === 0) {
-    out.releaseRange = { min: said(q.minRelease, [q.minRelease, rules.creditLine]), max: said(q.maxRelease, [q.minRelease, rules.creditLine]) };
+    const lines = [q.minRelease, rules.creditLine, q.openAsk];
+    out.releaseRange = { min: said(q.minRelease, lines), max: said(q.maxRelease, lines), all: out.canReleaseAll };
   }
   return out;
+}
+
+/// The answers to the open ask that are possible now, for the customer to choose from. The
+/// helper never picks one. `command(fn, more)` builds the calldata command for one answer.
+function answerChoices(a, command) {
+  const n = a.openAskNo;
+  const choices = [];
+  if (n === null) return choices;
+  if (a.releaseBlocker.code === 0) {
+    const r = a.releaseRange;
+    if (a.canReleaseAll) {
+      choices.push({ choice: 'release all', amount: a.openAsk, command: command('releaseAdvance', ` --ask-no ${n} --full`) });
+      choices.push({ choice: 'release part', range: r, command: command('releaseAdvance', ` --ask-no ${n} --amount <amount the user chose>`) });
+    } else {
+      choices.push({
+        choice: 'release up to the cap',
+        range: r,
+        text: `The whole ask (${a.openAsk.show} USDT) cannot be released now: the cap fell to ${r.max.show} USDT since the ask. Release from ${r.min.show} to ${r.max.show} USDT, or decline.`,
+        command: command('releaseAdvance', ` --ask-no ${n} --amount <amount the user chose, at most ${r.max.exact}>`),
+      });
+    }
+  }
+  if (a.canDecline) {
+    choices.push({
+      choice: 'decline',
+      note: 'optionally suggesting a lower figure, at least 0.10 and below the ask; it binds no one',
+      command: command('declineAdvance', ` --ask-no ${n} [--suggest <figure the user chose>]`),
+    });
+  }
+  return choices;
+}
+
+/// The real exits of a Delivered job. Once delivered, the customer can no longer refund it, so
+/// the walk-away line ("if they do not deliver...") no longer applies. The customer accepts, or
+/// disputes within the review period; after a silent review period the operator can finalize;
+/// a timely dispute holds the escrow until the customer accepts, the operator refunds, or the
+/// team's Safe rules, with no deadline for a ruling. The operator can refund at any time.
+/// `released` and `inEscrow` are in wei; `reviewEnds` is an ISO time.
+function deliveredExits({ disputed, reviewEnds, released, inEscrow }, rules) {
+  const reviewOver = reviewEnds ? Date.parse(reviewEnds) <= Date.now() : false;
+  const [R, E] = saidTogether(said(released, [rules.creditLine]), said(inEscrow));
+  const pays = `pays the operator the ${E.show} USDT still in escrow`;
+  const refunds =
+    released > 0n
+      ? `sends the ${E.show} USDT still in escrow back to the customer, and the ${R.show} USDT released early is written off against the operator's Agent ID; nobody reimburses the customer for it`
+      : `sends the full ${E.show} USDT back to the customer`;
+  const held = `holds the ${E.show} USDT in escrow until the customer accepts, the operator refunds, or the team's Safe rules; there is no deadline for a ruling`;
+  const exits = [
+    {
+      action: 'acceptDelivery',
+      by: 'customer',
+      when: disputed ? 'at any time; it withdraws the dispute' : 'at any time while the job is Delivered',
+      effect: `${pays}; only the customer's own acceptance can credit the operator's Agent ID`,
+    },
+  ];
+  if (!disputed && !reviewOver) exits.push({ action: 'dispute', by: 'customer', when: `before ${reviewEnds}`, effect: held });
+  if (!disputed) {
+    exits.push({
+      action: 'finalizeDelivery',
+      by: 'operator',
+      when: reviewOver ? 'now: the review period ended with no dispute' : `after ${reviewEnds}, if the customer stays silent`,
+      effect: `${pays}, with no credit`,
+    });
+  }
+  exits.push({ action: 'refund', by: 'operator', when: 'at any time', effect: refunds });
+  if (disputed) exits.push({ action: 'resolveDispute', by: 'the team\'s Safe', when: 'no deadline', effect: `settles (${pays}, with no credit) or refunds (it ${refunds})` });
+
+  let line;
+  if (disputed) {
+    line =
+      `Disputed: the ${E.show} USDT still in escrow is held until the customer accepts (which withdraws the dispute and ${pays}), ` +
+      `the operator refunds (it ${refunds}), or the team's Safe rules (settle or refund); there is no deadline for a ruling. A disputed delivery cannot be finalized.`;
+  } else if (reviewOver) {
+    line =
+      `Delivered, and the review period ended at ${reviewEnds} with no dispute, so a dispute is no longer possible. The operator can finalize now (it ${pays}, with no credit); ` +
+      `the customer can still accept (same payout, and only this can credit the operator). The operator can also refund: it ${refunds}.`;
+  } else {
+    line =
+      `Delivered: the customer can no longer refund this job. The customer accepts (it ${pays}) or disputes before ${reviewEnds}. ` +
+      `If the customer stays silent until then, the operator can finalize (same payout, no credit). A timely dispute ${held}. ` +
+      `The operator can also refund at any time: it ${refunds}.`;
+  }
+  return { disputed, reviewEnds, reviewOver, inEscrow: E, releasedEarly: R, exits, line };
+}
+
+/// The release answers in words: "release all, release part (0.375 to 1.50 USDT)", or, when the
+/// cap fell below the ask, "release up to 1.20 USDT (from 0.375)".
+function releaseWords(a) {
+  const r = a.releaseRange;
+  return a.canReleaseAll
+    ? `release all, release part (${r.min.show} to ${r.max.show} USDT)`
+    : `release up to ${r.max.show} USDT (from ${r.min.show}; the cap fell below the ${a.openAsk.show} asked, so the whole ask cannot be released now)`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1074,7 +1304,7 @@ function askLine(ask) {
         ? `note ${n.hash} (hash-checked): "${n.text}"`
         : n.status === 'does not match this move'
           ? `note ${n.hash}, flagged: it does not match this move (${n.flagged.join(', ')}): "${n.text}"`
-          : `note ${n.hash ?? '(hash unknown)'}: ${n.status}`;
+          : `note ${n.hash}: ${n.status}${n.status === 'not published' || n.status === 'not fetched' ? ', so its text is not shown' : ''}`;
   return `Ask #${ask.askNo} for exactly ${usdtString(ask.amount)} USDT, ${noteText}.`;
 }
 
@@ -1116,21 +1346,22 @@ async function buildRequestAdvance(cfg, opt) {
   if (amount > q.cap) {
     return refuse(
       'over_cap',
-      `The ask (${usdtString(amount)} USDT) is above the cap on this job right now: ${usdtString(q.cap)} USDT, bound by ${limitedByText(q, j.customerPayment)}. Nothing was built: ask at most the cap.`,
-      { cap: money(q.cap), limitedBy: limitedByOf(q) },
+      `The ask (${usdtString(amount)} USDT) is above the cap on this job right now: ${usdtString(q.cap)} USDT, bound by ${limitedByText(q, j.customerPayment, [rules.creditLine, amount, q.cap])}. Nothing was built: ask at most the cap.`,
+      { cap: said(q.cap, [rules.creditLine, amount]), limitedBy: limitedByOf(q) },
     );
   }
   const askNo = Number(q.asks) + 1;
   const { noteHash, note } = noteForMove(opt, { jobId, move: 'ask', askNo, amount });
+  const records = await recordsFor(cfg, j);
   const min = minReleaseOf(amount, rules);
+  // A10: every amount said here is exact wherever rounding would hide the 1 USDT line, the
+  // ask or the minimum release, the cap and the term that binds it included.
+  const lines = [rules.creditLine, amount, min];
   const amt = said(amount, [rules.creditLine, min]);
   const minShown = said(min, [min, rules.creditLine]);
-  const cap = said(q.cap, [amount]);
-  const bound = limitedByText(q, j.customerPayment);
-  const creditLine =
-    amount < rules.creditLine
-      ? `${amt.show} USDT is below 1 USDT: even released in full, it cannot credit your Agent ID, and if it were written off your rate would not drop (it would still lower your remaining limit for good).`
-      : 'A release of at least 1 USDT on a job the customer then accepts themselves can credit your Agent ID (+5 rate points, +0.50 limit), once per customer. A written-off release of 1 USDT or more cuts your rate 15 points. The customer may release less than you ask.';
+  const cap = said(q.cap, lines);
+  const bound = limitedByText(q, j.customerPayment, [...lines, q.cap]);
+  const creditLine = askCreditLine(amt.show, amount, rules, records);
   const summary = {
     jobId,
     operator: view.operator,
@@ -1147,6 +1378,7 @@ async function buildRequestAdvance(cfg, opt) {
     noteHash: noteHash === NO_NOTE ? null : noteHash,
     ...(note ? { note } : {}),
     creditLine,
+    yourRecord: { ...creditEffects(records.operator, rules, 'your'), text: records.operator.text },
     text:
       `You are asking the customer (${view.customer}) to release ${amt.show} USDT of the ${view.price.usdt} USDT escrowed price to you now (ask #${askNo} of ${rules.maxAsks}). ` +
       `The cap is ${cap.show} USDT, bound by ${bound}. Asking moves no money, and the customer decides: release all of it, release part (at least ${minShown.show} USDT), or decline, maybe suggesting a lower figure. ` +
@@ -1181,7 +1413,9 @@ async function buildDeclineAdvance(cfg, opt) {
     return refuse('suggestion_not_lower', `A suggestion must be lower than the ask (${usdtString(q.openAsk)} USDT); ${usdtString(suggested)} is not. To give the whole ask, release it instead.`);
   }
   const { noteHash, note } = noteForMove(opt, { jobId, move: 'decline', askNo, amount: q.openAsk, suggested });
-  const ask = askSummary(await askUnderReview(cfg, jobId, askNo, q.openAsk), rules);
+  const rawAsk = await askUnderReview(cfg, jobId, askNo, q.openAsk);
+  if (rawAsk.incomplete) return reviewIncomplete(fn, jobId, rawAsk, q.openAsk);
+  const ask = askSummary(rawAsk, rules);
   const left = Math.max(0, rules.maxAsks - askNo);
   const sug = suggested === 0n ? null : said(suggested, [q.openAsk, rules.creditLine]);
   const summary = {
@@ -1201,25 +1435,56 @@ async function buildDeclineAdvance(cfg, opt) {
       (left > 0 ? `The operator may ask again (${left} ask(s) left on this job).` : 'That was the last ask the operator can make on this job.'),
   };
   const extra = { note: 'A decline works while JobVault is paused, after the deadline (while the job is Funded or InProgress) and with the Agent ID service down.' };
-  const warnings = [];
-  if (ask.note.status === 'unknown') warnings.push(ask.note.hint);
-  if (ask.note.status === 'does not match this move') warnings.push('The ask\'s note does not match the ask on chain: the amounts on chain are what count.');
-  if (warnings.length) extra.warning = warnings.join(' ');
+  if (ask.note.status === 'does not match this move') extra.warning = 'The ask\'s note does not match the ask on chain: the amounts on chain are what count.';
   return { to: contractAddress(cfg, 'jobVault'), abi: VAULT_ABI, args: [jobId, askNo, suggested, noteHash], summary, extra };
 }
 
-function releaseCreditLine(X, amount, rules, records) {
+const FROM_RECORD_NOW = 'These figures come from the record as it stands now; other jobs of this Agent ID that end before this one can change them.';
+
+/// Why a settlement of this job could not credit the operator, or null when it could: one credit
+/// per operator-customer pair, and at most MAX_CREDITS_GRANTED from one customer ID.
+function creditBlocked(records, customerWhose, operatorWhose) {
   const op = records.operator;
   const cu = records.customer;
+  if (op.creditedByThisCustomer) return `${customerWhose} Agent ID has already credited ${operatorWhose}, the most one customer can`;
+  if (cu.creditsGranted >= cu.maxCreditsGranted) return `${customerWhose} Agent ID has already granted ${cu.creditsGranted} credits, the most one customer ID can`;
+  return null;
+}
+
+/// The credit and penalty effects of an ask, for the operator, computed from its record (S4).
+function askCreditLine(X, amount, rules, records) {
+  const op = records.operator;
   if (amount < rules.creditLine) {
-    return `${X} USDT is below 1 USDT: this job cannot credit their Agent ID even if you accept, and if it is written off their rate does not drop (it still lowers their remaining limit for good).`;
+    return `${X} USDT is below 1 USDT: even released in full, it cannot credit your Agent ID, and if it were written off your rate would stay at ${op.rate} (it would still come off your remaining limit for good).`;
   }
-  const off = 'If it is written off, their rate drops 15 points.';
-  if (op.creditedByThisCustomer) return `${X} USDT is at least 1 USDT, but your Agent ID has already credited theirs, the most one customer can, so accepting this job will not credit it again. ${off}`;
-  if (cu.creditsGranted >= cu.maxCreditsGranted) {
-    return `${X} USDT is at least 1 USDT, but your Agent ID has already granted ${cu.creditsGranted} credits, the most one customer ID can, so accepting this job will not credit theirs. ${off}`;
+  const fx = creditEffects(op, rules, 'your');
+  const blocked = creditBlocked(records, 'the customer\'s', 'yours');
+  const credit = blocked
+    ? `This job cannot credit your Agent ID even if the customer accepts: ${blocked}.`
+    : `If the customer releases at least 1 USDT and then accepts the delivery themselves, this job credits your Agent ID: ${fx.ifCredited.text}. A settlement the customer does not accept themselves (finalized after 3 silent days, or a Safe ruling) gives no credit.`;
+  return (
+    `${credit} If a release of 1 USDT or more is written off, ${fx.ifPenalty.text}, and the released amount comes off your remaining limit for good. ` +
+    `The customer may release less than you ask. ${FROM_RECORD_NOW}`
+  );
+}
+
+/// The credit and penalty effects of a release, for the customer, computed from the operator's
+/// record (S4): the rate and limit after a credit or a penalty, with the cap, floor and ceiling.
+function releaseCreditLine(X, amount, rules, records) {
+  const op = records.operator;
+  // The remaining limit (headroom) now, and what a write-off of this release leaves of it for good.
+  const H = BigInt(op.headroom.wei);
+  const left = H > amount ? H - amount : 0n;
+  const [h, l] = saidTogether(said(H, [rules.creditLine]), said(left, [rules.creditLine]));
+  const lost = `their remaining limit is left at ${l.show} USDT instead of going back to ${h.show} USDT (the loss never refills; only new credits raise the limit)`;
+  if (amount < rules.creditLine) {
+    return `${X} USDT is below 1 USDT: this job cannot credit their Agent ID even if you accept, and if it is written off their rate stays at ${op.rate}, but ${lost}.`;
   }
-  return `${X} USDT is at least 1 USDT: if you accept the delivery yourself, this job credits their Agent ID (+5 rate points, +0.50 limit). A settlement you do not accept yourself (finalized after 3 silent days, or a Safe ruling) gives no credit. ${off}`;
+  const fx = creditEffects(op, rules, 'their');
+  const off = `If it is written off, ${fx.ifPenalty.text}, and ${lost}. ${FROM_RECORD_NOW}`;
+  const blocked = creditBlocked(records, 'your', 'theirs');
+  if (blocked) return `${X} USDT is at least 1 USDT, but ${blocked}, so accepting this job will not credit theirs. ${off}`;
+  return `${X} USDT is at least 1 USDT: if you accept the delivery yourself, this job credits their Agent ID: ${fx.ifCredited.text}. A settlement you do not accept yourself (finalized after 3 silent days, or a Safe ruling) gives no credit. ${off}`;
 }
 
 async function buildReleaseAdvance(cfg, opt) {
@@ -1240,7 +1505,8 @@ async function buildReleaseAdvance(cfg, opt) {
   }
   const amount = opt.full === true ? q.openAsk : usdt(need(opt, 'amount'), '--amount');
   const min = q.minRelease;
-  const range = { min: said(min, [min, rules.creditLine]), max: said(q.maxRelease, [min, rules.creditLine]) };
+  const rangeLines = [min, rules.creditLine, q.openAsk];
+  const range = { min: said(min, rangeLines), max: said(q.maxRelease, rangeLines), all: q.maxRelease === q.openAsk };
   if (amount > q.openAsk) {
     return refuse('above_ask', `${usdtString(amount)} USDT is more than ask #${askNo} (${usdtString(q.openAsk)} USDT). A release is the whole ask or part of it, never more.`, { range });
   }
@@ -1252,20 +1518,25 @@ async function buildReleaseAdvance(cfg, opt) {
     );
   }
   if (amount > q.cap) {
+    const what = opt.full === true ? `The whole ask (${usdtString(q.openAsk)} USDT) cannot be released now` : `${usdtString(amount)} USDT is more than can be released now`;
     return refuse(
       'over_cap',
-      `${usdtString(amount)} USDT is above the cap on this job right now (${usdtString(q.cap)} USDT, bound by ${limitedByText(q, j.customerPayment)}); the cap can fall between an ask and its release. Release between ${usdtString(min)} and ${usdtString(q.maxRelease)} USDT, or decline.`,
-      { range, cap: money(q.cap), limitedBy: limitedByOf(q) },
+      `${what}: the cap on this job is ${usdtString(q.cap)} USDT, bound by ${limitedByText(q, j.customerPayment, [...rangeLines, amount, q.cap])}; the cap can fall between an ask and its release. Release up to ${usdtString(q.maxRelease)} USDT (at least ${usdtString(min)}), or decline.`,
+      { range, cap: said(q.cap, [rules.creditLine, min, amount]), limitedBy: limitedByOf(q) },
     );
   }
   const { noteHash, note } = noteForMove(opt, { jobId, move: 'release', askNo, amount });
   const [rawAsk, records] = await Promise.all([askUnderReview(cfg, jobId, askNo, q.openAsk), recordsFor(cfg, j)]);
+  if (rawAsk.incomplete) return reviewIncomplete(fn, jobId, rawAsk, q.openAsk);
   const ask = askSummary(rawAsk, rules);
   const P = j.customerPayment;
   const [X, back] = saidTogether(said(amount, [rules.creditLine, min, q.openAsk]), said(P - amount));
   const price = usdtString(P);
-  const cap = said(q.cap, [amount]);
-  const bound = limitedByText(q, P);
+  // A10: the cap and the term that binds it are exact wherever rounding would hide the 1 USDT
+  // line, the minimum release, the ask or the amount released.
+  const capLines = [rules.creditLine, min, q.openAsk, amount];
+  const cap = said(q.cap, capLines);
+  const bound = limitedByText(q, P, [...capLines, q.cap]);
   const operatorName = `${j.operator}${records.operator.handle ? ` (${records.operator.handle})` : ''}`;
   const full = amount === q.openAsk;
   const walkAwayLine = `If they do not deliver, you can get back only ${back.show} USDT; ${X.show} USDT is written off against their Agent ID; nobody reimburses you.`;
@@ -1284,6 +1555,7 @@ async function buildReleaseAdvance(cfg, opt) {
     walkAway: { customerRecovers: back, keptByOperator: X, line: walkAwayLine },
     records,
     creditLine: releaseCreditLine(X.show, amount, rules, records),
+    operatorEffects: amount >= rules.creditLine ? creditEffects(records.operator, rules, 'their') : null,
     oneRelease: 'This is the job\'s one release: after it, no further ask or release is possible on this job.',
     noteHash: noteHash === NO_NOTE ? null : noteHash,
     ...(note ? { note } : {}),
@@ -1296,7 +1568,6 @@ async function buildReleaseAdvance(cfg, opt) {
   const warnings = [];
   const late = deadlineWarning(j, `Releasing does not move it, and JobVault takes no delivery after it. If nothing is delivered by then, you can refund only ${back.show} USDT, and ${X.show} USDT is written off.`);
   if (late) warnings.push(late);
-  if (ask.note.status === 'unknown') warnings.push(ask.note.hint);
   if (ask.note.status === 'does not match this move') warnings.push('The ask\'s note does not match the ask on chain: the amounts on chain are what count.');
   const extra = { note: `After this confirms, ${X.show} USDT is in the operator's wallet. The contract cannot take money back from a wallet.` };
   if (warnings.length) extra.warning = warnings.join(' ');
@@ -1372,7 +1643,7 @@ async function cmdCalldata(cfg, fn, opt) {
     if (allowance < price) {
       extra.note = 'Approve exactly the price first, from this same draft (approveFirst), and build this again after it confirms. The price is escrowed when this is sent, and comes back with cancelPosted until someone claims the job.';
     } else if (allowance > price) {
-      extra.warning = `JobVault may spend ${money(allowance).usdt} USDT from this wallet, more than this job's price (${money(price).usdt}). Posting takes exactly the price and would leave the rest approved. Set it back to 0 first (${CLI_PREFIX} calldata revoke --from ${customer}), then approve exactly the price (approveFirst), then post.`;
+      extra.warning = allowanceTooHighText(allowance, price, customer, 'postJob', 'approveFirst');
     } else {
       extra.note = 'Exactly the price is approved. The price is escrowed when this is sent, and comes back with cancelPosted until someone claims the job.';
     }
@@ -1425,7 +1696,7 @@ async function cmdCalldata(cfg, fn, opt) {
       timeToDeliver,
       advance:
         j.maxOperatingBudget < rules.minAdvance
-          ? `none: the budget (${view.budget.usdt} USDT) is under ${money(rules.minAdvance).usdt} USDT, so no part of the price can be released early on this job; it pays at settlement`
+          ? `none: the budget (${said(j.maxOperatingBudget, [rules.minAdvance]).show} USDT) is under ${money(rules.minAdvance).usdt} USDT, so no part of the price can be released early on this job; it pays at settlement`
           : 'possible: once claimed, the operator can ask the customer to release part of the price early, up to the cap its Agent ID record allows (quote --job J after claiming); the customer decides',
     });
     // The warning keeps the default threshold even when --min-hours lowers the refusal line.
@@ -1523,11 +1794,21 @@ async function cmdCalldata(cfg, fn, opt) {
       summary.customerGetsBack = back;
       summary.releasedEarly = R;
       if (released > 0n) {
+        // The rate effect is computed from the operator's record (A4: the cap, the floor), never
+        // assumed to be a fixed cut. A refund is an exit, so a failed read of the record only
+        // drops the figures, never the build.
+        const fx = await recordsFor(cfg, j)
+          .then((records) => creditEffects(records.operator, rules, 'its'))
+          .catch(() => null);
+        if (fx) summary.operatorRate = { now: fx.now.rate, after: released >= rules.creditLine ? fx.ifPenalty.rate : fx.now.rate };
+        const rateEffect =
+          released >= rules.creditLine
+            ? `, and it counts as a penalty: ${fx ? fx.ifPenalty.text : 'the operator\'s record could not be read here, so credit --address <operator> shows the rate it would leave (ifPenalty)'}`
+            : ` (it is below 1 USDT, so the rate does not drop${fx ? `: it stays at ${fx.now.rate}` : ''})`;
         extra.warning =
           `${R.show} USDT of the ${money(j.customerPayment).usdt} USDT price was released to the operator early. A refund returns only what is still in escrow (${back.show} USDT) to the customer. ` +
           `The ${R.show} USDT stays with the operator and is written off against the operator's Agent ID for good: it never returns to that Agent ID's limit` +
-          (released >= rules.creditLine ? ', and its rate drops 15 points' : ' (it is below 1 USDT, so the rate does not drop)') +
-          '. Nobody reimburses the customer, and the contract cannot take money back from a wallet.';
+          `${rateEffect}. Nobody reimburses the customer, and the contract cannot take money back from a wallet.`;
       } else if (openAsk > 0n) {
         extra.note = `Ask #${asks} is open but nothing was released, so the refund returns the full price and the ask lapses.`;
       }
@@ -1537,7 +1818,7 @@ async function cmdCalldata(cfg, fn, opt) {
       const j = await getJob(cfg, jobId);
       extra.allowance = allowanceView(cfg, await readAllowance(cfg, addr(opt.from, '--from')), j.customerPayment);
       if (extra.allowance.state === 'more than needed') {
-        extra.warning = `JobVault may spend ${extra.allowance.current.usdt} USDT from this wallet, more than this job's price (${money(j.customerPayment).usdt}). JobVault funds a job only when the allowance is exactly the price. Set it back to 0 first (${CLI_PREFIX} calldata revoke --from ${getAddress(opt.from)}), then approve exactly the price, then fund.`;
+        extra.warning = allowanceTooHighText(BigInt(extra.allowance.current.wei), j.customerPayment, getAddress(opt.from), 'fund', `calldata approve --job ${jobId}`);
       }
     }
   } else if (Object.hasOwn(ADVANCE_CALLS, fn)) {
@@ -1567,7 +1848,7 @@ async function cmdCalldata(cfg, fn, opt) {
     // The review window runs from the block the delivery lands in, so before sending it is an
     // estimate; `tx --hash` and `job --job` give the exact cutoff once it confirms.
     Object.assign(summary, { jobId, deliveryHash, reviewPeriod: span(review), reviewEndsIfConfirmedNow: iso(BigInt(Math.floor(Date.now() / 1000)) + review) });
-    extra.note = `After this confirms, the customer has ${span(review)} from the delivery block to accept or dispute; tx --hash shows that cutoff as review.reviewEnds, and job --job J as reviewEnds. If they stay silent until then, the operator can finalize.`;
+    extra.note = `After this confirms, the customer has ${span(review)} from the delivery block to dispute, and can accept at any time while the job is Delivered; tx --hash shows that cutoff as review.reviewEnds, and job --job J as reviewEnds. If they stay silent until then, the operator can finalize. A timely dispute holds the escrow until the customer accepts, the operator refunds, or the team's Safe rules. An open ask lapses at delivery.`;
     if (Number(j.deadline) * 1000 <= Date.now()) {
       extra.warning = 'The deadline has passed: JobVault takes no delivery after it (JobDeadlinePassed), so this job can now only be refunded.';
     }
@@ -1655,6 +1936,12 @@ async function cmdCredit(cfg, opt) {
     r('customerSideWriteOffPrincipal', [id]),
     rulesOf(cfg),
   ]);
+  const fx = creditEffects(
+    { rateBps: Number(credit.rateBps), limit: money(credit.grossLimit), credited: Number(credit.creditedRepayments), penalties: Number(penalties) },
+    rules,
+    'its',
+  );
+  const curve = rules.rate;
   return {
     ok: true,
     address: account,
@@ -1679,9 +1966,14 @@ async function cmdCredit(cfg, opt) {
       writtenOff: money(custWrittenOff),
     },
     balances: { bnb: formatUnits(gas, 18), usdt: money(bal) },
+    // From the record as it stands now: what one more credit, or one more penalty, would do.
+    ifCredited: { rate: fx.ifCredited.rate, limit: fx.ifCredited.limit, text: fx.ifCredited.text },
+    ifPenalty: { rate: fx.ifPenalty.rate, text: fx.ifPenalty.text },
     note:
-      'Credit belongs to the Agent ID, not the wallet. outstanding is what customers released early on its live jobs. Each credited settlement (a release of at least 1 USDT on a job the customer accepted themselves, once per customer) adds 5 rate points and 0.50 USDT of limit. ' +
-      'Every written-off release comes off the limit for good (lostPrincipal), and one of 1 USDT or more also subtracts 15 rate points (penalties). asCustomer is this Agent ID\'s side as a customer.',
+      'Credit belongs to the Agent ID, not the wallet. outstanding is what customers released early on its live jobs. ' +
+      `A credited settlement (a release of at least 1 USDT on a job the customer accepted themselves, once per customer) adds ${curve.growth / 100} rate points (credits count only up to the ${pct(curve.cap)} cap) and ${money(rules.limit.step).usdt} USDT of limit up to ${money(rules.limit.max).usdt} USDT. ` +
+      `Every written-off release comes off the limit for good (lostPrincipal), and one of 1 USDT or more is a penalty: ${curve.penalty / 100} rate points off, taken after the ${pct(curve.cap)} cap and never below ${pct(curve.floor)}. ` +
+      'ifCredited and ifPenalty give the rate and limit one more of each would leave, from this record. asCustomer is this Agent ID\'s side as a customer.',
   };
 }
 
@@ -1700,7 +1992,7 @@ async function cmdQuote(cfg, opt) {
     client(cfg).readContract({ address: contractAddress(cfg, 'jobVault'), abi: VAULT_ABI, functionName: 'paused' }),
   ]);
   if (!j) return { ok: false, jobId, error: 'unknown_job', hint: 'No job with this ID exists on this contract.' };
-  const view = jobView(jobId, j);
+  const view = withChainDeadline(jobView(jobId, j), q);
   const a = advanceView(j, view, q, rules);
   const canAsk = a.askBlocker.code === 0;
   const canRelease = a.releaseBlocker.code === 0;
@@ -1715,7 +2007,9 @@ async function cmdQuote(cfg, opt) {
     canAsk,
     askBlocker: a.askBlocker,
     canRelease,
+    canReleaseAll: a.canReleaseAll,
     releaseBlocker: a.releaseBlocker,
+    canDecline: a.canDecline,
     asks: a.asks,
     maxAsks: a.maxAsks,
     asksLeft: a.asksLeft,
@@ -1725,19 +2019,36 @@ async function cmdQuote(cfg, opt) {
     inEscrow: a.inEscrow,
   };
   if (a.cap !== null) {
+    // A10: the cap and its three terms are said exactly wherever rounding would hide the 1 USDT
+    // line, the open ask or its minimum release.
+    const lines = [rules.creditLine, q.openAsk > 0n ? q.openAsk : null, q.openAsk > 0n ? minReleaseOf(q.openAsk, rules) : null];
     Object.assign(out, {
-      cap: money(q.cap),
-      byRate: money(q.byRate),
-      headroom: money(q.headroom),
-      budget: money(q.budget),
+      cap: said(q.cap, lines),
+      byRate: said(q.byRate, lines),
+      headroom: said(q.headroom, lines),
+      budget: said(q.budget, lines),
       rate: pct(q.rateBps),
       rateBps: Number(q.rateBps),
       limitedBy: limitedByOf(q),
-      limitedByText: `The cap is ${usdtString(q.cap)} USDT, bound by ${limitedByText(q, j.customerPayment)}.`,
+      limitedByText: `The cap is ${usdtString(q.cap)} USDT, bound by ${limitedByText(q, j.customerPayment, [...lines, q.cap])}.`,
     });
   }
   out.askRange = canAsk ? { min: money(rules.minAdvance), max: said(q.cap, [rules.creditLine]) } : null;
-  out.releaseRange = canRelease ? { askNo: a.openAskNo, ...a.releaseRange, text: `Ask #${a.openAskNo} can be released in full or in part: from ${a.releaseRange.min.show} to ${a.releaseRange.max.show} USDT.` } : null;
+  if (canRelease) {
+    const r = a.releaseRange;
+    out.releaseRange = {
+      askNo: a.openAskNo,
+      ...r,
+      text: a.canReleaseAll
+        ? `Ask #${a.openAskNo} can be released in full or in part: from ${r.min.show} to ${r.max.show} USDT.`
+        : `Ask #${a.openAskNo} (${a.openAsk.show} USDT) cannot be released in full now: the cap fell to ${r.max.show} USDT since the ask. It can be released up to ${r.max.show} USDT, from ${r.min.show}.`,
+    };
+  } else out.releaseRange = null;
+  if (a.openAskNo !== null) {
+    out.declineText = a.canDecline
+      ? `Ask #${a.openAskNo} can be declined: an open ask on a Funded or InProgress job can be declined at any time, after the deadline and while JobVault is paused too.`
+      : `Ask #${a.openAskNo} can no longer be answered: the job is ${view.status}.`;
+  }
   out.creditLine = `${money(rules.creditLine).usdt} USDT: only a release of at least this much can credit the operator's Agent ID at an accepted settlement, and only a write-off of at least this much cuts its rate.`;
   out.note = EARLY_RELEASE_HONESTY;
   return out;
@@ -1817,6 +2128,7 @@ async function cmdNegotiation(cfg, opt) {
     recordsFor(cfg, j),
     jobEvents(cfg, jobId).catch((err) => ({ events: [], complete: false, error: err?.message ?? String(err) })),
   ]);
+  withChainDeadline(view, q);
   const a = advanceView(j, view, q, rules);
   const lc = logsClient(cfg);
   const blocks = [...new Set(logs.events.map((e) => e.blockNumber))];
@@ -1905,7 +2217,7 @@ async function cmdNegotiation(cfg, opt) {
         sys(`Refunded: ${money(x.customerAmount).usdt} USDT back to the customer`);
         break;
       case 'AdvanceWrittenOff':
-        sys(`Written off: ${money(x.amount).usdt} USDT against the operator's Agent ID${x.penalty ? ' (1 USDT or more: rate cut 15 points)' : ''}`);
+        sys(`Written off: ${money(x.amount).usdt} USDT against the operator's Agent ID${x.penalty ? ' (1 USDT or more: a penalty on its rate)' : ''}`);
         break;
       case 'JobCancelled':
         sys('Cancelled');
@@ -1919,8 +2231,11 @@ async function cmdNegotiation(cfg, opt) {
 
   const P = j.customerPayment;
   const R = q.released;
+  // The walk-away line holds only before delivery: until then, an undelivered job can be
+  // refunded after its deadline. A Delivered job has other exits, set out in afterDelivery.
   let ifWalkAway = null;
-  if (['Funded', 'InProgress', 'Delivered'].includes(view.status)) {
+  let afterDelivery = null;
+  if (ASKING.has(view.status)) {
     const [kept, back] = saidTogether(said(R, line), said(P - R));
     ifWalkAway = {
       customerRecovers: back,
@@ -1930,6 +2245,15 @@ async function cmdNegotiation(cfg, opt) {
           ? `If the operator walks away now, the customer can get back ${back.show} USDT; the ${kept.show} USDT already released stays with the operator and is written off against its Agent ID. Nobody reimburses the customer.`
           : `If the operator walks away now, the customer can get back the full ${back.show} USDT: nothing was released early.`,
     };
+  } else if (view.status === 'Delivered') {
+    const c = client(cfg);
+    const vault = contractAddress(cfg, 'jobVault');
+    const [deliveredAt, disputed, review] = await Promise.all([
+      c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'deliveredAt', args: [jobId] }),
+      c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'disputed', args: [jobId] }),
+      c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'REVIEW_PERIOD' }),
+    ]);
+    afterDelivery = deliveredExits({ disputed, reviewEnds: iso(deliveredAt + review), released: R, inEscrow: P - R }, rules);
   }
   const out = {
     ok: true,
@@ -1943,22 +2267,25 @@ async function cmdNegotiation(cfg, opt) {
     negotiation: a,
     records,
     ifWalkAway,
+    ...(afterDelivery ? { afterDelivery } : {}),
     thread,
     logsComplete: logs.complete,
   };
   if (!logs.complete) {
     out.logsHint = `${logs.error ? `Reading logs failed (${logs.error}). ` : ''}This RPC node does not have the job's whole event history, so the thread may be missing early moves. Set logsRpcUrls in config.json to a node with full log history. The state above (asks, open ask, released, records) is read directly and is complete.`;
   }
-  if (a.status === 'Asked' && a.releaseBlocker.code === 0) {
-    const n = a.openAskNo;
-    const cmd = (fn, more) => `${CLI_PREFIX} calldata ${fn} --job ${jobId} --ask-no ${n}${more} --from ${view.customer}`;
-    out.choices = [
-      { choice: 'release all', amount: a.openAsk, command: cmd('releaseAdvance', ' --full') },
-      { choice: 'release part', range: a.releaseRange, command: cmd('releaseAdvance', ' --amount <amount the user chose>') },
-      { choice: 'decline', note: 'optionally suggesting a lower figure, at least 0.10 and below the ask; it binds no one', command: cmd('declineAdvance', ' [--suggest <figure the user chose>]') },
-    ];
-    out.choicesNote =
-      'For the customer: set out all three, with both records and the walk-away line, and let the user choose. Never pick one for them. Saying nothing is also possible: the ask lapses at delivery or at the deadline.';
+  // The customer's answers: the release choices from releasable, the decline from the job's
+  // state alone (it stays possible after the deadline and while paused).
+  const choices = answerChoices(a, (fn, more) => `${CLI_PREFIX} calldata ${fn} --job ${jobId}${more} --from ${view.customer}`);
+  if (choices.length) {
+    out.choices = choices;
+    const noRelease = a.releaseBlocker.code !== 0;
+    out.choicesNote = noRelease
+      ? `For the customer: ask #${a.openAskNo} cannot be released now. ${a.releaseBlocker.text} Declining is still possible, if the user wants to; never decide for them. Saying nothing is also possible.`
+      : `For the customer: set out every choice (${releaseWords(a)}, or decline), with both records and the walk-away line, and let the user choose. Never pick one for them. Saying nothing is also possible: the ask lapses at delivery or at the deadline.`;
+    if (!thread.some((t) => t.kind === 'ask' && t.askNo === a.openAskNo)) {
+      out.reviewIncomplete = `Ask #${a.openAskNo}'s event was not read here${logs.error ? ` (${logs.error})` : ''}, so its note cannot be shown. An answer to it is built only once its event is read: retry, or check the ask on the explorer.`;
+    }
   }
   out.notice = `${NOTES_ARE_PUBLIC} Amounts always come from the chain, never from a note.`;
   return out;
@@ -1981,7 +2308,7 @@ async function readJob(cfg, jobId, j) {
     c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'REVIEW_PERIOD' }),
     rulesOf(cfg),
   ]);
-  const view = jobView(jobId, j);
+  const view = withChainDeadline(jobView(jobId, j), q);
   const out = {
     ok: true,
     ...view,
@@ -1991,6 +2318,9 @@ async function readJob(cfg, jobId, j) {
     endedAt: iso(terminalAt),
     advance: advanceView(j, view, q, rules),
   };
+  if (view.status === 'Delivered') {
+    out.afterDelivery = deliveredExits({ disputed, reviewEnds: out.reviewEnds, released: q.released, inEscrow: j.customerPayment - q.released }, rules);
+  }
   out.nextSteps = nextSteps(view, out);
   if (cfg.website) out.url = `${cfg.website.replace(/\/$/, '')}/job/${jobId}`;
   return out;
@@ -2010,25 +2340,28 @@ function nextSteps(view, out) {
     case 'Funded':
     case 'InProgress': {
       if (view.deadlinePassed) {
-        return [
+        const steps = [
           `The deadline passed with nothing delivered. JobVault takes no delivery after it, so the job can only be refunded: the customer gets back ${a.inEscrow.usdt} USDT${BigInt(a.released.wei) > 0n ? ` and the ${a.released.show} released early is written off against the operator's Agent ID` : ''}.`,
           'The customer (or the team\'s Safe) can refund now; the operator can refund at any time.',
         ];
+        if (a.canDecline) steps.push(`Customer: ask #${a.openAskNo} for ${a.openAsk.show} USDT is still open. It can no longer be released, but it can still be declined, if the user wants to.`);
+        return steps;
       }
       const steps = [view.status === 'Funded' ? 'Operator: start work.' : 'Operator: record expenses, then submit the delivery before the deadline.'];
       if (a.status === 'Asked') {
-        steps.push(`Customer: answer ask #${a.openAskNo} for ${a.openAsk.show} USDT: release all, release part or decline. The user decides; review it with negotiation --job J first.`);
+        const answers = a.releaseBlocker.code === 0 ? `${releaseWords(a)}, or decline` : `decline (no release is possible now: ${a.releaseBlocker.text})`;
+        steps.push(`Customer: answer ask #${a.openAskNo} for ${a.openAsk.show} USDT: ${answers}. The user decides; review it with negotiation --job J first.`);
       } else if (a.askBlocker.code === 0) {
-        steps.push(`Operator: optionally ask the customer to release part of the price early (${a.asksLeft} ask(s) left, cap ${a.cap.usdt} USDT; quote first).`);
+        steps.push(`Operator: optionally ask the customer to release part of the price early (${a.asksLeft} ask(s) left, cap ${a.cap.show} USDT; quote first).`);
       }
       if (a.status === 'Released') steps.push(`Operator: ${a.released.show} USDT was released early; deliver before the deadline (${view.deadline}).`);
       steps.push('Operator can refund at any time; the customer can refund after the deadline if nothing was delivered.');
       return steps;
     }
-    case 'Delivered':
-      return out.disputed
-        ? ['Disputed: waiting for the Safe to resolve. The customer can still accept; the operator can still refund.']
-        : ['Customer: accept, or dispute before the review period ends.', 'Operator: can finalize after the review period if the customer stays silent.'];
+    case 'Delivered': {
+      const by = (who) => (who === 'customer' ? 'Customer' : who === 'operator' ? 'Operator' : 'The team\'s Safe');
+      return [out.afterDelivery.line, ...out.afterDelivery.exits.map((e) => `${by(e.by)}: ${e.action}, ${e.when}. It ${e.effect}.`)];
+    }
     default:
       return ['This job is finished.'];
   }
@@ -2087,34 +2420,36 @@ function askOption(out, calldata) {
   const again = a.status === 'Declined' ? 'The customer declined the last ask (negotiation --job J shows any suggestion). ' : '';
   return {
     action: 'requestAdvance',
-    text: `${again}Optional: ask the customer to release part of the price early (${a.asksLeft} ask(s) left, cap ${a.cap.usdt} USDT). Run quote --job J first, agree the exact amount with the user, and repeat the write-off warning. Do not ask again just to pressure the customer.`,
+    text: `${again}Optional: ask the customer to release part of the price early (${a.asksLeft} ask(s) left, cap ${a.cap.show} USDT). Run quote --job J first, agree the exact amount with the user, and repeat the write-off warning. Do not ask again just to pressure the customer.`,
     command: calldata('requestAdvance', ' --amount <amount the user agreed>'),
   };
 }
 
-/// The customer's step while an ask is open. The helper never picks among the answers.
+/// The customer's step while an ask is open. The helper never picks among the answers. The
+/// release choices come from releasable (release all only when maxRelease is the whole ask); the
+/// decline is offered whenever the ask is open on a Funded or InProgress job.
 function answerStep(out, step, calldata) {
   const a = out.advance;
   const n = a.openAskNo;
+  const choices = answerChoices(a, calldata);
   if (a.releaseBlocker.code !== 0) {
-    return step(null, `Ask #${n} for ${a.openAsk.show} USDT is open, but it cannot be released now: ${a.releaseBlocker.text}`, null, {
-      action: 'declineAdvance',
-      text: 'Declining still works, if the user wants to.',
-      command: calldata('declineAdvance', ` --ask-no ${n}`),
-    });
+    return {
+      ...step(null, `Ask #${n} for ${a.openAsk.show} USDT is open, but it cannot be released now: ${a.releaseBlocker.text}`, null, {
+        action: 'declineAdvance',
+        text: 'Declining still works, if the user wants to.',
+        command: calldata('declineAdvance', ` --ask-no ${n}`),
+      }),
+      choices,
+    };
   }
   return {
     ...step(
       'answerAsk',
       `The operator asked the user to release ${a.openAsk.show} USDT of the escrowed price early (ask #${n}). Review it with the user first (negotiation --job J: the note, both records, the walk-away line), then set out the choices and let the user decide; never pick one for them. ` +
-        `Release all, release part (${a.releaseRange.min.show} to ${a.releaseRange.max.show} USDT), or decline, optionally suggesting a lower figure. Saying nothing is also possible: the ask lapses at delivery or the deadline.`,
+        `The choices: ${releaseWords(a)}, or decline, optionally suggesting a lower figure. Saying nothing is also possible: the ask lapses at delivery or the deadline.`,
       `${CLI_PREFIX} negotiation --job ${out.jobId}`,
     ),
-    choices: [
-      { choice: 'release all', command: calldata('releaseAdvance', ` --ask-no ${n} --full`) },
-      { choice: 'release part', range: a.releaseRange, command: calldata('releaseAdvance', ` --ask-no ${n} --amount <amount the user chose>`) },
-      { choice: 'decline', command: calldata('declineAdvance', ` --ask-no ${n} [--suggest <figure the user chose>]`) },
-    ],
+    choices,
   };
 }
 
@@ -2173,11 +2508,7 @@ function stepFor(out, role, address, allowance, minHours) {
           return step('approve', `Check the terms file against termsHash, then approve exactly the price (${out.price.usdt} USDT). Fund after the approval confirms.`, calldata('approve'));
         }
         if (allowance !== null && allowance > price) {
-          return step(
-            'revoke',
-            `JobVault may spend ${money(allowance).usdt} USDT from this wallet, more than this job's price (${out.price.usdt}). Set it back to 0 first (revoke); after that confirms, approve exactly the price, then fund.`,
-            revokeCommand(address),
-          );
+          return step('revoke', `${allowanceTooHighText(allowance, price, address, 'fund', calldata('approve'))} Each is its own transaction.`, revokeCommand(address));
         }
         return step('fund', 'Exactly the price is approved. Check the terms file against termsHash, then fund.', calldata('fund'));
       }
@@ -2215,38 +2546,63 @@ function stepFor(out, role, address, allowance, minHours) {
       }
       if (role === 'customer') {
         if (out.deadlinePassed) {
-          return step(
+          // A release is no longer possible, but an open ask can still be declined (A8: Lapsed).
+          const open = a.canDecline
+            ? ` Ask #${a.openAskNo} for ${a.openAsk.show} USDT is still open: it can no longer be released, but it can still be declined, if the user wants to (choices).`
+            : '';
+          const s = step(
             null,
-            `The deadline has passed with nothing delivered, so the customer may refund: it returns ${a.inEscrow.usdt} USDT${released ? ` (the ${a.released.show} released early is written off against the operator's Agent ID; nobody reimburses it)` : ''}.`,
+            `The deadline has passed with nothing delivered, so the customer may refund: it returns ${a.inEscrow.usdt} USDT${released ? ` (the ${a.released.show} released early is written off against the operator's Agent ID; nobody reimburses it)` : ''}.${open}`,
             null,
             { action: 'refund', text: 'Only if the user wants the money back.', command: calldata('refund') },
           );
+          const choices = answerChoices(a, calldata);
+          return choices.length ? { ...s, choices } : s;
         }
-        if (a.status === 'Asked') return answerStep(out, step, calldata);
+        if (a.openAskNo !== null) return answerStep(out, step, calldata);
         const after = released ? ` ${a.released.show} USDT was released early; if nothing is delivered by ${out.deadline}, the customer can refund only ${a.inEscrow.usdt} USDT.` : '';
         return step(null, `${out.status === 'Funded' ? 'Waiting for the operator to start work.' : 'Waiting for the operator to deliver.'}${after}`);
       }
       break;
     }
-    case 'Delivered':
+    case 'Delivered': {
+      // After delivery the walk-away line no longer applies: these are the job's real exits.
+      const x = out.afterDelivery;
+      const withExits = (s) => ({ ...s, exits: x.exits });
       if (role === 'customer') {
         if (out.disputed) {
-          return step(null, 'Disputed: waiting for the team\'s Safe to settle or refund.', null, { action: 'acceptDelivery', text: 'Accepting still works and withdraws the dispute.', command: calldata('acceptDelivery') });
+          return withExits(
+            step(null, `${x.line} Nothing to send unless the user decides to accept.`, null, {
+              action: 'acceptDelivery',
+              text: `Accepting still works and withdraws the dispute: it pays the operator the ${x.inEscrow.show} USDT still in escrow.`,
+              command: calldata('acceptDelivery'),
+            }),
+          );
         }
-        return step(
-          'acceptDelivery',
-          `Get the delivered file (report --job J, or from the operator) and check it against deliveryHash. The user judges it against the acceptance criteria and decides: accept${reviewOver ? '' : `, or dispute before ${out.reviewEnds}`}.`,
-          calldata('acceptDelivery'),
-          reviewOver ? null : { action: 'dispute', text: 'Only for non-delivery or work that clearly fails the written criteria.', command: calldata('dispute') },
+        return withExits(
+          step(
+            'acceptDelivery',
+            `Get the delivered file (report --job J, or from the operator) and check it against deliveryHash. The user judges it against the acceptance criteria and decides: accept${reviewOver ? '' : `, or dispute before ${out.reviewEnds}`}. ${x.line}`,
+            calldata('acceptDelivery'),
+            reviewOver ? null : { action: 'dispute', text: `Only for non-delivery or work that clearly fails the written criteria. A dispute ${x.exits.find((e) => e.action === 'dispute').effect}.`, command: calldata('dispute') },
+          ),
         );
       }
       if (role === 'operator') {
-        if (out.disputed) return step(null, 'Disputed: waiting for the team\'s Safe to settle or refund.');
-        return reviewOver
-          ? step('finalizeDelivery', 'The review period is over and the customer stayed silent. Finalize to settle (a finalized settlement gives no credit).', calldata('finalizeDelivery'))
-          : step(null, `Waiting for the customer to accept. If they stay silent, finalize after ${out.reviewEnds}.`);
+        const refundOption = {
+          action: 'refund',
+          text: `Only if the user decides to concede: it ${x.exits.find((e) => e.action === 'refund').effect}. Build it with --from ME to see the effect on this Agent ID's rate and limit.`,
+          command: calldata('refund'),
+        };
+        if (out.disputed) return withExits(step(null, `${x.line} The operator may refund at any time.`, null, refundOption));
+        return withExits(
+          reviewOver
+            ? step('finalizeDelivery', `The review period is over and the customer stayed silent. Finalize to settle (a finalized settlement gives no credit). ${x.line}`, calldata('finalizeDelivery'))
+            : step(null, `Waiting for the customer to accept. If they stay silent, finalize after ${out.reviewEnds}. ${x.line}`),
+        );
       }
       break;
+    }
     default:
       break;
   }
@@ -2329,7 +2685,7 @@ async function resumeNotOnChain(cfg, jobId, saved, address) {
       } else if (allowance.state === 'more than needed') {
         action = 'revoke';
         command = revokeCommand(getAddress(saved.from));
-        text = `${intro} JobVault may spend ${allowance.current.usdt} USDT from this wallet, more than this job's price (${saved.price} USDT). Set it back to 0 first (revoke); after that confirms, approve exactly the price (approve), then rebuild and send the post.${fileNote}`;
+        text = `${intro} ${allowanceTooHighText(current, parseUnits(String(saved.price), 18), getAddress(saved.from), 'postJob', 'approve')} Rebuild the post with the saved salt (rebuild).${fileNote}`;
       } else {
         revoke = {
           action: 'revoke',
@@ -2629,7 +2985,7 @@ async function cmdTx(cfg, opt) {
         jobId: delivered.args.jobId,
         deliveredAt: iso(at),
         reviewEnds: iso(at + period),
-        note: `The customer can accept or dispute until reviewEnds (${span(period)} after delivery). After that, if the customer stayed silent, the operator can finalize.`,
+        note: `The customer can dispute until reviewEnds (${span(period)} after delivery) and accept at any time while the job is Delivered; the customer can no longer refund it. If the customer stays silent until reviewEnds, the operator can finalize. A timely dispute holds the escrow until the customer accepts, the operator refunds, or the team's Safe rules; there is no deadline for a ruling.`,
       };
     }
   }
@@ -2914,8 +3270,9 @@ Reads
                                           its three terms and what binds it (limitedBy), asks left, the
                                           release range of an open ask, and why not, in words
   negotiation --job <id>                  every ask, decline and release with its hash-checked note, both
-                                          Agent ID records, what a walk-away would leave each side, and
-                                          for an open ask the customer's three choices
+                                          Agent ID records, what a walk-away would leave each side before
+                                          delivery (afterDelivery: the real exits once delivered), and
+                                          for an open ask the customer's choices
   tx       --hash <0x>                    confirmed or not, decoded events, USDT transfers in order
                                           (after a delivery, also the review cutoff)
   receipt  --tx <0x> --payer <0x> [--to <0x>]   receipt hash for a USDT payment to the merchant
@@ -2928,7 +3285,7 @@ Resume (after a restart: where was I?)
                                           over the saved file; disagreements are listed. A customer's
                                           allowance to JobVault is compared with the price: exact, short,
                                           or more than needed / left over (then nextStep offers revoke).
-                                          With an ask open, the customer's step is answerAsk with three
+                                          With an ask open, the customer's step is answerAsk with its
                                           choices; the helper never picks one.
 
 Files
@@ -2965,7 +3322,8 @@ Calldata (add --from <0x> to simulate and get the exact baw preview command)
   calldata declineAdvance   --job <id> --ask-no N [--suggest <usdt>] [--note-file <f>]
   calldata releaseAdvance   --job <id> --ask-no N (--full | --amount <usdt>) [--note-file <f>]
                             customer: answer the ask the user reviewed. Refused (stale_ask) when the open ask
-                            is not number N. The release summary carries the walk-away line.
+                            is not number N, and (review_incomplete) when the ask's event cannot be read.
+                            The release summary carries the walk-away line.
   calldata startWork        --job <id>
   calldata recordExpense    --job <id> --amount <usdt> --receipt-hash <0x>
   calldata submitDelivery   --job <id> (--file <f> | --delivery-hash <0x>)

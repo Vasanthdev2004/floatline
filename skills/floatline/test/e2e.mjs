@@ -101,11 +101,12 @@ let step = 0;
 const ok = (msg) => console.log(`  ok ${++step}  ${msg}`);
 
 async function main() {
-  const anvil = spawn(findAnvil(), ['--port', String(PORT), '--silent'], { stdio: 'ignore' });
+  // 30 accounts: the credit-curve checks need operators credited by many different customers.
+  const anvil = spawn(findAnvil(), ['--port', String(PORT), '--silent', '--accounts', '30'], { stdio: 'ignore' });
   let docServer = null;
   try {
     await waitForRpc();
-    const [admin, operator, customer, nobody, merchant, claimer] = await wallet.getAddresses();
+    const [admin, operator, customer, nobody, merchant, claimer, ...spare] = await wallet.getAddresses();
 
     // ── deploy and configure, in the mainnet runbook order: one contract, two Safe steps ──
     const usdt = await deploy('MockUSDT', [], admin);
@@ -464,6 +465,22 @@ async function main() {
     assert.ok(cli('calldata', 'releaseAdvance', '--job', jobId, '--ask-no', '2', '--full', '--amount', '1', '--from', customer).error.startsWith('usage'));
     ok('a release for stale ask #1 is refused before any calldata, with a fresh-review hint; --ask-no and exactly one of --full / --amount are required');
 
+    // ── A9 completeness: with the log lookup failing, no answer is built from a half-read ask ──
+    const logsDown = { FLOATLINE_LOGS_RPC_URL: `${docServer.url}/rpc-down` };
+    const blindRelease = cliWith(logsDown, 'calldata', 'releaseAdvance', '--job', jobId, '--ask-no', '2', '--full', '--from', customer);
+    assert.equal(blindRelease.ok, false);
+    assert.equal(blindRelease.error, 'review_incomplete');
+    assert.equal(blindRelease.data, undefined);
+    assert.equal(blindRelease.askNo, 2);
+    assert.equal(blindRelease.reason, 'log lookup failed');
+    assert.ok(blindRelease.hint.includes('Nothing was built'));
+    assert.ok(blindRelease.hint.includes('Retry') && blindRelease.hint.includes('check ask #2 on the explorer'));
+    const blindDecline = cliWith(logsDown, 'calldata', 'declineAdvance', '--job', jobId, '--ask-no', '2', '--from', customer);
+    assert.equal(blindDecline.error, 'review_incomplete');
+    assert.equal(blindDecline.data, undefined);
+    for (const r of [blindRelease, blindDecline]) assert.ok(!JSON.stringify(r).includes('hash unknown'));
+    ok('A9: when the ask\'s event cannot be read (log RPC down), release and decline return review_incomplete: retry or check the explorer, no calldata');
+
     // ── release ask #2 in full ──
     const release = cliApi('calldata', 'releaseAdvance', '--job', jobId, '--ask-no', '2', '--full', '--from', customer);
     assert.equal(release.simulation.ok, true);
@@ -477,8 +494,12 @@ async function main() {
     assert.equal(release.summary.walkAway.keptByOperator.usdt, '1.00');
     assert.ok(release.summary.yourRecord.startsWith('Record as a customer: 0 write-off(s)'));
     assert.equal(release.summary.answering.askNo, 2);
-    assert.equal(release.summary.answering.note.status, 'none');
+    assert.equal(release.summary.answering.note.status, 'none'); // a read event with a zero note hash: a complete no-note ask
+    assert.ok(release.summary.answeringText.startsWith('Ask #2 for exactly 1.00 USDT, no note.'));
     assert.ok(release.summary.creditLine.includes('at least 1 USDT: if you accept the delivery yourself'));
+    assert.ok(release.summary.creditLine.includes('their rate goes from 50.00% to 55.00%, and their limit goes from 1.80 to 2.30 USDT'));
+    assert.ok(release.summary.creditLine.includes('If it is written off, their rate goes from 50.00% to 35.00%, and their remaining limit is left at 0.80 USDT instead of going back to 1.80 USDT'));
+    assert.equal(release.summary.operatorEffects.ifCredited.rate, '55.00%');
     assert.ok(release.summary.kind.startsWith('release all'));
     assert.equal(release.warning, undefined);
     const released = await send(release, customer);
@@ -687,6 +708,34 @@ async function main() {
     assert.equal(quote.canAsk, false);
     assert.equal(quote.askBlocker.code, 2);
     ok('an unknown job is reported, not thrown; a settled job quotes no ask, with the reason');
+
+    // ── A10 on the cap: a 0.999 budget binds the cap, and neither is ever said as 1.00 ──
+    const create999 = cli('calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '2', '--budget', '0.999', '--terms-file', termsPath);
+    await send(create999, operator);
+    const job999 = create999.jobId;
+    await send(cli('calldata', 'approve', '--job', job999), customer);
+    await send(cli('calldata', 'fund', '--job', job999), customer);
+    quote = cli('quote', '--job', job999);
+    assert.equal(quote.limitedBy, 'budget');
+    assert.equal(quote.cap.usdt, '1.00'); // what 2-decimal rounding alone would say
+    assert.equal(quote.cap.show, '0.999');
+    assert.equal(quote.budget.show, '0.999');
+    assert.equal(quote.askRange.max.show, '0.999');
+    assert.ok(quote.limitedByText.includes('The cap is 0.999 USDT, bound by the job\'s budget (0.999 USDT)'));
+    const ask999 = cli('calldata', 'requestAdvance', '--job', job999, '--amount', '0.5', '--from', operator);
+    assert.equal(ask999.simulation.ok, true);
+    assert.equal(ask999.summary.cap.show, '0.999');
+    assert.equal(ask999.summary.minRelease.show, '0.125');
+    assert.ok(ask999.summary.text.includes('The cap is 0.999 USDT, bound by the job\'s budget (0.999 USDT).'));
+    assert.ok(ask999.summary.creditLine.includes('your rate would stay at 55.00%'));
+    await send(ask999, operator);
+    const rel999 = cli('calldata', 'releaseAdvance', '--job', job999, '--ask-no', '1', '--full', '--from', customer);
+    assert.equal(rel999.simulation.ok, true);
+    assert.equal(rel999.summary.cap.show, '0.999');
+    assert.ok(rel999.summary.text.includes('The contract would allow at most 0.999 USDT (bound by the job\'s budget (0.999 USDT)).'));
+    assert.ok(!rel999.summary.text.includes('1.00 USDT'));
+    await send(cli('calldata', 'refund', '--job', job999), operator); // nothing released: the full price goes back
+    ok('A10 on the cap: a 0.999 budget is said as 0.999, never 1.00, in quote, the ask and the release, for the cap and for what binds it');
 
     // ── posted jobs: the customer posts and escrows, another holder claims ──
     await write(registry, 'setHandle', [claimer, 'erin'], admin);
@@ -932,15 +981,21 @@ async function main() {
     assert.equal(resumed.allowance.state, 'more than needed');
     assert.equal(resumed.allowance.current.usdt, '30.00');
     assert.equal(resumed.nextStep.action, 'revoke');
+    assert.ok(resumed.nextStep.text.includes('postJob reverts AllowanceNotExact and nothing moves'));
     assert.ok(resumed.approve.includes('calldata approve --post'));
     const postOver = cliWith(postedState, 'calldata', 'postJob', '--from', customer, '--price', '2', '--terms-file', postedTerms);
     assert.equal(postOver.allowance.state, 'more than needed');
     assert.ok(postOver.warning.includes('more than this job\'s price'));
+    // A1 in the warning itself: the post reverts and nothing moves; it never "leaves the rest approved".
+    assert.ok(postOver.warning.includes('JobVault takes a job\'s price only when its allowance is exactly the price: with this allowance postJob reverts AllowanceNotExact and nothing moves'));
+    assert.ok(postOver.warning.includes('Set the allowance to exactly the price first'));
+    assert.ok(postOver.warning.includes(`calldata revoke --from ${customer}`) && postOver.warning.includes('approveFirst'));
+    assert.ok(!postOver.warning.includes('leave the rest approved'));
     assert.equal(postOver.simulation.error, 'AllowanceNotExact'); // JobVault itself refuses an oversized allowance
     assert.ok(postOver.simulation.hint.includes('not exactly the price'));
     await send(cli('calldata', 'approve', '--amount', '0', '--from', customer), customer);
     assert.equal(cliWith(postedState, 'resume', '--job', unsentPost.jobId).nextStep.action, 'approve');
-    ok('an allowance above the price is "more than needed", not exact: resume and postJob say revoke first, and JobVault refuses it');
+    ok('an allowance above the price is "more than needed", not exact: postJob\'s warning says it reverts AllowanceNotExact and nothing moves (A1), resume says revoke first, and JobVault refuses it');
 
     // ── a created job: approve --job is exactly its price, and only while it can be funded ──
     await write(usdt, 'mint', [customer, u('10')], admin);
@@ -966,6 +1021,9 @@ async function main() {
     const fundOver = cli('calldata', 'fund', '--job', job3, '--from', customer);
     assert.equal(fundOver.allowance.state, 'more than needed');
     assert.equal(fundOver.simulation.error, 'AllowanceNotExact');
+    // The post warning (above) and the fund warning give the same A1 explanation.
+    assert.ok(fundOver.warning.includes('JobVault takes a job\'s price only when its allowance is exactly the price: with this allowance fund reverts AllowanceNotExact and nothing moves'));
+    assert.ok(resumed.nextStep.text.includes('fund reverts AllowanceNotExact and nothing moves'));
     await send(cli('calldata', 'revoke', '--from', customer), customer);
     resumed = cliWith(extraState, 'resume', '--job', job3, '--address', customer);
     assert.equal(resumed.allowance.state, 'short');
@@ -1058,6 +1116,166 @@ async function main() {
     ok('resume list: an exact approval for one job is not offered for revoke on the same wallet\'s other jobs');
     await send(cli('calldata', 'revoke', '--from', customer), customer);
 
+    // ── the credit curve from the record: an operator at the 85% cap, one near the 30% floor ──
+    // Set-up moves go straight to the contract (they are not what is under test here).
+    const ZERO32 = `0x${'0'.repeat(64)}`;
+    const [frank, gina, ...custs] = spare;
+    assert.ok(custs.length >= 19);
+    for (const [i, who] of [frank, gina, ...custs.slice(0, 19)].entries()) {
+      await write(registry, 'setHandle', [who, i === 0 ? 'frank' : i === 1 ? 'gina' : `c${i - 1}`], admin);
+      await write(usdt, 'mint', [who, u('10')], admin);
+    }
+    let saltN = 0;
+    const directJob = async (op, cust, price, budget = price) => {
+      const salt = keccak256(toBytes(`curve-${++saltN}`));
+      const deadline = (await pub.getBlock()).timestamp + 86400n;
+      await write(vault, 'createJob', [salt, cust, op, u(price), u(budget), keccak256(toBytes('terms')), deadline], op);
+      const id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'deriveJobId', args: [op, salt] });
+      await write(usdt, 'approve', [vault.address, u(price)], cust);
+      await write(vault, 'fund', [id], cust);
+      return id;
+    };
+    const releaseOn = async (id, op, cust, amount) => {
+      await write(vault, 'requestAdvance', [id, u(amount), ZERO32], op);
+      await write(vault, 'releaseAdvance', [id, 1, u(amount), ZERO32], cust);
+    };
+    const creditedJob = async (op, cust) => {
+      const id = await directJob(op, cust, '2');
+      await releaseOn(id, op, cust, '1');
+      await write(vault, 'startWork', [id], op);
+      await write(vault, 'submitDelivery', [id, keccak256(toBytes(`work-${id}`))], op);
+      await write(vault, 'acceptDelivery', [id], cust);
+    };
+    // frank: seven credits from seven customers puts its rate at the 85% cap.
+    for (const c of custs.slice(0, 7)) await creditedJob(frank, c);
+    credit = cli('credit', '--address', frank);
+    assert.equal(credit.advanceRate, '85.00%');
+    assert.equal(credit.limit.usdt, '5.30');
+    assert.equal(credit.ifCredited.rate, '85.00%');
+    assert.equal(credit.ifCredited.limit.usdt, '5.80');
+    assert.equal(credit.ifCredited.text, 'its rate stays at 85.00%, the cap, and its limit goes from 5.30 to 5.80 USDT');
+    assert.equal(credit.ifPenalty.text, 'its rate goes from 85.00% to 70.00%');
+    const c8 = custs[7];
+    const job8 = await directJob(frank, c8, '3');
+    const ask8 = cli('calldata', 'requestAdvance', '--job', job8, '--amount', '2', '--from', frank);
+    assert.equal(ask8.simulation.ok, true);
+    assert.ok(ask8.summary.creditLine.includes('this job credits your Agent ID: your rate stays at 85.00%, the cap, and your limit goes from 5.30 to 5.80 USDT'));
+    assert.ok(ask8.summary.creditLine.includes('If a release of 1 USDT or more is written off, your rate goes from 85.00% to 70.00%'));
+    assert.ok(!ask8.summary.creditLine.includes('+5') && !ask8.summary.creditLine.includes('15 points'));
+    await send(ask8, frank);
+    const rel8 = cli('calldata', 'releaseAdvance', '--job', job8, '--ask-no', '1', '--full', '--from', c8);
+    assert.equal(rel8.simulation.ok, true);
+    assert.ok(rel8.summary.creditLine.includes('this job credits their Agent ID: their rate stays at 85.00%, the cap, and their limit goes from 5.30 to 5.80 USDT'));
+    assert.ok(rel8.summary.creditLine.includes('If it is written off, their rate goes from 85.00% to 70.00%'));
+    await send(rel8, c8);
+    ok('at the 85% cap: the ask and release summaries say a credit leaves the rate at 85.00% (limit 5.30 to 5.80) and a penalty takes it to 70.00%');
+
+    // ── after delivery: the real exits, not the walk-away line ──
+    const deliver8 = join(dir, 'job8.md');
+    writeFileSync(deliver8, '# job 8\n');
+    await write(vault, 'startWork', [job8], frank);
+    await send(cli('calldata', 'submitDelivery', '--job', job8, '--file', deliver8, '--from', frank), frank);
+    neg = cli('negotiation', '--job', job8);
+    assert.equal(neg.status, 'Delivered');
+    assert.equal(neg.ifWalkAway, null);
+    assert.equal(neg.afterDelivery.disputed, false);
+    assert.deepEqual(neg.afterDelivery.exits.map((e) => e.action), ['acceptDelivery', 'dispute', 'finalizeDelivery', 'refund']);
+    assert.ok(neg.afterDelivery.line.startsWith('Delivered: the customer can no longer refund this job. The customer accepts (it pays the operator the 1.00 USDT still in escrow) or disputes before'));
+    assert.ok(neg.afterDelivery.line.includes('If the customer stays silent until then, the operator can finalize'));
+    assert.ok(neg.afterDelivery.line.includes('A timely dispute holds the 1.00 USDT in escrow until the customer accepts, the operator refunds, or the team\'s Safe rules; there is no deadline for a ruling'));
+    assert.ok(!JSON.stringify(neg).includes('If the operator walks away now'));
+    job = cli('job', '--job', job8);
+    assert.equal(job.nextSteps[0], job.afterDelivery.line);
+    resumed = cli('resume', '--job', job8, '--address', c8);
+    assert.equal(resumed.nextStep.action, 'acceptDelivery');
+    assert.equal(resumed.nextStep.option.action, 'dispute');
+    assert.ok(resumed.nextStep.option.text.includes('A dispute holds the 1.00 USDT in escrow until the customer accepts, the operator refunds, or the team\'s Safe rules'));
+    assert.ok(resumed.nextStep.text.includes('the customer can no longer refund this job'));
+    assert.ok(!resumed.nextStep.text.includes('If they do not deliver'));
+    resumed = cli('resume', '--job', job8, '--address', frank);
+    assert.equal(resumed.nextStep.action, null);
+    assert.ok(resumed.nextStep.text.startsWith('Waiting for the customer to accept. If they stay silent, finalize after'));
+    ok('delivered: negotiation drops the walk-away line for the real exits (accept, dispute within 3 days, finalize after 3 silent days, a dispute holds the escrow)');
+
+    await send(cli('calldata', 'dispute', '--job', job8, '--from', c8), c8);
+    neg = cli('negotiation', '--job', job8);
+    assert.equal(neg.ifWalkAway, null);
+    assert.equal(neg.afterDelivery.disputed, true);
+    assert.deepEqual(neg.afterDelivery.exits.map((e) => e.action), ['acceptDelivery', 'refund', 'resolveDispute']);
+    assert.ok(neg.afterDelivery.line.startsWith('Disputed: the 1.00 USDT still in escrow is held until the customer accepts (which withdraws the dispute'));
+    assert.ok(neg.afterDelivery.line.includes('the operator refunds (it sends the 1.00 USDT still in escrow back to the customer, and the 2.00 USDT released early is written off against the operator\'s Agent ID'));
+    assert.ok(neg.afterDelivery.line.includes('there is no deadline for a ruling'));
+    resumed = cli('resume', '--job', job8, '--address', frank);
+    assert.equal(resumed.nextStep.action, null);
+    assert.equal(resumed.nextStep.option.action, 'refund');
+    assert.ok(resumed.nextStep.option.command.includes(`calldata refund --job ${job8} --from ${frank}`));
+    assert.ok(resumed.nextStep.text.includes('The operator may refund at any time.'));
+    resumed = cli('resume', '--job', job8, '--address', c8);
+    assert.equal(resumed.nextStep.action, null);
+    assert.equal(resumed.nextStep.option.action, 'acceptDelivery');
+    assert.ok(resumed.nextStep.text.startsWith('Disputed:'));
+    const refund8 = cli('calldata', 'refund', '--job', job8, '--from', frank);
+    assert.equal(refund8.simulation.ok, true);
+    assert.ok(refund8.warning.includes('it counts as a penalty: its rate goes from 85.00% to 70.00%'));
+    assert.deepEqual(refund8.summary.operatorRate, { now: '85.00%', after: '70.00%' });
+    const c8Before = await balance(c8);
+    await send(refund8, frank);
+    assert.equal((await balance(c8)) - c8Before, u('1'));
+    credit = cli('credit', '--address', frank);
+    assert.equal(credit.advanceRate, '70.00%');
+    // A4: growth is already at the cap, so another credit leaves the penalised rate where it is.
+    assert.equal(credit.ifCredited.rate, '70.00%');
+    assert.ok(credit.ifCredited.text.startsWith('its rate stays at 70.00%: credits count only up to the 85.00% cap, and the penalties come off after that cap'));
+    assert.equal(credit.ifPenalty.rate, '55.00%');
+    ok('disputed: the operator\'s resume offers its permitted refund; the refund\'s warning computes 85.00% to 70.00%, and after it a credit would leave 70.00% (A4)');
+
+    // gina: one credit, then one 1.00 write-off: 40%, headroom 1.30. One more penalty hits the floor.
+    const [g1c, g2c, g3c] = custs;
+    await creditedJob(gina, g1c);
+    const g2 = await directJob(gina, g2c, '2');
+    await releaseOn(g2, gina, g2c, '1');
+    await write(vault, 'refund', [g2], gina);
+    credit = cli('credit', '--address', gina);
+    assert.equal(credit.advanceRate, '40.00%');
+    assert.equal(credit.headroom.usdt, '1.30');
+    assert.equal(credit.ifPenalty.text, 'its rate goes from 40.00% to 30.00%, the floor');
+    assert.equal(credit.ifCredited.text, 'its rate goes from 40.00% to 45.00%, and its limit goes from 2.30 to 2.80 USDT');
+    const g3 = await directJob(gina, g3c, '3');
+    const askG3 = cli('calldata', 'requestAdvance', '--job', g3, '--amount', '1', '--from', gina);
+    assert.ok(askG3.summary.creditLine.includes('your rate goes from 40.00% to 45.00%, and your limit goes from 2.30 to 2.80 USDT'));
+    assert.ok(askG3.summary.creditLine.includes('your rate goes from 40.00% to 30.00%, the floor'));
+    await send(askG3, gina);
+    const relG3 = cli('calldata', 'releaseAdvance', '--job', g3, '--ask-no', '1', '--full', '--from', g3c);
+    assert.ok(relG3.summary.creditLine.includes('their rate goes from 40.00% to 45.00%'));
+    assert.ok(relG3.summary.creditLine.includes('If it is written off, their rate goes from 40.00% to 30.00%, the floor'));
+    await send(relG3, g3c);
+    const refundG3 = cli('calldata', 'refund', '--job', g3, '--from', gina);
+    assert.ok(refundG3.warning.includes('its rate goes from 40.00% to 30.00%, the floor'));
+    await send(refundG3, gina);
+    credit = cli('credit', '--address', gina);
+    assert.equal(credit.advanceRate, '30.00%');
+    assert.equal(credit.ifPenalty.text, 'its rate stays at 30.00%, the floor');
+    assert.ok(credit.ifCredited.text.startsWith('its rate stays at 30.00%, the floor: the penalties still outweigh the credits'));
+    ok('near the 30% floor: a penalty is said as 40.00% to 30.00% (not 25.00%), then "stays at 30.00%"; a credit there leaves the rate at the floor');
+
+    // frank again: nine more credits (16 in all) take the limit to 9.80; the next one stops at 10.
+    for (const c of custs.slice(7, 16)) await creditedJob(frank, c);
+    credit = cli('credit', '--address', frank);
+    assert.equal(credit.creditedRepayments, 16);
+    assert.equal(credit.limit.usdt, '9.80');
+    assert.equal(credit.ifCredited.text, 'its rate stays at 70.00%: credits count only up to the 85.00% cap, and the penalties come off after that cap, and its limit goes from 9.80 to 10.00 USDT');
+    await creditedJob(frank, custs[16]);
+    credit = cli('credit', '--address', frank);
+    assert.equal(credit.limit.usdt, '10.00');
+    assert.equal(credit.ifCredited.limit.usdt, '10.00');
+    assert.ok(credit.ifCredited.text.endsWith('and its limit stays at 10.00 USDT, the ceiling'));
+    const jobCeil = await directJob(frank, custs[17], '3');
+    const askCeil = cli('calldata', 'requestAdvance', '--job', jobCeil, '--amount', '1', '--from', frank);
+    assert.equal(askCeil.simulation.ok, true);
+    assert.ok(askCeil.summary.creditLine.includes('this job credits your Agent ID: your rate stays at 70.00%: credits count only up to the 85.00% cap, and the penalties come off after that cap, and your limit stays at 10.00 USDT, the ceiling'));
+    assert.ok(askCeil.summary.creditLine.includes('your rate goes from 70.00% to 55.00%'));
+    ok('at the 10 USDT limit ceiling: a credit is said to leave the limit at 10.00 (9.80 to 10.00 just before), and with a penalty past the 85% cap the rate stays at 70.00% (A4)');
+
     // ── last, because it moves the chain's clock: a release under 12 hours before the deadline,
     //    then the operator walks away and the customer refunds after the deadline ──
     const walkState = { FLOATLINE_STATE: join(dir, 'walk-state', 'jobs.json') };
@@ -1070,10 +1288,48 @@ async function main() {
     assert.ok(askW.warning.startsWith('Only 1h'));
     assert.ok(askW.warning.includes('left before the deadline'));
     await send(askW, operator);
+    // A second job with an ask open while jobW's release is decided: the release on jobW uses the
+    // same Agent ID's headroom, so jobS's cap falls below its open ask.
+    const createS = cli('calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '2', '--terms-file', termsPath, '--deadline-hours', '2');
+    await send(createS, operator);
+    const jobS = createS.jobId;
+    await send(cli('calldata', 'approve', '--job', jobS), customer);
+    await send(cli('calldata', 'fund', '--job', jobS), customer);
+    await send(cli('calldata', 'requestAdvance', '--job', jobS, '--amount', '1', '--from', operator), operator);
+    quote = cli('quote', '--job', jobS);
+    assert.equal(quote.cap.usdt, '1.10'); // 55% of 2.00, headroom 1.70
+    assert.equal(quote.canReleaseAll, true);
     const releaseW = cli('calldata', 'releaseAdvance', '--job', jobW, '--ask-no', '1', '--full', '--from', customer);
     assert.ok(releaseW.warning.includes('Releasing does not move it'));
     assert.ok(releaseW.warning.includes('you can refund only 1.80 USDT, and 1.20 USDT is written off'));
     await send(releaseW, customer);
+
+    // Headroom 1.70 - 1.20 = 0.50 now caps jobS below its 1.00 ask: no "release all".
+    quote = cli('quote', '--job', jobS);
+    assert.equal(quote.limitedBy, 'headroom');
+    assert.equal(quote.canRelease, true);
+    assert.equal(quote.canReleaseAll, false);
+    assert.equal(quote.canDecline, true);
+    assert.equal(quote.releaseRange.min.show, '0.25');
+    assert.equal(quote.releaseRange.max.show, '0.50');
+    assert.equal(quote.releaseRange.all, false);
+    assert.ok(quote.releaseRange.text.includes('cannot be released in full now') && quote.releaseRange.text.includes('up to 0.50 USDT, from 0.25'));
+    neg = cli('negotiation', '--job', jobS);
+    assert.deepEqual(neg.choices.map((c) => c.choice), ['release up to the cap', 'decline']);
+    assert.equal(neg.choices[0].range.min.show, '0.25');
+    assert.equal(neg.choices[0].range.max.show, '0.50');
+    assert.ok(neg.choices[0].command.includes('--amount') && !neg.choices[0].command.includes('--full'));
+    assert.ok(neg.choicesNote.includes('release up to 0.50 USDT (from 0.25'));
+    resumed = cli('resume', '--job', jobS, '--address', customer);
+    assert.equal(resumed.nextStep.action, 'answerAsk');
+    assert.deepEqual(resumed.nextStep.choices.map((c) => c.choice), ['release up to the cap', 'decline']);
+    assert.ok(resumed.nextStep.text.includes('release up to 0.50 USDT'));
+    assert.ok(cli('job', '--job', jobS).nextSteps.some((s) => s.includes('release up to 0.50 USDT')));
+    const fullS = cli('calldata', 'releaseAdvance', '--job', jobS, '--ask-no', '1', '--full', '--from', customer);
+    assert.equal(fullS.error, 'over_cap');
+    assert.ok(fullS.hint.startsWith('The whole ask (1.00 USDT) cannot be released now') && fullS.hint.includes('Release up to 0.50 USDT'));
+    assert.equal(cli('calldata', 'releaseAdvance', '--job', jobS, '--ask-no', '1', '--amount', '0.5', '--from', customer).simulation.ok, true);
+    ok('the cap fell below the open ask (headroom used by another release): quote, negotiation and resume offer "release up to 0.50" (from 0.25), never "release all"');
     await send(cli('calldata', 'startWork', '--job', jobW, '--from', operator), operator);
     resumed = cliWith(walkState, 'resume', '--job', jobW);
     assert.ok(resumed.nextStep.text.includes('1.20 USDT of the price was released to you early: deliver before the deadline'));
@@ -1087,7 +1343,7 @@ async function main() {
     const refundW = cli('calldata', 'refund', '--job', jobW, '--from', customer);
     assert.equal(refundW.simulation.ok, true);
     assert.ok(refundW.warning.includes('only what is still in escrow (1.80 USDT)'));
-    assert.ok(refundW.warning.includes('its rate drops 15 points'));
+    assert.ok(refundW.warning.includes('it counts as a penalty: its rate goes from 55.00% to 40.00%'));
     const custBeforeW = await balance(customer);
     const refundWTx = cli('tx', '--hash', (await send(refundW, customer)).transactionHash);
     assert.equal((await balance(customer)) - custBeforeW, u('1.8'));
@@ -1099,7 +1355,28 @@ async function main() {
     assert.equal(credit.lostPrincipal.usdt, '1.80');
     assert.equal(cli('credit', '--address', customer).asCustomer.writtenOff.usdt, '1.80');
     assert.equal(cliWith(walkState, 'resume', '--job', jobW).nextStep.text, 'This job is finished (Refunded). Nothing to do.');
-    ok('after the deadline no delivery is taken; the customer refunds 1.80, and the 1.20 release is written off with a 15-point rate cut');
+    ok('after the deadline no delivery is taken; the customer refunds 1.80, and the 1.20 release is written off: the rate goes from 55.00% to 40.00%');
+
+    // jobS is past its deadline with ask #1 still open: no release, but the decline is still offered.
+    quote = cli('quote', '--job', jobS);
+    assert.equal(quote.releaseBlocker.code, 3);
+    assert.equal(quote.canDecline, true);
+    assert.ok(quote.declineText.includes('can be declined'));
+    neg = cli('negotiation', '--job', jobS);
+    assert.equal(neg.negotiation.status, 'Lapsed');
+    assert.deepEqual(neg.choices.map((c) => c.choice), ['decline']);
+    assert.ok(neg.choicesNote.includes('Declining is still possible'));
+    resumed = cli('resume', '--job', jobS, '--address', customer);
+    assert.equal(resumed.nextStep.option.action, 'refund');
+    assert.deepEqual(resumed.nextStep.choices.map((c) => c.choice), ['decline']);
+    assert.ok(resumed.nextStep.choices[0].command.includes(`calldata declineAdvance --job ${jobS} --ask-no 1`));
+    assert.ok(resumed.nextStep.text.includes('it can no longer be released, but it can still be declined'));
+    assert.ok(cli('job', '--job', jobS).nextSteps.some((s) => s.includes('it can still be declined')));
+    const lateDecline = cli('calldata', 'declineAdvance', '--job', jobS, '--ask-no', '1', '--from', customer);
+    assert.equal(lateDecline.simulation.ok, true);
+    await send(lateDecline, customer);
+    await send(cli('calldata', 'refund', '--job', jobS, '--from', customer), customer);
+    ok('after the deadline an open ask is offered for decline (quote, negotiation, resume, job), and the decline goes through');
 
     console.log('\n  note publishing (POST /api/documents) is not covered: this test does not run the Floatline backend');
     console.log(`\nall ${step} checks passed`);

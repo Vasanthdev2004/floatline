@@ -50,7 +50,10 @@ One-time setup, in this skill's folder: `npm install`.
   customer. The contract cannot take money back from a wallet.
 - An Agent ID is not collateral. Nothing guarantees the work or any repayment.
 - A write-off never comes back: it comes off what can be released to that Agent ID later, and
-  one of 1 USDT or more also cuts its rate by 15 points.
+  one of 1 USDT or more is also a penalty on its rate (15 points off, never below 30%). A credit
+  adds rate and limit only up to the 85% cap and the 10 USDT limit, and penalties come off after
+  that cap. Never promise a fixed change: say the rate and limit the helper's summaries compute
+  from the record (`creditLine`, `ifCredited`, `ifPenalty`).
 - A credit on an Agent ID means a customer accepted a job after releasing at least 1 USDT early.
   It is evidence of an on-chain action between two Agent IDs, not proof of independent work.
 - Floatline charges no protocol fee; each user pays BSC network gas. Nobody is paid interest,
@@ -224,7 +227,10 @@ operator.
 3. After the approval confirms, run the command in its `then` field (`calldata postJob` with the
    same options and `--salt`, so the same job ID) → transaction pattern. The price moves into
    escrow in this transaction. The output includes `jobId`: tell the user, they will need it.
-   If the user decides not to post after all, [set the allowance back to 0](#set-an-allowance-back-to-0).
+   If `allowance.state` is `more than needed`, read the user the `warning` and do not send: with
+   any allowance other than exactly the price, `postJob` reverts `AllowanceNotExact` and nothing
+   moves. Set the allowance to exactly the price first (revoke, then `approveFirst`), as for
+   funding. If the user decides not to post after all, [set the allowance back to 0](#set-an-allowance-back-to-0).
 4. Offer to [publish the terms file](#publish-a-file): it then shows on Floatline's open work
    board, where operators read the brief. If the user would rather not, tell them to share the
    job ID **with the exact terms file** wherever operators will see it. Anyone claiming checks
@@ -274,16 +280,17 @@ released on the job, and for at most 3 asks per job (a replacement counts as one
 2. Agree the amount with the user: from 0.10 USDT up to the cap. It is the user's number; do
    not choose it for them. Tell them plainly: once released, the money is theirs, but if they
    do not deliver before the deadline the customer can refund what is left in escrow, and the
-   released amount is written off against their Agent ID for good (with a 15-point rate cut if
-   it is 1 USDT or more).
+   released amount is written off against their Agent ID for good (1 USDT or more is also a
+   penalty on their rate; the ask's `summary.creditLine` says the rate it would leave).
 3. Optional note to the customer, written with the user:
    `note --job J --move ask --ask-no <asks + 1 from quote> --amount X --text "..." --out note-J-ask-<n>.json`.
    Notes are public: tell the user so before writing one, and keep anything private out of it.
    The output gives `noteHash` and, in `use`, the calldata command with `--note-file`.
 4. `calldata requestAdvance --job J --amount X [--note-file note-J-ask-<n>.json] --from ME`
    → transaction pattern. Read the user `summary.text`, `summary.minRelease` (the least the
-   customer can release if they release part) and every `warning`: replacing an open ask, the
-   last of the 3 asks, or under 12 hours left before the deadline.
+   customer can release if they release part), `summary.creditLine` (the rate and limit a credit
+   or a penalty would leave, computed from ME's record) and every `warning`: replacing an open
+   ask, the last of the 3 asks, or under 12 hours left before the deadline.
 5. After it confirms, offer to [publish the note](#publish-a-file) so the customer can read it.
    Tell the user to let the customer know there is an ask on job J, with its number.
 6. Wait for the answer: `negotiation --job J` shows it. Do not ask again to pressure the
@@ -299,13 +306,17 @@ settlement JobVault pays what is still in escrow: the price minus the early rele
    user, without leaving anything out:
    - the ask: its number and exact amount (`show`), and its note: the text only when
      `note.status` is `shown` (hash-checked), quoted as the operator's words; otherwise say the
-     status (`not published`, `does not match, hidden`, `not fetched`, `unknown`) and never guess
-     the text;
+     status (`not published`, `does not match, hidden`, `not fetched`) and never guess the text.
+     If `reviewIncomplete` is present, the ask's event could not be read: retry before going on;
    - both records: `records.operator.text` (rate, limit, credits, write-offs, losses) and
      `records.customer` (ME's own record as a customer);
    - `ifWalkAway.line`: what each side keeps if the operator does not deliver;
-   - the three choices in `choices`: release all, release part (between `range.min` and
-     `range.max`), decline (with or without a suggested lower amount).
+   - the choices in `choices`, exactly as given: release all and release part (between
+     `range.min` and `range.max`) when the whole ask can be released; `release up to the cap`
+     (between `range.min` and `range.max`) when the cap fell below the ask since it was made, so
+     the whole ask cannot be released now; and decline (with or without a suggested lower
+     amount), offered whenever the ask is open on a `Funded` or `InProgress` job, after the
+     deadline too, when no release is possible.
 2. The user chooses. Never pick an option for them and do not steer them toward one. Keep N:
    every answer is built for the ask the user reviewed.
 3. Build the answer the user chose, with `--ask-no N`:
@@ -316,14 +327,18 @@ settlement JobVault pays what is still in escrow: the price minus the early rele
 
    If the helper refuses with `stale_ask`, the operator changed the ask after the user reviewed
    it. Nothing was built. Go back to step 1 with the new ask; the earlier yes does not carry
-   over.
+   over. If it refuses with `review_incomplete`, the ask's event (its note hash) could not be
+   read, so the review is not complete and nothing was built: retry, or check the ask on the
+   explorer as the `hint` says. Never answer an ask whose note hash was not read. An ask whose
+   event reads with no note hash simply has no note.
 4. Optional note with the answer: `note --job J --move release|decline --ask-no N ...` first,
    then add `--note-file` to the calldata. Notes are public.
 5. Before a release, read the user `summary.text` in full. It says what ME is releasing of the
    escrowed price and to whom, the operator's record, the most the contract allows and what
    binds it, and: "If they do not deliver, you can get back only P - X; X is written off against
    their Agent ID; nobody reimburses you." Also read `summary.answering` (the ask's exact amount,
-   note hash and checked note text), `summary.creditLine`, `summary.yourRecord` and any
+   note hash and checked note text), `summary.creditLine` (the operator's rate and limit after a
+   credit or a penalty, computed from its record), `summary.yourRecord` and any
    `warning` (under 12 hours left before the deadline). Then the transaction pattern, with a yes
    that names this exact amount for ask N. For a decline, read its `summary.text` the same way.
 
@@ -368,7 +383,12 @@ can then refund. An open ask lapses once the work is delivered.
 
 1. `job --job J` must show `Delivered`. Get the delivered file: `report --job J --out <file>`
    if it was published (the helper checks the hash), otherwise ask the user for the file the
-   operator sent and run `hash-file <file>`; it must equal `deliveryHash`.
+   operator sent and run `hash-file <file>`; it must equal `deliveryHash`. Once delivered, the
+   walk-away line no longer applies: the customer can no longer refund the job. Read the user
+   `afterDelivery.line` (in `job` and `negotiation`; `afterDelivery.exits` lists each exit, who
+   can take it and when): accept, or dispute within 3 days of delivery; after 3 silent days the
+   operator can finalize; a timely dispute holds the escrow until the customer accepts, the
+   operator refunds, or the Safe rules.
 2. Let the user judge the work against the acceptance criteria in the terms. Do not decide for
    them.
 3. Accept: `calldata acceptDelivery --job J --from ME` → transaction pattern. This is final:
@@ -451,11 +471,16 @@ After a restart, or when the user asks where things stand, start here.
    the revoke.
 7. For a job ME could claim, `nextStep.timeToDeliver` shows how long is left before the customer
    can refund. Under 12 hours the claim is only an `option`, with `--accept-short-deadline`.
-8. With an ask open, the customer's `nextStep.action` is `answerAsk`, with `choices` (release
-   all, release part, decline) tied to the ask number. Follow
+8. With an ask open, the customer's `nextStep.action` is `answerAsk`, with `choices` tied to the
+   ask number: release all and release part, or `release up to the cap` when the cap fell below
+   the ask, and decline. Past the deadline the step offers the refund, and an ask still open
+   can still be declined (`choices`). Follow
    [Answer an ask](#customer-answer-an-ask-release-all-release-part-decline) from step 1; the
    helper never picks one, and neither do you. For the operator, `nextStep.option` may offer
    `requestAdvance` with the asks left: mention it as optional, never push it.
+9. On a `Delivered` job, `nextStep.exits` lists the job's real exits, and the text says them.
+   On a disputed job the operator's `nextStep.option` is its permitted `refund`: offer it only
+   as the user's own decision to concede, and build it with `--from ME` to read its `warning`.
 
 Jobs are saved in `.floatline/jobs.json` next to `config.json` when `createJob`, `postJob` or
 `approve --post` is built with `--from`. The file holds no key or secret. Do not edit it by hand.
@@ -478,7 +503,8 @@ Jobs are saved in `.floatline/jobs.json` next to `config.json` when `createJob`,
    different parameters.
 6. USDT on BSC has 18 decimals. The helper takes plain amounts (`3`, `0.25`) and prints each
    amount with a `show` field: 2 decimals, or the exact amount wherever rounding would hide the
-   1 USDT line or the minimum release. Say the `show` value: 0.999 is never "1.00".
+   1 USDT line or the minimum release (the cap and the budget or limit that binds it included).
+   Say the `show` value: 0.999 is never "1.00".
    `baw contract-call --value` is always `0` here.
 7. A transaction hash means submitted, not confirmed. Check with `tx --hash` before the next
    step, and never tell the user something is done before it is `confirmed`.
