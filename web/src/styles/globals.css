@@ -5,8 +5,9 @@
    Colour discipline: yellow (accent) belongs to the pool. It is the brand ground (the dithered tide
    in the hero, the dot in the close), the one primary button in view, and the pool's own money: an
    advance, a repayment to the pool, the pool's series in a chart. Everything else is ink, muted and
-   faint on three surface steps. Status colours (good, info, danger) are a separate system and only
-   ever appear as a dot, a chip tint, or the word next to them. */
+   faint on three surface steps. Status colours (good, info, danger) are a separate system, kept quiet
+   on purpose: a soft coral for a loss, a sage for a settled or credited job, a steel blue for work in
+   progress. They only ever colour a word, a chip tint or a thin line, never a filled panel. */
 @theme {
   --color-bg: #0b0e11;
   --color-surface: #12161b;
@@ -20,9 +21,9 @@
   --color-accent: #f0b90b;
   --color-accent-hi: #fcd535;
   --color-accent-ink: #181200;
-  --color-danger: #f6465d;
-  --color-good: #2ebd85;
-  --color-info: #5aa9e6;
+  --color-danger: #e5866f;
+  --color-good: #8cc5a3;
+  --color-info: #93b2db;
 
   --font-sans: var(--font-host-grotesk), ui-sans-serif, system-ui, sans-serif;
   --font-display: var(--font-newsreader), ui-serif, Georgia, serif;
@@ -76,9 +77,9 @@
   --color-ink: #15171a;
   --color-muted: #4c545e;
   --color-faint: #68707b;
-  --color-danger: #c9283f;
-  --color-good: #0b7a52;
-  --color-info: #1d6cb5;
+  --color-danger: #b0472f;
+  --color-good: #2f6f4e;
+  --color-info: #355f96;
   --accent-fg: #8a5e00;
   --fx: 24 18 0;
   --dot-a: 0.13;

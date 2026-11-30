@@ -313,11 +313,12 @@ export function SessionVisual() {
               The pool can advance <Money value={EX.principal} tone="accent" /> on this <Money value={EX.price} /> job. At acceptance it
               takes back <Money value={EX.back} /> first (the advance plus a 2% fee), and you get <Money value={EX.net} />.
             </Said>
-            <p className="flex max-w-[560px] gap-2.5 rounded-ctl border border-danger/30 bg-danger/[0.06] px-3.5 py-2.5 text-[13px] leading-5 text-muted">
+            <p className="flex max-w-[560px] gap-2.5 rounded-ctl border border-line bg-raised/50 px-3.5 py-2.5 text-[13px] leading-5 text-muted">
               <TriangleAlert aria-hidden strokeWidth={1.75} className="mt-0.5 size-4 shrink-0 text-danger" />
               <span>
-                If this job is refunded while the advance is open, the advance is written off against your Agent ID for good: the rate
-                drops 15 points and the lost amount never returns to your limit.
+                If this job is refunded while the advance is open,{" "}
+                <span className="text-ink">the advance is written off against your Agent ID for good</span>: the rate drops 15 points
+                and the lost amount never returns to your limit.
               </span>
             </p>
           </div>
