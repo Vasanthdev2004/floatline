@@ -1,7 +1,7 @@
 "use client";
 
 import type { CSSProperties, ReactNode } from "react";
-import { amountFromWei, type Amount, type JobDetail } from "@/lib/api";
+import { amountFromWei, whenParts, type Amount, type JobDetail } from "@/lib/api";
 import { limitedByTag, refundTag } from "@/lib/negotiation";
 import { Money } from "@/components/ds";
 import { cn } from "@/lib/utils";
@@ -188,9 +188,22 @@ function EndsLine({ job, op, cust, late }: { job: JobDetail; op: string; cust: s
     );
   } else if ((job.status === "Funded" || job.status === "InProgress") && n.ifWalkAway) {
     const w = n.ifWalkAway;
+    // a claimed posted job not started yet: the idle-claim refund comes before the deadline (spec 19, A15)
+    const idle = n.idleClaimRefund;
+    const idleAt = whenParts(idle?.possibleFrom);
     body = isZero(w.keptByOperator) ? (
       <>
-        If <B>{op}</B> walks away now, <B>{cust}</B> can get back all <B>{shown(w.customerRecovers)}</B> after the deadline. Nothing has been released early.
+        If <B>{op}</B> walks away now, <B>{cust}</B> can get back all <B>{shown(w.customerRecovers)}</B>{" "}
+        {idle?.possibleNow && idleAt ? (
+          "now, by refunding the idle claim"
+        ) : idleAt ? (
+          <>
+            from <B>{`${idleAt.day.replace(/ \d{4}$/, "")}, ${idleAt.time}`}</B> if work has not started, otherwise after the deadline
+          </>
+        ) : (
+          "after the deadline"
+        )}
+        . Nothing has been released early.
       </>
     ) : (
       <>

@@ -221,12 +221,6 @@ running server, set `logsRpcUrls` to a node with full log history. See the backe
 and it cannot sign or send a transaction. Lookups are by wallet address or job ID; no page or
 route takes a `.ai` name.
 
-**Not yet moved to the single contract.** The table below is the site as designed for JobVault
-alone. The code in `web/src` still has the two-contract pages: `/pool` instead of `/rules`
-(it reads `/api/pool`, which now answers 301 to `/api/rules`), and the job, credit and work
-pages still read field names the API has renamed or removed (`poolRepaid`, `creditEarned`,
-`advanceEligibleCustomer`). Until the site is updated, read the API directly.
-
 | Page | Shows |
 | --- | --- |
 | `/` | What Floatline is, live totals, one settled job followed transaction by transaction, the risks |

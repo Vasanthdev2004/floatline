@@ -202,12 +202,24 @@ export function releaseNearDeadline(deadline: string | null | undefined, now: nu
 
 /**
  * The walk-away line: what each side ends with if the operator stops now. Names are what the page
- * shows for each party (a handle the chain returned, or a short address).
+ * shows for each party (a handle the chain returned, or a short address). `idle` is the idle-claim
+ * refund on a claimed posted job that has not started (spec 19, A15): `at` is when it opens, already
+ * formatted, and `now` whether it is open by the chain's clock. Without it the deadline is the way back.
  */
-export function walkAwaySentence(operator: string, customer: string, w: WalkAway | null | undefined): string | null {
+export function walkAwaySentence(
+  operator: string,
+  customer: string,
+  w: WalkAway | null | undefined,
+  idle?: { at: string; now: boolean } | null,
+): string | null {
   if (!w) return null;
   if (isZero(w.keptByOperator)) {
-    return `If ${operator} walks away now, ${customer} can get back all ${w.customerRecovers.usdt} after the deadline. Nothing has been released early.`;
+    const when = idle?.now
+      ? "now, by refunding the idle claim"
+      : idle
+        ? `from ${idle.at} if work has not started, otherwise after the deadline`
+        : "after the deadline";
+    return `If ${operator} walks away now, ${customer} can get back all ${w.customerRecovers.usdt} ${when}. Nothing has been released early.`;
   }
   return (
     `If ${operator} walks away now, ${customer} can get back ${w.customerRecovers.usdt} after the deadline. ` +

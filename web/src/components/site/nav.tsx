@@ -197,7 +197,9 @@ export function Nav({ current }: { current?: NavKey | null }) {
         </MotionConfig>
 
         <div className="nav-r flex items-center justify-end gap-1.5">
-          <Network className="mr-1 hidden lg:inline-flex" />
+          {/* the capsule has no room for it beside the links: shown on the open row only (and in the phone menu),
+              fading back in once this end has slid out past the links */}
+          <Network className={cn("mr-1 hidden", !solid && "enter [--d:240ms] lg:inline-flex")} />
           <ThemeToggle className="rounded-full" />
           <Button
             href="/join/"

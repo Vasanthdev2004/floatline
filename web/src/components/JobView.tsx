@@ -1017,6 +1017,7 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
   // the deadline only governs a job until it is delivered; after that the review cutoff does
   const delivering = job.status === "Posted" || job.status === "Funded" || job.status === "InProgress";
   const clock = delivering ? deliverClock(job.deadline, now) : null;
+  const idle = job.negotiation?.idleClaimRefund ?? null;
   const reviewing = job.status === "Delivered" && !job.disputed;
   const adv = job.advance;
   return (
@@ -1073,8 +1074,10 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
                 {clock?.short && !clock.passed ? <Chip tone="danger">Short on time</Chip> : null}
               </p>
               <p className="t-small text-faint">
-                {job.status === "Posted" && clock?.passed ? "Claims closed" : clock?.passed ? "Delivery closed; refund possible since" : "Delivery closes and a refund is possible from"}{" "}
+                {job.status === "Posted" && clock?.passed ? "Claims closed" : clock?.passed ? "Delivery closed; refund possible since" : idle?.possibleFrom ? "Delivery closes" : "Delivery closes and a refund is possible from"}{" "}
                 {when(job.deadline)}
+                {/* a claimed posted job not started yet: the customer's refund opens before the deadline (spec 19, A15) */}
+                {!clock?.passed && idle?.possibleFrom ? `; the idle-claim refund ${idle.possibleNow ? "has been open since" : "opens"} ${when(idle.possibleFrom)}` : null}
               </p>
             </Fact>
           ) : reviewing ? (

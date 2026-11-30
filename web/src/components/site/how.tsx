@@ -791,6 +791,8 @@ type Neg = {
   /** The cap the release (or else the latest ask) carried: what the record allowed at that block. */
   cap: { amount: Amount; rateBps: number; by: LimitedBy; byRate: Amount } | null;
   walk: WalkAway | null;
+  /** A claimed posted job not started yet: when the customer's idle-claim refund opens, and whether it has. */
+  idle?: { at: string; now: boolean } | null;
   records: { operator: OperatorRecord | null; customer: CustomerRecord | null };
   thread: ThreadEntry[];
   receipt: { label: string; at: string | null; amount: Amount; to: string; early?: boolean; pending?: boolean; loss?: boolean }[];
@@ -814,6 +816,7 @@ function fromDetail(d: JobDetail): Neg | null {
         : { amount: n.inEscrow, kind: "escrow" as const };
   const opName = named(d.operator, "the operator");
   const cuName = named(d.customer, "the customer");
+  const idleAt = whenParts(n.idleClaimRefund?.possibleFrom);
   const receipt: Neg["receipt"] = [];
   if (d.receipt?.steps?.length) {
     for (const st of d.receipt.steps) {
@@ -846,6 +849,7 @@ function fromDetail(d: JobDetail): Neg | null {
     rest,
     cap: capFrom ? { amount: capFrom.cap, rateBps: capFrom.rateBps, ...capTerms(d.price, d.budget, capFrom.cap, capFrom.rateBps) } : null,
     walk: n.ifWalkAway,
+    idle: idleAt ? { at: `${idleAt.day}, ${idleAt.time}`, now: Boolean(n.idleClaimRefund?.possibleNow) } : null,
     records: d.records ?? { operator: null, customer: null },
     thread,
     receipt,
@@ -1140,7 +1144,7 @@ function Outcome({ n }: { n: Neg }) {
   const op = named(n.operator, "the operator");
   const cu = named(n.customer, "the customer");
   let text: string | null = null;
-  if (n.rest.kind === "escrow") text = walkAwaySentence(op, cu, n.walk);
+  if (n.rest.kind === "escrow") text = walkAwaySentence(op, cu, n.walk, n.idle);
   else if (n.rest.kind === "settled")
     text = some(n.released)
       ? `Settled: ${op} got ${n.released.usdt} early and ${n.rest.amount.usdt} at settlement, ${n.price.usdt} in all.`

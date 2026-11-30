@@ -16,7 +16,8 @@ cannot release, ask for or decline an early payment, withdraw anyone's ask, rule
 a job where it is itself the customer or the operator, move escrow anywhere but to a job's own
 customer or operator, change who gets paid or how much, erase or edit credit history, upgrade
 the contract, or change the token or the registry. It does not choose whose jobs can carry an
-early release, and no team money is at stake in any job.
+early release, and it puts no money into any job: an early release comes only out of the
+customer's own escrow. Team wallets that post or take jobs are flagged on the proof page.
 
 The deployer key has no powers. JobVault is deployed with the Safe as admin.
 

@@ -591,7 +591,9 @@ function Rail({ r }: { r: Rules }) {
             {duration(v.deadlineDelaySeconds.min)} <span className="text-faint">to</span> {duration(v.deadlineDelaySeconds.max)}
           </Leader>
           <Leader label="Review after delivery">{duration(v.reviewPeriodSeconds)}</Leader>
-          <Leader label="Start work after a claim">within {duration(v.claimStartGraceSeconds)}</Leader>
+          <Leader label="Idle-claim refund opens">
+            {duration(v.claimStartGraceSeconds)} <span className="text-faint">after a claim</span>
+          </Leader>
           <Leader label="Posted jobs claimed at once">
             <span className="tnum">{v.maxActiveClaims}</span> <span className="text-faint">per Agent ID</span>
           </Leader>
@@ -1173,7 +1175,7 @@ function ClaimSection({ c }: { c: Consts }) {
       <Head
         id="claims-h"
         title="A claimed job, on one clock"
-        lead={`A posted job has one deadline, set by the customer. After a claim the operator has ${duration(j.claimStartGraceSeconds)} to start work: a claim left idle can be refunded in full by the customer.`}
+        lead={`A posted job has one deadline, set by the customer. A claim never expires and JobVault sets no time to start work, but from ${duration(j.claimStartGraceSeconds)} after a claim, if work has not started and nothing was released, the customer can refund the full price.`}
         note={<Tag>Bytecode</Tag>}
       />
       <div className="mt-8 grid gap-6">
@@ -1182,7 +1184,9 @@ function ClaimSection({ c }: { c: Consts }) {
           <ClaimClock grace={j.claimStartGraceSeconds} review={j.reviewPeriodSeconds} deadlines={j.deadlineDelaySeconds} className="mt-6" />
           <div className="mt-6 grid gap-x-10 gap-y-3 border-t border-line pt-4 lg:grid-cols-2">
             <div>
-              <Leader label="Start work after a claim">within {duration(j.claimStartGraceSeconds)}</Leader>
+              <Leader label="Idle-claim refund opens">
+                {duration(j.claimStartGraceSeconds)} <span className="text-faint">after the claim</span>
+              </Leader>
               <Leader label="Idle-claim refund">the full price</Leader>
               <Leader label="Claimed jobs at once">
                 <span className="tnum">{j.maxActiveClaims}</span> <span className="text-faint">per Agent ID</span>
@@ -1540,7 +1544,7 @@ function SafeSection({ c, live }: { c: Consts; live: Rules | null }) {
       <Head
         id="safe-h"
         title="What the Safe can and cannot do"
-        lead="The team's Safe is JobVault's admin. These are all of its powers, each with the limit the contract puts on it. It does not choose whose jobs can carry an early payment, and no team money is at stake in any job."
+        lead="The team's Safe is JobVault's admin. These are all of its powers, each with the limit the contract puts on it. It does not choose whose jobs can carry an early payment, and it puts no money into any job: an early release comes only out of the customer's own escrow. Team wallets that post or take jobs are flagged on the proof page."
         note={
           live ? (
             <span className="inline-flex flex-wrap items-center justify-end gap-x-2">

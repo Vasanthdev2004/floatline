@@ -256,8 +256,8 @@ function ClaimRules({ rules }: { rules: Rules | null }) {
           One clock from the claim
         </h2>
         <p className="t-body mt-2 text-muted">
-          A claim does not move the deadline. The operator has {span(grace)} after claiming to start work; a claim left idle, with nothing released, can be refunded in full by the
-          customer.{" "}
+          A claim does not move the deadline, and it does not expire. The operator should start work within {span(grace)}: from then on, while work has not started and nothing is
+          released, the customer can refund the full price.{" "}
           <a href="/rules/#claims" className="text-ink underline decoration-line-strong underline-offset-4 transition-colors hover:decoration-ink">
             The rules in full
           </a>
