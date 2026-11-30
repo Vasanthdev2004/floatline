@@ -1652,6 +1652,58 @@ async function main() {
     await assert.rejects(write(vault, 'refund', [P3], customer));
     ok('after a release the idle-claim refund is refused (and JobVault refuses it), with the deadline refund and its write-off spelled out');
 
+    // A15 when the deadline comes first: a posted job claimed less than 1 hour before its
+    // deadline never reaches the idle-claim refund, so every view gives the deadline instead.
+    await write(usdt, 'mint', [customer, u('3')], admin);
+    await send(cliWith(r2, 'calldata', 'approve', '--post', ...idleArgs), customer);
+    const post4 = cliWith(r2, 'calldata', 'postJob', ...idleArgs);
+    await send(post4, customer);
+    const P4 = post4.jobId;
+    const deadline4 = (await readVault('getJob', [P4])).deadline;
+    await setChainTime(deadline4 - 1800n);
+    const claim4 = cli('calldata', 'claimJob', '--job', P4, '--terms-file', postedTerms, '--accept-short-deadline', '--from', hank);
+    assert.ok(claim4.summary.startWork.startsWith(`The deadline (${isoOf(deadline4)}) is no more than 1 hour away`));
+    assert.ok(claim4.summary.startWork.includes('never opens on this claim'));
+    await send(claim4, hank);
+    const claimedAt4 = await readVault('claimedAt', [P4]);
+    const opens4 = isoOf(claimedAt4 + 3600n);
+    assert.ok(claimedAt4 + 3600n > deadline4);
+    await setChainTime(claimedAt4 + 300n);
+    const early4 = cli('calldata', 'refund', '--job', P4, '--from', customer);
+    assert.equal(early4.ok, false);
+    assert.equal(early4.error, 'before_deadline');
+    assert.equal(early4.data, undefined);
+    assert.equal(early4.possibleAt, isoOf(deadline4));
+    assert.equal(early4.secondsLeft, Number(deadline4 - claimedAt4 - 300n));
+    assert.ok(early4.hint.includes(`Your earliest refund is at the deadline, ${isoOf(deadline4)}`));
+    assert.ok(early4.hint.includes(`Build this again at or after ${isoOf(deadline4)}.`));
+    assert.ok(!early4.hint.includes(`Build this again at or after ${opens4}`));
+    const job4 = cli('job', '--job', P4);
+    assert.equal(job4.idleClaim.deadlineFirst, true);
+    assert.equal(job4.idleClaim.possible, false);
+    assert.equal(job4.idleClaim.possibleAt, isoOf(deadline4));
+    assert.equal(job4.idleClaim.idleClaimOpensAt, opens4);
+    assert.ok(job4.nextSteps.some((s) => s.startsWith('Customer: The operator claimed this posted job at') && s.includes(`the customer may refund the full 3.00 USDT at ${isoOf(deadline4)}`)));
+    assert.equal(cli('negotiation', '--job', P4).idleClaim.possibleAt, isoOf(deadline4));
+    resumed = cli('resume', '--job', P4, '--address', customer);
+    assert.equal(resumed.nextStep.idleClaim.possibleAt, isoOf(deadline4));
+    assert.equal(resumed.nextStep.option, undefined);
+    assert.ok(resumed.nextStep.text.includes(`the customer may refund the full 3.00 USDT at ${isoOf(deadline4)}`));
+    assert.ok(!resumed.nextStep.text.includes(`nothing is released by ${opens4}`));
+    resumed = cli('resume', '--job', P4, '--address', hank);
+    assert.equal(resumed.nextStep.action, 'startWork');
+    assert.ok(resumed.nextStep.text.includes('so the customer\'s idle-claim refund never opens; the deadline is the cutoff'));
+    assert.ok(!resumed.nextStep.text.includes(`start before ${opens4}`));
+    await setChainTime(deadline4);
+    const late4 = cli('calldata', 'refund', '--job', P4, '--from', customer);
+    assert.equal(late4.ok, true);
+    assert.equal(late4.simulation.ok, true);
+    assert.equal(late4.summary.customerGetsBack.usdt, '3.00');
+    const custBefore4 = await balance(customer);
+    await send(late4, customer);
+    assert.equal((await balance(customer)) - custBefore4, u('3'));
+    ok('a posted job claimed less than 1 hour before its deadline: claim, refund, job, negotiation and resume give the deadline as the customer\'s earliest refund (not claim + 1 hour), and the refund goes through at the deadline');
+
     // A16 past the deadline: the operator can still clear its open ask.
     const jobD = await directJob(hank, customer, '2'); // deadline: one day after its creation block
     await write(vault, 'requestAdvance', [jobD, u('0.5'), ZERO32], hank);

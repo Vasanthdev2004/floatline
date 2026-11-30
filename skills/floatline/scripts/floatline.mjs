@@ -1240,7 +1240,9 @@ function customerRemedies({ deadline, now, price, released }, rules, you = false
 /// opens CLAIM_START_GRACE after the claim while the job is still Funded (the operator never
 /// called startWork) and nothing was released. null when the job is not a claimed posted job
 /// in its asking window before the deadline (after the deadline the usual refund applies).
-/// `ended` says why it no longer applies, with what the customer can do instead.
+/// `ended` says why it no longer applies, with what the customer can do instead. A claim made
+/// CLAIM_START_GRACE or less before the deadline never reaches the idle-claim refund: the
+/// deadline refund comes first, so `deadlineFirst` is set and `possibleAt` is the deadline.
 function idleClaimView({ jobId, isPosted, claimedAt, now, j, status, released, customer, you = false }, rules) {
   if (!isPosted || claimedAt === 0n || !ASKING.has(status) || now >= j.deadline) return null;
   const P = j.customerPayment;
@@ -1264,6 +1266,21 @@ function idleClaimView({ jobId, isPosted, claimedAt, now, j, status, released, c
         `The operator claimed this posted job at ${iso(claimedAt)} and has not started work in the ${grace} since, and nothing was released early. ` +
         `The customer may refund it now: the full ${full} USDT comes back, nothing is written off, and the job ends. Only if the user wants to; the operator can still start work until the refund confirms.`,
       command: customer ? `${CLI_PREFIX} calldata refund --job ${jobId} --from ${customer}` : null,
+    };
+  }
+  if (opensAt >= j.deadline) {
+    // The deadline comes first: the customer's earliest refund is the usual one at the deadline
+    // (the full price if nothing is delivered or released by then), not the idle-claim time.
+    const left = Number(j.deadline - now);
+    return {
+      ...base,
+      possible: false,
+      deadlineFirst: true,
+      idleClaimOpensAt: iso(opensAt),
+      possibleAt: iso(j.deadline),
+      timeLeft: span(left),
+      secondsLeft: left,
+      text: `The operator claimed this posted job at ${iso(claimedAt)}, no more than ${grace} before its deadline, so the deadline (${iso(j.deadline)}, ${span(left)} from now) comes before the idle-claim refund would open (${iso(opensAt)}). If nothing is delivered and nothing is released by the deadline, the customer may refund the full ${full} USDT at ${iso(j.deadline)}. Until then only the operator can refund.`,
     };
   }
   const wait = Number(opensAt - now);
@@ -1974,7 +1991,14 @@ async function cmdCalldata(cfg, fn, opt) {
         hint: `Only ${span(left)} left to deliver before the customer can refund (deadline ${view.deadline}), under the ${minHours}-hour minimum. Claim only if the user explicitly accepts delivering by then: build it again with --accept-short-deadline.`,
       };
     }
-    const rules = await rulesOf(cfg);
+    const [rules, chainTime] = await Promise.all([rulesOf(cfg), chainNow(cfg)]);
+    // A15 by the chain's clock: a claim within CLAIM_START_GRACE of the deadline never reaches
+    // the idle-claim refund, because the customer's deadline refund comes first.
+    const graceWords = periodWords(rules.claimGrace);
+    const startWork =
+      j.deadline - chainTime <= BigInt(rules.claimGrace)
+        ? `The deadline (${view.deadline}) is no more than ${graceWords} away, so the customer's idle-claim refund (${graceWords} after a claim with no startWork) never opens on this claim: the customer's earliest refund is at the deadline, if nothing is delivered by then. Call startWork when the user is actually doing the job.`
+        : `Call startWork within ${graceWords} of claiming: until it is called, and while nothing is released, the customer can refund the full price from ${graceWords} after the claim (the idle-claim refund), and the claim ends.`;
     to = vault();
     abi = VAULT_ABI;
     args = [jobId, termsHash];
@@ -1991,7 +2015,7 @@ async function cmdCalldata(cfg, fn, opt) {
           ? `none: the budget (${said(j.maxOperatingBudget, [rules.minAdvance]).show} USDT) is under ${money(rules.minAdvance).usdt} USDT, so no part of the price can be released early on this job; it pays at settlement`
           : 'possible: once claimed, the operator can ask the customer to release part of the price early, up to the cap its Agent ID record allows (quote --job J after claiming); the customer decides',
       // A15: a claim left idle can be refunded by the customer.
-      startWork: `Call startWork within ${periodWords(rules.claimGrace)} of claiming: until it is called, and while nothing is released, the customer can refund the full price from ${periodWords(rules.claimGrace)} after the claim (the idle-claim refund), and the claim ends.`,
+      startWork,
     });
     // The warning keeps the default threshold even when --min-hours lowers the refusal line.
     if (left < Math.max(minHours, DEFAULT_MIN_CLAIM_HOURS) * 3600) {
@@ -2133,6 +2157,15 @@ async function cmdCalldata(cfg, fn, opt) {
               claimedAt: idle.claimedAt,
               remedies: idle.remedies,
             });
+          }
+          if (idle.deadlineFirst) {
+            // Claimed CLAIM_START_GRACE or less before the deadline: the deadline refund comes first.
+            const remedies = customerRemedies({ deadline: j.deadline, now: cs.now, price: j.customerPayment, released }, rules, true);
+            return refuse(
+              'before_deadline',
+              `Too early: the operator claimed this job at ${idle.claimedAt}, no more than ${idle.grace} before its deadline, so the idle-claim refund (it would open at ${idle.idleClaimOpensAt}) never applies here. Your earliest refund is at the deadline, ${idle.possibleAt} (${idle.timeLeft} from now), if nothing was delivered by then. Nothing was built. Build this again at or after ${idle.possibleAt}. What you can do: ${remedies.text}`,
+              { deadline: iso(j.deadline), claimedAt: idle.claimedAt, possibleAt: idle.possibleAt, timeLeft: idle.timeLeft, secondsLeft: idle.secondsLeft, remedies: remedies.steps },
+            );
           }
           if (!idle.possible) {
             return refuse(
@@ -2919,9 +2952,11 @@ function stepFor(out, role, address, allowance, minHours) {
         const early = released ? ` ${a.released.show} USDT of the price was released to you early: deliver before the deadline.` : '';
         // A15: on a claimed posted job, a claim left idle can be refunded by the customer.
         const idle = out.idleClaim && !out.idleClaim.ended
-          ? out.idleClaim.possible
-            ? ` You claimed this job at ${out.idleClaim.claimedAt} and have not started work: since ${out.idleClaim.possibleAt} the customer can refund the full price (the idle-claim refund), which ends your claim. Start work only if the user is doing this job.`
-            : ` If the user is doing this job, start before ${out.idleClaim.possibleAt} (${out.idleClaim.timeLeft} from now): from then until work starts, the customer can refund the full price (the idle-claim refund), which ends your claim.`
+          ? out.idleClaim.deadlineFirst
+            ? ` You claimed this job no more than ${out.idleClaim.grace} before its deadline, so the customer's idle-claim refund never opens; the deadline is the cutoff.`
+            : out.idleClaim.possible
+              ? ` You claimed this job at ${out.idleClaim.claimedAt} and have not started work: since ${out.idleClaim.possibleAt} the customer can refund the full price (the idle-claim refund), which ends your claim. Start work only if the user is doing this job.`
+              : ` If the user is doing this job, start before ${out.idleClaim.possibleAt} (${out.idleClaim.timeLeft} from now): from then until work starts, the customer can refund the full price (the idle-claim refund), which ends your claim.`
           : '';
         const work =
           out.status === 'Funded'

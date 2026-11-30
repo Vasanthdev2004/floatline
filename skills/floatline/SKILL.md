@@ -292,8 +292,9 @@ other.
 
 Read the user the claim's `summary.startWork` too: until ME calls `startWork`, and while nothing
 is released, the customer can refund the full price from 1 hour after the claim (the idle-claim
-refund), which ends the claim. Call `startWork` when the user is actually doing the job, never
-just to hold the escrow.
+refund), which ends the claim. On a claim 1 hour or less before the deadline that refund never
+opens (the deadline refund comes before it), and `summary.startWork` says so. Call `startWork`
+when the user is actually doing the job, never just to hold the escrow.
 
 ### Operator: ask for part of the price early
 
@@ -484,8 +485,10 @@ another party's data (rule 8).
   customer. The customer can do it at any time; the team's Safe only after the deadline, and
   even then the money goes only to the customer. A claimed posted job follows the rules below.
 - `refund` returns what is still in escrow to the customer: the price minus any early release.
-  The operator can refund any live job. The customer (or the team's Safe) can refund only after
-  the deadline, and only if nothing was delivered.
+  The operator can refund any live job. The customer (or the team's Safe) can refund after the
+  deadline if nothing was delivered. The customer can also refund earlier on an idle claim: a
+  claimed posted job with no `startWork` 1 hour after the claim and nothing released
+  ([Refund an idle claim](#customer-refund-an-idle-claim)).
 - Before any refund run `calldata refund --job J --from ME` and read `warning` and
   `summary.customerGetsBack`. If anything was released early, read the whole warning to the
   user and get a yes that clearly acknowledges the write-off against the operator's Agent ID,
@@ -501,7 +504,9 @@ freed, and the job ends.
 
 1. `job --job J` shows `idleClaim` (`resume` shows it as `nextStep.idleClaim`): `claimedAt`,
    `possibleAt` (the claim plus 1 hour) and `possible`. Before then, tell the user the exact time
-   it opens (`possibleAt`, `timeLeft`).
+   it opens (`possibleAt`, `timeLeft`). When the job was claimed 1 hour or less before its
+   deadline, `deadlineFirst` is `true`: the idle-claim refund never opens, and `possibleAt` is
+   the deadline, the customer's earliest refund if nothing is delivered by then.
 2. Only if the user wants the money back: `calldata refund --job J --from ME` → transaction
    pattern. Read the user `summary.text`.
 3. The helper refuses, and builds nothing:
@@ -511,7 +516,8 @@ freed, and the job ends.
      idle-claim refund no longer applies. Read the user the `hint`: what is left is a refund after
      the deadline if nothing is delivered, and a dispute within the 3-day review of a delivery
      that clearly fails the written criteria;
-   - on a job that was never posted (`before_deadline`): the customer refunds only after the
+   - on a job that was never posted, or one claimed 1 hour or less before its deadline
+     (`before_deadline`, with the deadline as `possibleAt`): the customer refunds only after the
      deadline.
 4. If the operator calls `startWork` before the refund confirms, the refund reverts and nothing
    moves.
@@ -564,7 +570,8 @@ After a restart, or when the user asks where things stand, start here.
     operator's move, and `asksUsedText` counts it.
 11. On a claimed posted job the customer's `nextStep.idleClaim` gives the idle-claim refund: when
     `possible` is `true`, `nextStep.option` (or `idleClaim.command`) builds it; before then,
-    `possibleAt` and `timeLeft` say when it opens. Offer it only as the user's own decision.
+    `possibleAt` and `timeLeft` say when it opens (with `deadlineFirst` they give the deadline,
+    because the idle-claim refund never opens). Offer it only as the user's own decision.
 
 Jobs are saved in `.floatline/jobs.json` next to `config.json` when `createJob`, `postJob` or
 `approve --post` is built with `--from`. The file holds no key or secret. Do not edit it by hand.
