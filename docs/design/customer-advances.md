@@ -1309,7 +1309,8 @@ is the job's operator (`NotAuthorized`), job `Funded` or `InProgress` (`InvalidS
 ask (`NoOpenAsk`), `askNo` the current one (`StaleAsk`). Effect: `openAsk = 0`; the ask still
 counts toward `MAX_ASKS`. No pause, deadline or registry check, like `declineAdvance`. Event
 `AdvanceWithdrawn(bytes32 indexed jobId, uint256 indexed operatorId, uint8 askNo, uint256 amount)`.
-`releasable` then reports `releaseBlocker` 8, as after a decline. An operator whose plans change
+`releasable` then reports `releaseBlocker` 8 in the ordinary window, as after a decline; the
+earlier codes keep their precedence, so it reports 6 while paused and 3 past the deadline. An operator whose plans change
 can take back an ask instead of leaving it open for a release in the last second before the
 deadline.
 

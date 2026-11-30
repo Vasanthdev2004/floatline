@@ -1650,6 +1650,11 @@ contract JobVaultHandler is Test {
         _stressedEntry(id, j.customer, paused, junk);
     }
 
+    function _identityFailure(bytes memory err) internal pure returns (bool) {
+        return err.length == 0 || bytes4(err) == AgentIdGate.AgentIdRequired.selector
+            || keccak256(err) == keccak256(abi.encodeWithSignature("Panic(uint256)", uint256(0x41)));
+    }
+
     /// The pause covers every way in: createJob, postJob, fund and claimJob revert
     /// EnforcedPause before any other check. With only the registry down, they all fail
     /// (createJob and postJob with RegistryUnavailable when it reverts).
@@ -1673,6 +1678,13 @@ contract JobVaultHandler is Test {
         } else if (!junk) {
             bytes4 u = AgentIdGate.RegistryUnavailable.selector;
             if (bytes4(eC) != u || bytes4(eP) != u) stressedWrongError++;
+        } else {
+            // The registry answered bytes that do not decode: createJob and postJob must fail at
+            // the identity check, in the decoder (empty revert data, or Panic 0x41 when the junk
+            // claims a huge string length) or with AgentIdRequired for an account whose balance
+            // reads 0. Any other error (for example AllowanceNotExact) would mean the junk reply
+            // got past the identity check.
+            if (!_identityFailure(eC) || !_identityFailure(eP)) stressedWrongError++;
         }
     }
 

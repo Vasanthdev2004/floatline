@@ -116,6 +116,43 @@ contract FreezeTest is Base {
         _books();
     }
 
+    /// A claim made one second before the deadline gets no grace of its own: at the deadline
+    /// the usual timeout refund opens for the customer and for a Safe that is not a party,
+    /// whatever the age of the claim. Before the deadline the one-second-old claim holds.
+    function test_A15_claimJustBeforeDeadline_timeoutRefundStillOpens() public {
+        bytes32 id = _post(PRICE, 2 hours);
+        (,,,,,,, uint64 deadline,,,) = vault.jobs(id);
+        vm.warp(deadline - 1);
+        vm.prank(OP2);
+        vault.claimJob(id, TERMS);
+        assertEq(vault.claimedAt(id), deadline - 1);
+
+        vm.prank(CUST);
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.refund(id);
+
+        vm.warp(deadline);
+        uint256 snap = vm.snapshotState();
+
+        vm.prank(SAFE);
+        vault.refund(id);
+        assertEq(usdt.balanceOf(CUST), PRICE, "Safe's timeout refund: the whole price to the customer");
+        assertEq(usdt.balanceOf(SAFE), 0, "the Safe receives nothing");
+        assertEq(_status(id), uint8(JobVault.JobStatus.Refunded));
+        assertEq(vault.activeClaims(bob), 0, "claim slot freed");
+        assertEq(vault.writtenOffJobs(bob), 0);
+        _books();
+
+        vm.revertToState(snap);
+        vm.prank(CUST);
+        vault.refund(id);
+        assertEq(usdt.balanceOf(CUST), PRICE, "customer's timeout refund: the whole price");
+        assertEq(_status(id), uint8(JobVault.JobStatus.Refunded));
+        assertEq(vault.activeClaims(bob), 0);
+        assertEq(vault.writtenOffJobs(bob), 0);
+        _books();
+    }
+
     function test_A15_fuzz_graceBoundary(uint256 dt) public {
         dt = bound(dt, 0, 7 days - 1);
         bytes32 id = _postAndClaim();

@@ -6,10 +6,11 @@ import {IAgentIdRegistry} from "./interfaces.sol";
 /// @title AgentIdGate — the identity check JobVault inherits
 /// @notice An Agent ID is the key for everything Floatline records about a party. The ID is
 ///         keccak256 of the raw handle, which is also the registry's ERC-721 token ID.
-/// @dev The live registry is read only where NEW risk is taken on (JobVault.createJob,
-///      JobVault.fund, JobVault.postJob, JobVault.claimJob, JobVault.requestAdvance and
-///      JobVault.releaseAdvance). Settlement, refunds, disputes, declines and withdrawn asks never
-///      read it, so a registry outage cannot trap funds.
+/// @dev Among state-changing calls, the live registry is read only where NEW risk is taken on
+///      (JobVault.createJob, JobVault.fund, JobVault.postJob, JobVault.claimJob,
+///      JobVault.requestAdvance and JobVault.releaseAdvance). Settlement, refunds, disputes,
+///      declines and withdrawn asks never read it, so a registry outage cannot trap funds. The
+///      read-only views agentIdOf and creditOf also read it.
 abstract contract AgentIdGate {
     IAgentIdRegistry public immutable registry;
 
@@ -44,7 +45,10 @@ abstract contract AgentIdGate {
         return uint256(keccak256(bytes(handle)));
     }
 
-    /// @notice The account's Agent ID, or 0 if it holds none or the registry cannot answer.
+    /// @notice The account's Agent ID, or 0 if it holds none or the registry call reverts.
+    /// @dev A registry reply that does not decode (not a uint256 or a string) makes this view
+    ///      revert: try/catch does not catch a decoding failure. The registry is a fixed, known
+    ///      contract; SECURITY.md notes this.
     function agentIdOf(address account) public view returns (uint256) {
         try registry.balanceOf(account) returns (uint256 b) {
             if (b == 0) return 0;
