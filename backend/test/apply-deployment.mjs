@@ -3,8 +3,8 @@
 //
 // The fixture, test/fixtures/deploy-broadcast-56.json, is the run-latest.json forge wrote when
 // script/Deploy.s.sol was broadcast to a local anvil fork of BSC mainnet (chain 56, the real USDT,
-// a stand-in Safe at 0x…5AFE, anvil's public first account as deployer). Nothing in it was ever
-// sent to BSC.
+// a stand-in Safe at 0x…5AFE, anvil's public first account as deployer). It holds one creation,
+// JobVault. Nothing in it was ever sent to BSC.
 //
 //   node test/apply-deployment.mjs
 //
@@ -24,7 +24,8 @@ const FIXTURE = resolve(here, 'fixtures', 'deploy-broadcast-56.json');
 const REAL_CONFIG = resolve(here, '..', '..', 'skills', 'floatline', 'config.json');
 
 const VAULT = '0x4151411f3Def4852307e9E5795F197125d13954e';
-const POOL = '0xc575e0D0336B8FEDB609c725909797EC7d5b884F';
+const VAULT_TX = '0x6ede29ad013959dfbf65add895b9fad23735128ecda8a798fa860496da6bdcf1';
+const BLOCK = 136618938;
 const SAFE = '0x0000000000000000000000000000000000005aFE';
 const ZERO = '0x0000000000000000000000000000000000000000';
 
@@ -51,11 +52,17 @@ function check(name, fn) {
   console.log(`ok  ${name}`);
 }
 
-/// A config.json like the committed one, with the given line ending.
-function freshConfig(name, eol) {
+/// A config.json like the committed one, with the given line ending. The floatPool field of the
+/// retired two-contract design is removed, kept at zero or set, so every case is covered whether
+/// or not the committed file still has it.
+function freshConfig(name, eol, { floatPool = 'drop' } = {}) {
   const path = join(dir, name);
-  const text = readFileSync(REAL_CONFIG, 'utf8').replace(/\r\n/g, '\n').replace(/\n/g, eol);
-  writeFileSync(path, text);
+  let text = readFileSync(REAL_CONFIG, 'utf8').replace(/\r\n/g, '\n');
+  const line = /^ {2}"floatPool": "[^"]*",\n/m;
+  if (floatPool === 'drop') text = text.replace(line, '');
+  else if (line.test(text)) text = text.replace(line, `  "floatPool": "${floatPool}",\n`);
+  else text = text.replace(/^( {2}"jobVault": "[^"]*",\n)/m, `$1  "floatPool": "${floatPool}",\n`);
+  writeFileSync(path, text.replace(/\n/g, eol));
   return path;
 }
 
@@ -68,7 +75,14 @@ function broadcastVariant(name, mutate) {
 }
 
 try {
-  check('writes the addresses and block, and only those lines change (CRLF kept)', () => {
+  check('the fixture is the current Deploy.s.sol: one creation, JobVault, on chain 56', () => {
+    const b = JSON.parse(readFileSync(FIXTURE, 'utf8'));
+    assert.equal(b.chain, 56);
+    assert.deepEqual(b.transactions.map((t) => [t.transactionType, t.contractName]), [['CREATE', 'JobVault']]);
+    assert.equal(b.receipts.length, 1);
+  });
+
+  check('writes jobVault and deploymentBlock, and only those lines change (CRLF kept)', () => {
     const cfg = freshConfig('crlf.json', '\r\n');
     const before = readFileSync(cfg, 'utf8');
     const out = join(dir, 'manifest.json');
@@ -82,38 +96,38 @@ try {
     const changed = a.map((line, i) => [b[i], line]).filter(([x, y]) => x !== y);
     assert.deepEqual(changed, [
       [`  "jobVault": "${ZERO}",`, `  "jobVault": "${VAULT}",`],
-      [`  "floatPool": "${ZERO}",`, `  "floatPool": "${POOL}",`],
-      ['  "deploymentBlock": 0,', '  "deploymentBlock": 136606924,'],
+      ['  "deploymentBlock": 0,', `  "deploymentBlock": ${BLOCK},`],
     ]);
+    assert.ok(!('floatPool' in JSON.parse(after)), 'no floatPool field is added');
   });
 
-  check('the manifest has the addresses, blocks, deployer, Safe, compiler, commit and links', () => {
+  check('the manifest has the address, block, deployer, Safe, compiler, commit and links, and no FloatPool', () => {
     const m = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
     assert.equal(m.chainId, 56);
-    assert.deepEqual(
-      { address: m.contracts.JobVault.address, block: m.contracts.JobVault.block },
-      { address: VAULT, block: 136606924 },
-    );
-    assert.deepEqual(
-      { address: m.contracts.FloatPool.address, block: m.contracts.FloatPool.block },
-      { address: POOL, block: 136606925 },
-    );
-    assert.equal(m.contracts.JobVault.deployTx, '0xcb2d08a8db1c9d9cbba96d5b3b82615936009efd5de63b66275aaa132bcd3c14');
-    assert.equal(m.deploymentBlock, 136606924);
+    assert.deepEqual(Object.keys(m.contracts), ['JobVault']);
+    assert.deepEqual({ address: m.contracts.JobVault.address, block: m.contracts.JobVault.block }, { address: VAULT, block: BLOCK });
+    assert.equal(m.contracts.JobVault.deployTx, VAULT_TX);
+    assert.deepEqual(m.contracts.JobVault.constructorArgs, {
+      asset: '0x55d398326f99059fF775485246999027B3197955',
+      registry: '0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F',
+      admin: SAFE,
+    });
+    assert.equal(m.deploymentBlock, BLOCK);
     assert.equal(m.deployer, '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266');
     assert.equal(m.safe, SAFE);
     assert.match(m.safeSource, /constructor argument/);
     assert.equal(m.asset, '0x55d398326f99059fF775485246999027B3197955');
     assert.equal(m.registry, '0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F');
     assert.equal(
-      m.contracts.FloatPool.encodedConstructorArgs,
+      m.contracts.JobVault.encodedConstructorArgs,
       '0x00000000000000000000000055d398326f99059ff775485246999027b319795500000000000000000000000060b9262456de011f7d15a54cdd8c48baaa8b022f0000000000000000000000000000000000000000000000000000000000005afe',
     );
     assert.match(m.compiler.solc, /^0\.8\.26/);
     assert.equal(m.compiler.optimizerRuns, 200);
     assert.match(m.git.commit, /^[0-9a-f]{40}$/);
     assert.equal(m.bscscan.JobVault, `https://bscscan.com/address/${VAULT}#code`);
-    assert.equal(m.bscscan.FloatPoolDeployTx, `https://bscscan.com/tx/${m.contracts.FloatPool.deployTx}`);
+    assert.equal(m.bscscan.JobVaultDeployTx, `https://bscscan.com/tx/${VAULT_TX}`);
+    assert.ok(!JSON.stringify(m).includes('FloatPool'), 'the manifest never mentions FloatPool');
   });
 
   check('optional merchant, API and website values; LF files stay LF', () => {
@@ -128,11 +142,28 @@ try {
     const text = readFileSync(cfg, 'utf8');
     assert.ok(!text.includes('\r'), 'no CR added');
     const c = JSON.parse(text);
+    assert.equal(c.jobVault, VAULT);
+    assert.equal(c.deploymentBlock, BLOCK);
     assert.equal(c.merchant.address, '0x70997970C51812dc3A010C7d01b50e0d17dc79C8');
     assert.equal(c.apiUrl, 'https://api.example.org');
     assert.equal(c.merchant.baseUrl, 'https://api.example.org');
     assert.equal(c.website, 'https://floatline-sooty.vercel.app');
     assert.deepEqual(c.rpcUrls, JSON.parse(readFileSync(REAL_CONFIG, 'utf8')).rpcUrls);
+  });
+
+  check('a config that still has floatPool: left as it is, with a warning only when it is set', () => {
+    const zero = freshConfig('fp-zero.json', '\n', { floatPool: ZERO });
+    let r = run(['--broadcast', FIXTURE, '--config', zero, '--out', join(dir, 'fp1.json')]);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(JSON.parse(readFileSync(zero, 'utf8')).floatPool, ZERO);
+    assert.doesNotMatch(r.out, /still has floatPool/);
+    const set = freshConfig('fp-set.json', '\n', { floatPool: '0xc575e0D0336B8FEDB609c725909797EC7d5b884F' });
+    r = run(['--broadcast', FIXTURE, '--config', set, '--out', join(dir, 'fp2.json')]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /still has floatPool 0xc575e0D0336B8FEDB609c725909797EC7d5b884F from the retired two-contract design/);
+    const c = JSON.parse(readFileSync(set, 'utf8'));
+    assert.equal(c.floatPool, '0xc575e0D0336B8FEDB609c725909797EC7d5b884F');
+    assert.equal(c.jobVault, VAULT);
   });
 
   check('--dry-run writes nothing', () => {
@@ -173,15 +204,46 @@ try {
     assert.equal(r.code, 1);
     assert.match(r.out, /no receipts/);
     const reverted = broadcastVariant('reverted.json', (b) => {
-      b.receipts[1].status = '0x0';
+      b.receipts[0].status = '0x0';
     });
     r = run(['--broadcast', reverted, '--config', cfg, '--out', join(dir, 'y.json')]);
     assert.equal(r.code, 1);
-    assert.match(r.out, /FloatPool deployment .* reverted/);
+    assert.match(r.out, /JobVault deployment .* reverted/);
     r = run(['--broadcast', join(dir, 'dry-run', 'run-latest.json'), '--config', cfg, '--out', join(dir, 'y.json')]);
     assert.equal(r.code, 1);
     assert.match(r.out, /dry-run file/);
     assert.ok(!existsSync(join(dir, 'y.json')));
+  });
+
+  check('refuses a broadcast from the retired two-contract design, and any other extra creation', () => {
+    const cfg = freshConfig('two.json', '\r\n');
+    const before = readFileSync(cfg);
+    const twoContracts = broadcastVariant('two-contracts.json', (b) => {
+      const pool = structuredClone(b.transactions[0]);
+      pool.contractName = 'FloatPool';
+      pool.contractAddress = '0xc575e0d0336b8fedb609c725909797ec7d5b884f';
+      pool.hash = `0x${'ab'.repeat(32)}`;
+      b.transactions.push(pool);
+      b.receipts.push({ ...structuredClone(b.receipts[0]), transactionHash: pool.hash, contractAddress: pool.contractAddress });
+    });
+    let r = run(['--broadcast', twoContracts, '--config', cfg, '--out', join(dir, 'two-manifest.json')]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /also creates FloatPool/);
+    assert.match(r.out, /retired two-contract design/);
+    const extra = broadcastVariant('extra.json', (b) => {
+      b.transactions.push({ ...structuredClone(b.transactions[0]), contractName: 'Something', hash: `0x${'cd'.repeat(32)}` });
+    });
+    r = run(['--broadcast', extra, '--config', cfg, '--out', join(dir, 'two-manifest.json')]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /also creates Something/);
+    const twoVaults = broadcastVariant('two-vaults.json', (b) => {
+      b.transactions.push({ ...structuredClone(b.transactions[0]), hash: `0x${'ef'.repeat(32)}` });
+    });
+    r = run(['--broadcast', twoVaults, '--config', cfg, '--out', join(dir, 'two-manifest.json')]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /Expected one JobVault deployment in the broadcast, found 2/);
+    assert.ok(readFileSync(cfg).equals(before));
+    assert.ok(!existsSync(join(dir, 'two-manifest.json')));
   });
 
   check('refuses a different asset than config.json names', () => {
@@ -194,8 +256,8 @@ try {
     assert.match(r.out, /deployed with asset/);
   });
 
-  check('refuses to replace addresses already set unless --replace', () => {
-    const cfg = join(dir, 'crlf.json'); // already holds VAULT and POOL from the first check
+  check('refuses to replace an address already set unless --replace', () => {
+    const cfg = join(dir, 'crlf.json'); // already holds VAULT from the second check
     const again = run(['--broadcast', FIXTURE, '--config', cfg, '--out', join(dir, 'manifest.json')]);
     assert.equal(again.code, 0, `the same deployment applies again: ${again.out}`);
     const second = broadcastVariant('second.json', (b) => {

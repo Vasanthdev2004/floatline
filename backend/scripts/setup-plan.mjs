@@ -1,6 +1,14 @@
-// The Safe's setup steps from the mainnet runbook (README), in order, and the pieces the two
+// The Safe's setup steps from the mainnet runbook (docs/MAINNET.md), in order, and the pieces the
 // setup scripts share. safe-batches.mjs turns the steps into Transaction Builder files and
 // check-deployment.mjs reads the chain back against the same numbers, so the two cannot drift.
+//
+// There is one contract, JobVault. It deploys paused with no job cap, and the Safe sends it two
+// transactions, in this order:
+//
+//   1. setMaxJobPayment(5e18)   the launch job cap, 5 USDT
+//   2. setPaused(false)         open the vault; the contract refuses this until step 1 has run
+//
+// Nothing else: no seed, no deposit, no approval, no customer list and no wiring.
 
 import { parseArgs } from 'node:util';
 import {
@@ -16,56 +24,75 @@ import {
   keccak256,
   toBytes,
   maxUint256,
+  toFunctionSelector,
 } from 'viem';
-import { VAULT_ABI, POOL_ABI, REGISTRY_ABI } from '../src/abi.mjs';
 
 export const BSC_CHAIN_ID = 56;
 export const BSC_USDT = getAddress('0x55d398326f99059fF775485246999027B3197955');
 export const AGENT_ID_REGISTRY = getAddress('0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F');
 export const ZERO = '0x0000000000000000000000000000000000000000';
 
-// The runbook's numbers, in 18-decimal USDT.
-export const MAX_TOTAL_EXPOSURE = parseUnits('100', 18);
-export const MAX_ADVANCE = parseUnits('2', 18);
+// The runbook's one number, in 18-decimal USDT: the launch job cap.
 export const MAX_JOB_PAYMENT = parseUnits('5', 18);
-// FloatPool.HARD_MAX_TOTAL_EXPOSURE. The pool can never have more than this lent out or lost,
-// so seed above it would only sit idle. The chain's own value is used when there is an RPC;
-// this copy covers a run without one.
-export const HARD_MAX_TOTAL_EXPOSURE = parseUnits('100', 18);
 
-// The calls the Safe sends. src/abi.mjs is read-only on purpose, so these are written out here;
-// check-batches-local.mjs compares every selector with the compiled contracts.
-export const VAULT_SETUP_ABI = parseAbi([
-  'function wireFloatPool(address pool)',
-  'function setMaxJobPayment(uint256 value)',
-  'function setPaused(bool value)',
-]);
-export const POOL_SETUP_ABI = parseAbi([
-  'function wireJobVault(address vault)',
-  'function setCaps(uint256 _maxTotalExposure, uint256 _maxAdvance)',
-  'function grantAdvanceEligibleCustomer(address account)',
-  'function setPaused(bool value)',
-  'function deposit(uint256 assets, address receiver) returns (uint256 shares)',
-]);
-export const USDT_SETUP_ABI = parseAbi(['function approve(address spender, uint256 amount) returns (bool)']);
+// The calls the Safe sends. Written out here rather than taken from src/abi.mjs, so the setup
+// scripts do not change when the API's ABI does; check-batches-local.mjs compares every selector
+// with the compiled contract.
+export const VAULT_SETUP_ABI = parseAbi(['function setMaxJobPayment(uint256 value)', 'function setPaused(bool value)']);
 
-// Views the checks read that src/abi.mjs does not list.
-const SHARED_VIEWS = parseAbi(['function asset() view returns (address)', 'function registry() view returns (address)']);
-export const VAULT_READ_ABI = [...VAULT_ABI, ...SHARED_VIEWS];
-export const POOL_READ_ABI = [
-  ...POOL_ABI,
-  ...SHARED_VIEWS,
-  ...parseAbi([
-    'function agentIdOf(address account) view returns (uint256)',
-    'function allowedDepositor(address account) view returns (bool)',
-    'function sharesOf(address account) view returns (uint256)',
-  ]),
-];
+// The views the checks read.
+export const VAULT_READ_ABI = parseAbi([
+  'function asset() view returns (address)',
+  'function registry() view returns (address)',
+  'function admin() view returns (address)',
+  'function pendingAdmin() view returns (address)',
+  'function paused() view returns (bool)',
+  'function maxJobPayment() view returns (uint256)',
+  'function totalEscrowed() view returns (uint256)',
+  'function totalOutstanding() view returns (uint256)',
+  'function agentIdOf(address account) view returns (uint256)',
+  'function MIN_JOB_PAYMENT() view returns (uint256)',
+  'function MAX_JOB_PAYMENT() view returns (uint256)',
+  'function MAX_ASKS() view returns (uint8)',
+  'function MIN_RELEASE_BPS() view returns (uint16)',
+  'function MAX_CREDITS_GRANTED() view returns (uint32)',
+  'function CAP_BPS() view returns (uint16)',
+  'function STARTER_LIMIT() view returns (uint256)',
+  'function MAX_ID_LIMIT() view returns (uint256)',
+]);
 export const USDT_READ_ABI = parseAbi([
   'function balanceOf(address owner) view returns (uint256)',
   'function allowance(address owner, address spender) view returns (uint256)',
 ]);
-export { REGISTRY_ABI };
+export const REGISTRY_ABI = parseAbi([
+  'function balanceOf(address owner) view returns (uint256)',
+  'function handleOf(address owner) view returns (string)',
+]);
+
+// The ERC-20 approve selector. The Safe plan approves nothing, so a file that holds one is refused.
+export const APPROVE_SELECTOR = toFunctionSelector('function approve(address spender, uint256 amount)');
+
+// The constants that pin JobVault down as the contract this repository builds. A different value
+// means the address is something else, such as a JobVault from the retired two-contract design.
+export const VAULT_RULES = [
+  ['MIN_JOB_PAYMENT', parseUnits('2', 18)],
+  ['MAX_JOB_PAYMENT', parseUnits('20', 18)],
+  ['MAX_ASKS', 3],
+  ['MIN_RELEASE_BPS', 2500],
+  ['MAX_CREDITS_GRANTED', 3],
+  ['CAP_BPS', 8500],
+  ['STARTER_LIMIT', parseUnits('1.8', 18)],
+  ['MAX_ID_LIMIT', parseUnits('10', 18)],
+];
+
+// Flags from the retired two-contract setup. Refused by name, so an old command line fails with
+// the reason instead of a bare "unknown option".
+const RETIRED_FLAGS = {
+  pool: 'FloatPool is gone',
+  customers: 'there is no advance-eligible customer list any more',
+  seed: 'nothing is seeded any more',
+  'expect-cap-raise': 'there are no pool caps any more',
+};
 
 /// Something the script will not do, with the reason. Printed without a stack trace.
 export class Refusal extends Error {}
@@ -80,6 +107,15 @@ export function runMain(main) {
 
 /// Reads --flags. Unknown flags are an error, so a typo never quietly drops a check.
 export function readArgs(options, argv = process.argv.slice(2)) {
+  for (const a of argv) {
+    const name = /^--([^=]+)/.exec(a)?.[1];
+    if (name && RETIRED_FLAGS[name]) {
+      throw new Refusal(
+        `--${name}: ${RETIRED_FLAGS[name]}. There is one contract, JobVault, and the Safe sends it two transactions: ` +
+          'setMaxJobPayment(5 USDT), then setPaused(false). Drop the flag.',
+      );
+    }
+  }
   try {
     return parseArgs({ args: argv, options, strict: true, allowPositionals: false }).values;
   } catch (err) {
@@ -96,40 +132,8 @@ export function address(label, value) {
   return a;
 }
 
-export function customerList(value, { required = true } = {}) {
-  if (!value) {
-    if (required) throw new Refusal('--customers is required: the pilot customer wallets, comma separated');
-    return [];
-  }
-  const list = value
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((v) => address('customers', v));
-  if (list.length === 0) throw new Refusal('--customers is empty');
-  const seen = new Set();
-  for (const c of list) {
-    if (seen.has(c)) throw new Refusal(`--customers lists ${c} twice`);
-    seen.add(c);
-  }
-  return list;
-}
-
-/// The seed as 18-decimal USDT units. Only a plain decimal amount is accepted, never wei, so
-/// "60" can only mean 60 USDT.
-export function seedAmount(value, { required = true } = {}) {
-  if (value === undefined) {
-    if (required) throw new Refusal('--seed is required: the USDT amount the Safe deposits, such as 60');
-    return null;
-  }
-  if (!/^\d+(\.\d{1,18})?$/.test(value)) throw new Refusal(`--seed ${value}: give a plain USDT amount such as 60 or 60.5`);
-  const wei = parseUnits(value, 18);
-  if (wei === 0n) throw new Refusal('--seed must be more than 0');
-  return wei;
-}
-
 /// Mainnet always uses the real USDT and Agent ID registry. Another token or registry is taken
-/// only for a test chain, so a typo can never point a mainnet batch at the wrong token.
+/// only for a test chain, so a typo can never point a mainnet file at the wrong token.
 export function chainTarget(args) {
   const chainId = args['chain-id'] === undefined ? BSC_CHAIN_ID : Number(args['chain-id']);
   if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new Refusal(`--chain-id ${args['chain-id']} is not a chain id`);
@@ -141,6 +145,13 @@ export function chainTarget(args) {
     return { chainId, usdt: BSC_USDT, registry: AGENT_ID_REGISTRY };
   }
   return { chainId, usdt: address('usdt', args.usdt), registry: address('registry', args.registry) };
+}
+
+/// The Safe, the vault, USDT and the registry must be four different addresses.
+export function distinctRoles(roles) {
+  for (const [i, [la, a]] of roles.entries()) {
+    for (const [lb, b] of roles.slice(i + 1)) if (a === b) throw new Refusal(`${la} and ${lb} are the same address, ${a}`);
+  }
 }
 
 /// The RPC URL from the environment. URLs are never taken from a file, and a remote one never
@@ -162,25 +173,27 @@ export const usdt = (wei) => `${formatUnits(wei, 18)} USDT`;
 export const same = (a, b) => (typeof a === 'string' && typeof b === 'string' ? a.toLowerCase() === b.toLowerCase() : a === b);
 export const errorText = (err) => String(err?.shortMessage ?? err?.message ?? err).split('\n')[0].slice(0, 120);
 
-/// The runbook's Safe transactions. Batch A wires the two contracts, sets the caps and approves
-/// the customers. Batch B lifts the pool's pause (it blocks deposits), seeds the pool with an
-/// approval of exactly the seed, and opens the vault last, so no job can be funded and nothing
-/// borrowed until the pool holds its seed.
-export function setupSteps({ safe, vault, pool, usdt: token, customers, seed }) {
-  const a = [
-    step('JobVault', vault, VAULT_SETUP_ABI, 'wireFloatPool', [pool]),
-    step('FloatPool', pool, POOL_SETUP_ABI, 'wireJobVault', [vault]),
-    step('FloatPool', pool, POOL_SETUP_ABI, 'setCaps', [MAX_TOTAL_EXPOSURE, MAX_ADVANCE]),
-    step('JobVault', vault, VAULT_SETUP_ABI, 'setMaxJobPayment', [MAX_JOB_PAYMENT]),
-    ...customers.map((c) => step('FloatPool', pool, POOL_SETUP_ABI, 'grantAdvanceEligibleCustomer', [c])),
+/// The runbook's Safe transactions, in order. Each is its own Transaction Builder file, so the
+/// cap can be read back from the chain before the vault opens.
+export function setupSteps({ vault }) {
+  return [
+    {
+      file: '1-setMaxJobPayment.json',
+      name: 'Floatline setup 1 of 2: job cap',
+      title: `Transaction 1 of 2: set the job cap to ${usdt(MAX_JOB_PAYMENT)} (send first)`,
+      description: `Floatline setup, transaction 1 of 2. JobVault.setMaxJobPayment(${MAX_JOB_PAYMENT}), the ${usdt(MAX_JOB_PAYMENT)} launch job cap. The vault stays paused.`,
+      stage: 'capped',
+      steps: [step('JobVault', vault, VAULT_SETUP_ABI, 'setMaxJobPayment', [MAX_JOB_PAYMENT])],
+    },
+    {
+      file: '2-setPaused-false.json',
+      name: 'Floatline setup 2 of 2: open',
+      title: 'Transaction 2 of 2: open the vault (send after the check of transaction 1 passes)',
+      description: 'Floatline setup, transaction 2 of 2. JobVault.setPaused(false): the vault takes jobs from here on. The contract refuses it while no job cap is set.',
+      stage: 'live',
+      steps: [step('JobVault', vault, VAULT_SETUP_ABI, 'setPaused', [false])],
+    },
   ];
-  const b = [
-    step('FloatPool', pool, POOL_SETUP_ABI, 'setPaused', [false]),
-    step('USDT', token, USDT_SETUP_ABI, 'approve', [pool, seed]),
-    step('FloatPool', pool, POOL_SETUP_ABI, 'deposit', [seed, safe]),
-    step('JobVault', vault, VAULT_SETUP_ABI, 'setPaused', [false]),
-  ];
-  return { a, b };
 }
 
 function step(contract, to, abi, functionName, args) {
@@ -189,44 +202,34 @@ function step(contract, to, abi, functionName, args) {
 
 /// Reads a transaction from a batch file back into a step, by its target and calldata. Returns
 /// null for a target or call that is not part of the setup.
-export function decodeStep({ to, data }, { vault, pool, usdt: token }) {
-  const known = [
-    ['JobVault', vault, VAULT_SETUP_ABI],
-    ['FloatPool', pool, POOL_SETUP_ABI],
-    ['USDT', token, USDT_SETUP_ABI],
-  ].find(([, addr]) => same(addr, to));
-  if (!known) return null;
-  const [contract, addr, abi] = known;
+export function decodeStep({ to, data }, { vault }) {
+  if (!same(to, vault)) return null;
   try {
-    const { functionName, args } = decodeFunctionData({ abi, data });
-    return { contract, to: addr, abi, functionName, args: [...(args ?? [])], data };
+    const { functionName, args } = decodeFunctionData({ abi: VAULT_SETUP_ABI, data });
+    return { contract: 'JobVault', to: getAddress(to), abi: VAULT_SETUP_ABI, functionName, args: [...(args ?? [])], data };
   } catch {
     return null;
   }
 }
 
-/// Every approve must be to the pool for exactly the seed, there must be one, and the deposit
-/// after it must spend it all into the Safe's own shares, so the Safe ends with no allowance.
-export function approvalProblems(steps, { pool, safe, seed }) {
+/// What no setup transaction may ever be: an approve (the Safe approves nothing), a call to
+/// anything but the vault, or a transfer of value. `txs` are raw {to, value, data} entries.
+export function planProblems(txs, { vault }) {
   const problems = [];
-  const approves = steps.map((s, i) => [s, i]).filter(([s]) => s.functionName === 'approve');
-  const deposits = steps.map((s, i) => [s, i]).filter(([s]) => s.functionName === 'deposit');
-  for (const [s, i] of approves) {
-    const [spender, amount] = s.args;
-    if (!same(spender, pool)) problems.push(`transaction ${i + 1}: approve is to ${spender}, not the FloatPool ${pool}`);
-    if (amount === maxUint256) problems.push(`transaction ${i + 1}: approve is unlimited (max uint256); it must be exactly the seed, ${usdt(seed)}`);
-    else if (amount !== seed) problems.push(`transaction ${i + 1}: approve is for ${usdt(amount)}, not exactly the seed, ${usdt(seed)}`);
-  }
-  if (deposits.length > 0 || approves.length > 0) {
-    if (approves.length !== 1) problems.push(`expected exactly one approve, found ${approves.length}`);
-    if (deposits.length !== 1) problems.push(`expected exactly one deposit, found ${deposits.length}`);
-    for (const [s, i] of deposits) {
-      const [assets, receiver] = s.args;
-      if (assets !== seed) problems.push(`transaction ${i + 1}: deposit is for ${usdt(assets)}, not the seed, ${usdt(seed)}`);
-      if (!same(receiver, safe)) problems.push(`transaction ${i + 1}: deposit shares go to ${receiver}, not the Safe ${safe}`);
-      if (approves.length === 1 && approves[0][1] > i) problems.push(`transaction ${i + 1}: deposit comes before the approve`);
+  txs.forEach((tx, i) => {
+    const n = `transaction ${i + 1}`;
+    const data = String(tx?.data ?? '');
+    if (data.slice(0, 10).toLowerCase() === APPROVE_SELECTOR) {
+      let what = 'an approve';
+      try {
+        const [, amount] = decodeFunctionData({ abi: parseAbi(['function approve(address spender, uint256 amount)']), data }).args;
+        what = amount === maxUint256 ? 'an unlimited approve (max uint256)' : `an approve of ${usdt(amount)}`;
+      } catch {}
+      problems.push(`${n} is ${what} to ${tx?.to}; the Safe plan approves nothing`);
     }
-  }
+    if (!same(tx?.to ?? '', vault)) problems.push(`${n} is to ${tx?.to}, not the JobVault ${vault}`);
+    if (String(tx?.value ?? '0') !== '0') problems.push(`${n} sends value ${JSON.stringify(tx?.value)}; every setup call sends "0"`);
+  });
   return problems;
 }
 
@@ -244,6 +247,35 @@ export function describeStep(s, names = {}) {
     return `${input.name}: ${v}`;
   });
   return `${s.functionName}(${args.join(', ')})`;
+}
+
+/// The checks every stage shares: the right chain, code at the Safe and the vault, the vault on
+/// USDT and the Agent ID registry, its constants the ones this repository builds, and the Safe its
+/// admin with no handoff under way.
+export async function identityChecks(r, client, { target, safe, vault }) {
+  const read = (functionName, args = []) => client.readContract({ address: vault, abi: VAULT_READ_ABI, functionName, args });
+  await r.equal('chain id', target.chainId, () => client.getChainId());
+  for (const [label, a] of [['the Safe', safe], ['JobVault', vault]]) {
+    await r.check(`${label} has code`, {
+      expected: 'contract',
+      read: async () => ((await client.getCode({ address: a })) ?? '0x') !== '0x',
+      ok: (x) => x,
+      show: (x) => (x ? 'contract' : 'no code'),
+    });
+  }
+  await r.equal('JobVault.asset()', target.usdt, () => read('asset'));
+  await r.equal('JobVault.registry()', target.registry, () => read('registry'));
+  await r.check('JobVault rules (constants)', {
+    expected: `${VAULT_RULES.length} constants as in contracts/src/JobVault.sol`,
+    read: async () => Promise.all(VAULT_RULES.map(async ([k]) => [k, await read(k)])),
+    ok: (got) => got.every(([, v], i) => BigInt(v) === BigInt(VAULT_RULES[i][1])),
+    show: (got) => {
+      const off = got.filter(([, v], i) => BigInt(v) !== BigInt(VAULT_RULES[i][1]));
+      return off.length ? `different: ${off.map(([k, v]) => `${k} ${v}`).join(', ')}` : 'as expected';
+    },
+  });
+  await r.equal('JobVault.admin()', safe, () => read('admin'));
+  await r.equal('JobVault.pendingAdmin()', ZERO, () => read('pendingAdmin'));
 }
 
 // ── Safe{Wallet} Transaction Builder files ──

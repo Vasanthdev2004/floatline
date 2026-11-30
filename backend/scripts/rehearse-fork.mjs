@@ -5,15 +5,18 @@
 // In order, the way the team will do it on mainnet:
 //   1. anvil forks BSC a few blocks behind the head (chain id stays 56)
 //   2. a stand-in Safe (an address given code and impersonated) and a funded deployer
-//   3. the unmodified contracts/script/Deploy.s.sol, broadcast to the fork
-//   4. 60 USDT for the Safe
-//   5. two real Agent ID holders, one as the customer and one as the operator
-//   6. `npm run safe:batches`, every transaction in batch A and B sent from the Safe as written,
-//      and `npm run check:deployment` after each (stage wired, then live)
-//   7. one posted job: exact approve, postJob, claimJob, requestAdvance, startWork,
-//      submitDelivery, acceptDelivery, then the receipt, the credit and every allowance
-//   8. the backend API (src/server.mjs) indexing the fork: the gate, the job and its receipt
-//   9. a PASS / FAIL summary; exit 1 on any FAIL
+//   3. the unmodified contracts/script/Deploy.s.sol, broadcast to the fork: one JobVault
+//   4. two real Agent ID holders, one as the customer and one as the operator
+//   5. `npm run safe:batches`, its two transactions sent from the Safe exactly as written
+//      (setMaxJobPayment(5 USDT), then setPaused(false)), and `npm run check:deployment` after
+//      each (stage capped, then live)
+//   6. one posted job between the two holders: exact approve, postJob, claimJob, requestAdvance,
+//      declineAdvance with a suggestion, requestAdvance again at the suggestion, releaseAdvance,
+//      startWork, submitDelivery, acceptDelivery; then every USDT movement, the credit and
+//      every allowance
+//   7. the backend API (src/server.mjs) indexing the fork: the gate, the job, its negotiation
+//      thread and its credit change
+//   8. a PASS / FAIL summary; exit 1 on any FAIL
 //
 // Environment:
 //   BSC_RPC_URL           the node to fork. Default https://bsc-rpc.publicnode.com: the fork
@@ -26,13 +29,14 @@
 //   REHEARSE_KEEP_TEMP=1  keep the temporary folder (batches, broadcast, config, index)
 //
 // It never writes to a real network and never uses a real key: BSC is only read, through a
-// small relay in this process (see startRelay), and every transaction goes to the local fork,
-// from accounts anvil impersonates. Forge's broadcast and cache files go to a temporary folder,
-// so contracts/broadcast/Deploy.s.sol/56/, where the real deploy records its addresses, is never
+// small relay in this process (see startRelay) that refuses every eth_send*, eth_sign*,
+// personal_* and wallet_* call, and every transaction goes to the local fork, from accounts
+// anvil impersonates. Forge's broadcast, cache and build files go to a temporary folder, so
+// contracts/broadcast/Deploy.s.sol/56/, where the real deploy records its address, is never
 // written; it is checked after forge runs and a change is reported as a FAIL, never repaired by
-// deleting or copying files. Forge gets no ETH_* or FOUNDRY_* variable from the caller's shell,
-// so no keystore, sender or profile set there can reach it. anvil and the
-// API are stopped and the temporary folder removed when the script exits, however it exits.
+// deleting or copying files. Forge gets no ETH_*, FOUNDRY_* or DAPP_* variable from the caller's
+// shell, so no keystore, sender or profile set there can reach it. anvil and the API are stopped
+// and the temporary folder removed when the script exits, however it exits.
 
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -60,11 +64,11 @@ import {
   BSC_CHAIN_ID,
   BSC_USDT,
   AGENT_ID_REGISTRY,
-  MAX_ADVANCE,
+  MAX_JOB_PAYMENT,
   USDT_READ_ABI,
   REGISTRY_ABI,
   decodeStep,
-  approvalProblems,
+  planProblems,
   describeStep,
   usdt,
   same,
@@ -99,10 +103,14 @@ const NON_HOLDER = getAddress('0x0000000000000000000000000000bad0bad0bad0');
 const DEFAULT_OPERATOR = getAddress('0x8e3E2602C762629C5cBFf43eE1F44f9Dca5bdB89');
 const DEFAULT_CUSTOMER = getAddress('0xc4dAc9e9B2F0243C5314e6a9a5739EeDDB29Bac0');
 
-const SEED = '60';
+// The smoke job of docs/MAINNET.md: a 3.00 job; the operator asks for the whole cap, the customer
+// declines and suggests 1.00, the operator asks again at 1.00 and the customer releases it.
 const PRICE = parseUnits('3', 18);
 const BUDGET = PRICE;
+const SUGGESTED = parseUnits('1', 18);
 const STATUS = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled', 'Posted'];
+// A move with no note carries a zero note hash.
+const ZERO_HASH = `0x${'0'.repeat(64)}`;
 
 const ERC20 = parseAbi([
   'function approve(address spender, uint256 amount) returns (bool)',
@@ -480,7 +488,24 @@ async function ping() {
 
 async function getJson(path) {
   const res = await fetch(`${API}${path}`, { signal: AbortSignal.timeout(60_000) });
-  return { status: res.status, body: await res.json() };
+  return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+/// The USDT transfers in a receipt, in log order.
+function usdtTransfers(receipt) {
+  return parseEventLogs({ abi: ERC20, logs: receipt.logs.filter((l) => same(l.address, BSC_USDT)), eventName: 'Transfer' });
+}
+const showTransfers = (list, names) => list.map((t) => `${names[getAddress(t.args.from)] ?? t.args.from} -> ${names[getAddress(t.args.to)] ?? t.args.to} ${usdt(t.args.value)}`).join(', ') || 'none';
+
+/// A note file in the canonical form of docs/design/customer-advances.md section 9: keys in this
+/// order, no whitespace, UTF-8. Its keccak256 goes into the move's transaction.
+function noteFile({ jobId, move, askNo, amount, suggested, text }) {
+  const two = (wei) => `${wei / 10n ** 18n}.${String((wei % 10n ** 18n) / 10n ** 16n).padStart(2, '0')}`;
+  const note = { floatlineNote: 1, jobId, move, askNo, amountUSDT: two(amount) };
+  if (suggested) note.suggestedUSDT = two(suggested);
+  note.text = text;
+  const bytes = Buffer.from(JSON.stringify(note), 'utf8');
+  return { bytes, hash: keccak256(bytes) };
 }
 
 // ── the rehearsal ──
@@ -544,7 +569,7 @@ async function main() {
   const guards = [join(CONTRACTS, 'broadcast', 'Deploy.s.sol', String(BSC_CHAIN_ID)), join(CONTRACTS, 'cache', 'Deploy.s.sol', String(BSC_CHAIN_ID))].map(guard);
   const forgeDir = join(tmp, 'forge');
   // Nothing from the caller's environment that could pick a wallet, a keystore, a profile or a
-  // node: no ETH_* and no FOUNDRY_* variable reaches forge except the ones set here.
+  // node: no ETH_*, FOUNDRY_* or DAPP_* variable reaches forge except the ones set here.
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ETH_|FOUNDRY_|DAPP_)/i.test(k)));
   const forgeEnv = {
     ...inherited,
@@ -567,104 +592,93 @@ async function main() {
   const runFile = join(forgeDir, 'broadcast', 'Deploy.s.sol', String(BSC_CHAIN_ID), 'run-latest.json');
   must(existsSync(runFile), 'forge wrote its broadcast record to the temporary folder');
   const record = JSON.parse(readFileSync(runFile, 'utf8'));
-  const creates = record.transactions.filter((t) => t.transactionType === 'CREATE');
-  const created = Object.fromEntries(creates.map((t) => [t.contractName, t]));
-  must(creates.length === 2 && created.JobVault && created.FloatPool, 'the broadcast holds exactly two creations: JobVault and FloatPool');
-  const vault = getAddress(created.JobVault.contractAddress);
-  const pool = getAddress(created.FloatPool.contractAddress);
-  const receipts = await Promise.all(creates.map((t) => fork.getTransactionReceipt({ hash: t.hash })));
+  const creates = record.transactions.filter((t) => /^CREATE2?$/.test(t.transactionType));
+  must(creates.length === 1 && creates[0].contractName === 'JobVault', `the broadcast holds exactly one creation, JobVault (found: ${creates.map((t) => t.contractName).join(', ') || 'none'})`);
+  const vault = getAddress(creates[0].contractAddress);
+  const deployReceipt = await fork.getTransactionReceipt({ hash: creates[0].hash });
   must(
-    receipts.every((rc, i) => rc.status === 'success' && same(rc.from, DEPLOYER) && same(rc.contractAddress, creates[i].contractAddress)),
-    `both creations mined from the deployer: JobVault ${vault}, FloatPool ${pool}`,
+    deployReceipt.status === 'success' && same(deployReceipt.from, DEPLOYER) && same(deployReceipt.contractAddress, vault),
+    `JobVault ${vault} mined from the deployer`,
   );
-  const deploymentBlock = receipts.reduce((min, r) => (r.blockNumber < min ? r.blockNumber : min), receipts[0].blockNumber);
+  const deploymentBlock = deployReceipt.blockNumber;
   console.log(`  deployment block ${deploymentBlock}`);
 
-  const out = (name) => JSON.parse(readFileSync(join(forgeDir, 'out', `${name}.sol`, `${name}.json`), 'utf8')).abi;
-  const vaultAbi = out('JobVault');
-  const poolAbi = out('FloatPool');
-  errorAbi = [...vaultAbi, ...poolAbi].filter((x) => x.type === 'error');
+  const vaultAbi = JSON.parse(readFileSync(join(forgeDir, 'out', 'JobVault.sol', 'JobVault.json'), 'utf8')).abi;
+  errorAbi = vaultAbi.filter((x) => x.type === 'error');
+  const v = (functionName, args = []) => read(vault, vaultAbi, functionName, args);
+  const events = (rc, eventName) => parseEventLogs({ abi: vaultAbi, logs: rc.logs.filter((l) => same(l.address, vault)), eventName });
 
-  const checkArgs = ['--vault', vault, '--pool', pool, '--safe', SAFE, '--rpc', FORK];
+  const checkArgs = ['--vault', vault, '--safe', SAFE, '--rpc', FORK];
   let r = await npmRun('check:deployment', [...checkArgs, '--stage', 'deployed']);
-  must(r.code === 0, 'npm run check:deployment --stage deployed: every check PASS (paused, unwired, the Safe as admin)');
+  must(r.code === 0, 'npm run check:deployment --stage deployed: every check PASS (paused, no job cap, the Safe as admin)');
 
-  // 4 ── the seed
-  section('4. 60 USDT for the Safe');
-  const seed = parseUnits(SEED, 18);
-  const slot = await setUsdt(SAFE, seed);
-  must((await balanceOf(SAFE)) === seed, `the Safe holds ${usdt(seed)} of the real BSC USDT on the fork (balance mapping at slot ${slot})`);
-
-  // 5 ── the holders
-  section('5. Two real Agent ID holders');
+  // 4 ── the holders
+  section('4. Two real Agent ID holders');
   const { customer, operator } = await pickHolders(forkBlock);
   for (const [role, h] of [['customer', customer], ['operator', operator]]) {
     must(usableHolder(h), `${role} ${h.address} holds an Agent ID at block ${forkBlock}: balance ${h.balance}, handle "${h.handle}"`);
   }
   must((await read(AGENT_ID_REGISTRY, REGISTRY_ABI, 'balanceOf', [NON_HOLDER])) === 0n, `the non-holder ${NON_HOLDER} holds no Agent ID`);
-  const opId = await read(pool, poolAbi, 'agentIdOf', [operator.address]);
-  const custId = await read(pool, poolAbi, 'agentIdOf', [customer.address]);
+  const opId = await v('agentIdOf', [operator.address]);
+  const custId = await v('agentIdOf', [customer.address]);
   check(
     opId === BigInt(keccak256(toBytes(operator.handle))) && custId === BigInt(keccak256(toBytes(customer.handle))) && opId !== custId,
-    'FloatPool reads each Agent ID from the real registry as keccak256(handle), and they differ',
+    'JobVault reads each Agent ID from the real registry as keccak256(handle), and they differ',
   );
 
-  // 6 ── the Safe batches
-  section('6. Safe batches A and B, from their JSON files');
+  // 5 ── the two Safe transactions
+  section('5. The two Safe transactions, from their JSON files');
   const batchDir = join(tmp, 'safe-batches');
-  const batchArgs = ['--safe', SAFE, '--vault', vault, '--pool', pool, '--customers', customer.address, '--seed', SEED, '--rpc-env', FORK_RPC_ENV, '--out', batchDir];
+  const batchArgs = ['--safe', SAFE, '--vault', vault, '--rpc-env', FORK_RPC_ENV, '--out', batchDir];
   r = await npmRun('safe:batches', batchArgs);
-  must(r.code === 0, 'npm run safe:batches runs its on-chain checks and writes batch-a.json and batch-b.json');
+  must(r.code === 0, 'npm run safe:batches runs its on-chain checks and writes 1-setMaxJobPayment.json and 2-setPaused-false.json');
   r = await npmRun('safe:batches', [...batchArgs, '--verify']);
   check(r.code === 0, "a second signer's --verify accepts both files");
-  const fileA = JSON.parse(readFileSync(join(batchDir, 'batch-a.json'), 'utf8'));
-  const fileB = JSON.parse(readFileSync(join(batchDir, 'batch-b.json'), 'utf8'));
-  const ctx = { vault, pool, usdt: BSC_USDT };
-  const stepsA = fileA.transactions.map((tx) => decodeStep(tx, ctx));
-  const stepsB = fileB.transactions.map((tx) => decodeStep(tx, ctx));
+  const files = ['1-setMaxJobPayment.json', '2-setPaused-false.json'].map((f) => JSON.parse(readFileSync(join(batchDir, f), 'utf8')));
+  const ctx = { vault };
+  const steps = files.map((f) => f.transactions.map((tx) => decodeStep(tx, ctx)));
   must(
-    stepsA.map((s) => s?.functionName).join(',') === 'wireFloatPool,wireJobVault,setCaps,setMaxJobPayment,grantAdvanceEligibleCustomer',
-    'batch A is wireFloatPool, wireJobVault, setCaps, setMaxJobPayment, grantAdvanceEligibleCustomer(customer)',
+    steps[0].length === 1 && steps[0][0]?.functionName === 'setMaxJobPayment' && steps[0][0].args[0] === MAX_JOB_PAYMENT,
+    `file 1 is exactly JobVault.setMaxJobPayment(${MAX_JOB_PAYMENT}), the ${usdt(MAX_JOB_PAYMENT)} job cap`,
   );
-  must(stepsB.map((s) => s?.functionName).join(',') === 'setPaused,approve,deposit,setPaused', 'batch B is pool.setPaused(false), approve, deposit, vault.setPaused(false)');
-  const problems = approvalProblems(stepsB, { pool, safe: SAFE, seed });
-  must(problems.length === 0, `batch B approves the pool for exactly ${usdt(seed)}, once, and deposits all of it${problems.length ? `: ${problems.join('; ')}` : ''}`);
+  must(steps[1].length === 1 && steps[1][0]?.functionName === 'setPaused' && steps[1][0].args[0] === false, 'file 2 is exactly JobVault.setPaused(false)');
+  const problems = planProblems(files.flatMap((f) => f.transactions), ctx);
+  must(problems.length === 0, `neither file approves anything, calls anything but the vault, or sends value${problems.length ? `: ${problems.join('; ')}` : ''}`);
 
-  const names = { [SAFE]: 'the Safe', [vault]: 'JobVault', [pool]: 'FloatPool', [BSC_USDT]: 'USDT', [customer.address]: 'customer' };
-  const sendBatch = async (label, file, steps) => {
-    for (const [i, tx] of file.transactions.entries()) {
-      const rc = await send(SAFE, tx.to, tx.data, `batch ${label} transaction ${i + 1}`);
-      console.log(`  ${label}${i + 1}. ${steps[i].contract}.${describeStep(steps[i], names)}  (block ${rc.blockNumber}, gas ${rc.gasUsed})`);
-    }
-    check(true, `the Safe sent all ${file.transactions.length} batch ${label} transactions exactly as written in the file`);
+  const names = { [SAFE]: 'the Safe', [vault]: 'JobVault', [BSC_USDT]: 'USDT', [customer.address]: 'customer', [operator.address]: 'operator' };
+  const sendFile = async (n, file, decoded) => {
+    const [tx] = file.transactions;
+    const rc = await send(SAFE, tx.to, tx.data, `Safe transaction ${n}`);
+    console.log(`  ${n}. ${decoded[0].contract}.${describeStep(decoded[0], names)}  (block ${rc.blockNumber}, gas ${rc.gasUsed})`);
+    check(true, `the Safe sent transaction ${n} exactly as written in the file`);
   };
-  const checkWith = ['--vault', vault, '--pool', pool, '--safe', SAFE, '--customers', customer.address, '--seed', SEED, '--rpc', FORK];
-  await sendBatch('A', fileA, stepsA);
-  r = await npmRun('check:deployment', [...checkWith, '--stage', 'wired']);
-  must(r.code === 0, 'npm run check:deployment --stage wired: every check PASS after batch A');
-  await sendBatch('B', fileB, stepsB);
-  r = await npmRun('check:deployment', [...checkWith, '--stage', 'live']);
-  must(r.code === 0, 'npm run check:deployment --stage live: every check PASS after batch B');
-  check((await balanceOf(SAFE)) === 0n && (await balanceOf(pool)) === seed, `the whole seed moved: the Safe holds 0 USDT, the pool ${usdt(seed)}`);
+  await sendFile(1, files[0], steps[0]);
+  r = await npmRun('check:deployment', [...checkArgs, '--stage', 'capped']);
+  must(r.code === 0, 'npm run check:deployment --stage capped: every check PASS after transaction 1');
+  await sendFile(2, files[1], steps[1]);
+  r = await npmRun('check:deployment', [...checkArgs, '--stage', 'live']);
+  must(r.code === 0, 'npm run check:deployment --stage live: every check PASS after transaction 2');
+  check((await balanceOf(SAFE)) === 0n && (await allowance(SAFE, vault)) === 0n, 'the Safe holds no USDT and approved nothing: the setup moved no money');
 
-  // 7 ── one job, end to end
-  section('7. One posted job, end to end, between the two holders');
+  // 6 ── one job, end to end
+  section('6. One posted job, end to end, between the two holders');
   for (const h of [customer, operator]) {
     await rpc('anvil_impersonateAccount', [h.address]);
     await rpc('anvil_setBalance', [h.address, toHex(parseUnits('1', 18))]);
   }
   const customerHad = await balanceOf(customer.address);
+  const operatorHad = await balanceOf(operator.address);
   await setUsdt(customer.address, customerHad + PRICE);
-  must((await balanceOf(customer.address)) === customerHad + PRICE, `the customer holds ${usdt(PRICE)} more than on BSC, the same way as the Safe`);
+  must((await balanceOf(customer.address)) === customerHad + PRICE, `the customer holds ${usdt(PRICE)} more than on BSC (its USDT balance slot written on the fork)`);
 
   const rules = Object.fromEntries(
     await Promise.all(
-      ['GROWTH_BPS', 'CAP_BPS', 'LIMIT_STEP', 'MAX_ID_LIMIT', 'MIN_CREDIT_PRINCIPAL', 'FEE_BPS', 'RESERVE_CUT_BPS'].map(async (n) => [n, BigInt(await read(pool, poolAbi, n))]),
+      ['BASE_BPS', 'GROWTH_BPS', 'PENALTY_BPS', 'FLOOR_BPS', 'CAP_BPS', 'LIMIT_STEP', 'MAX_ID_LIMIT', 'MIN_CREDIT_PRINCIPAL', 'MIN_RELEASE_BPS', 'MIN_ADVANCE'].map(async (n) => [n, BigInt(await v(n))]),
     ),
   );
-  const creditBefore = await read(pool, poolAbi, 'creditOf', [operator.address]);
+  const creditBefore = await v('creditOf', [operator.address]);
   console.log(
-    `  operator credit before: rate ${creditBefore.rateBps} bps, limit ${usdt(creditBefore.grossLimit)}, headroom ${usdt(creditBefore.headroom)}, credited repayments ${creditBefore.creditedRepayments}`,
+    `  operator credit before: rate ${creditBefore.rateBps} bps, limit ${usdt(creditBefore.grossLimit)}, headroom ${usdt(creditBefore.headroom)}, credited ${creditBefore.creditedRepayments}`,
   );
 
   const terms = `Floatline launch rehearsal, BSC fork block ${forkBlock}. Deliver a one-paragraph summary of the fork's starting state. Price 3 USDT.`;
@@ -673,101 +687,193 @@ async function main() {
   const salt = keccak256(toBytes(`floatline rehearsal ${forkBlock}`));
   const deadline = (await fork.getBlock()).timestamp + 48n * 3600n;
 
+  // The vault takes only an allowance of exactly the price: one unit more is refused.
+  await call(customer.address, BSC_USDT, ERC20, 'approve', [vault, PRICE + 1n], 'customer approve, one unit too many');
+  const over = await revertOf(customer.address, vault, vaultAbi, 'postJob', [salt, PRICE, BUDGET, termsHash, deadline]);
+  check(
+    over?.name === 'AllowanceNotExact' && over.args[0] === PRICE + 1n && over.args[1] === PRICE,
+    `postJob with an allowance one unit above the price reverts ${over ? `${over.name}(${over.args.join(', ')})` : '(it did not revert)'}`,
+  );
   await call(customer.address, BSC_USDT, ERC20, 'approve', [vault, PRICE], 'customer approve');
   must((await allowance(customer.address, vault)) === PRICE, `the customer approves JobVault for exactly the price, ${usdt(PRICE)}`);
-  const expectedId = await read(vault, vaultAbi, 'derivePostedJobId', [customer.address, salt]);
+  const expectedId = await v('derivePostedJobId', [customer.address, salt]);
   let rc = await call(customer.address, vault, vaultAbi, 'postJob', [salt, PRICE, BUDGET, termsHash, deadline]);
-  const jobId = parseEventLogs({ abi: vaultAbi, logs: rc.logs, eventName: 'JobPosted' })[0]?.args.jobId;
+  const jobId = events(rc, 'JobPosted')[0]?.args.jobId;
   must(jobId === expectedId, `postJob escrows ${usdt(PRICE)} and posts job ${jobId}`);
-  check((await allowance(customer.address, vault)) === 0n && (await balanceOf(vault)) === PRICE, "the customer's allowance is spent to 0 and JobVault holds the price");
+  check(
+    (await allowance(customer.address, vault)) === 0n && (await balanceOf(vault)) === PRICE && (await v('totalEscrowed')) === PRICE,
+    "the customer's allowance is spent to 0, and JobVault holds and has escrowed exactly the price",
+  );
 
   await call(operator.address, vault, vaultAbi, 'claimJob', [jobId, termsHash]);
-  must(STATUS[await read(vault, vaultAbi, 'jobStatus', [jobId])] === 'Funded', 'the operator claims it with the terms hash it checked; the job is Funded');
+  must(STATUS[await v('jobStatus', [jobId])] === 'Funded', 'the operator claims it with the terms hash it checked; the job is Funded');
 
-  // The pool advances only on a Funded job, so the advance comes before startWork.
-  const [quoted, quotedFee, quotedRate] = await read(pool, poolAbi, 'quoteAdvance', [jobId]);
+  // The cap: min(price x the record's rate, the Agent ID's headroom, the job's budget).
   const min = (...xs) => xs.reduce((a, b) => (b < a ? b : a));
-  const principal = min((PRICE * BigInt(creditBefore.rateBps)) / 10_000n, creditBefore.headroom, MAX_ADVANCE, BUDGET);
-  const fee = (principal * rules.FEE_BPS) / 10_000n;
+  const cap = min((PRICE * BigInt(creditBefore.rateBps)) / 10_000n, creditBefore.headroom, BUDGET);
+  let q = await v('releasable', [jobId]);
   check(
-    quoted === principal && quotedFee === fee && quotedRate === creditBefore.rateBps,
-    `quoteAdvance follows the rules: min(price x ${creditBefore.rateBps} bps, headroom, maxAdvance, budget) = ${usdt(principal)}, fee ${usdt(fee)}`,
+    q.cap === cap && q.rateBps === creditBefore.rateBps && q.askBlocker === 0 && q.releaseBlocker === 8,
+    `releasable: cap min(price x ${creditBefore.rateBps} bps, headroom, budget) = ${usdt(cap)}; an ask is possible, no ask is open yet`,
   );
-  const opBefore = await balanceOf(operator.address);
-  rc = await call(operator.address, pool, poolAbi, 'requestAdvance', [jobId]);
-  const issued = parseEventLogs({ abi: poolAbi, logs: rc.logs, eventName: 'AdvanceIssued' })[0]?.args;
-  must(issued?.principal === principal && (await balanceOf(operator.address)) === opBefore + principal, `requestAdvance pays the operator ${usdt(principal)} from the pool`);
+  must(cap > SUGGESTED, `the cap ${usdt(cap)} is above the ${usdt(SUGGESTED)} the customer will suggest`);
+
+  const notes = {};
+  const vaultHeld = async () => balanceOf(vault);
+  // Ask #1, for the whole cap. No money moves.
+  notes.ask1 = noteFile({ jobId, move: 'ask', askNo: 1, amount: cap, text: 'Asking for the cap now, to cover the data costs of this job.' });
+  rc = await call(operator.address, vault, vaultAbi, 'requestAdvance', [jobId, cap, notes.ask1.hash], 'requestAdvance #1');
+  const askTx1 = rc.transactionHash;
+  let ev = events(rc, 'AdvanceRequested')[0]?.args;
+  check(
+    ev?.askNo === 1 && ev.amount === cap && ev.cap === cap && ev.rateBps === creditBefore.rateBps && ev.noteHash === notes.ask1.hash && usdtTransfers(rc).length === 0,
+    `ask #1 for ${usdt(cap)}: the event carries the amount, the cap, the rate and the note hash; no USDT moved`,
+  );
+
+  // The customer declines and suggests 1.00. No money moves.
+  notes.decline = noteFile({ jobId, move: 'decline', askNo: 1, amount: cap, suggested: SUGGESTED, text: 'Not that much yet; I would release 1.00.' });
+  rc = await call(customer.address, vault, vaultAbi, 'declineAdvance', [jobId, 1, SUGGESTED, notes.decline.hash], 'declineAdvance #1');
+  const declineTx = rc.transactionHash;
+  ev = events(rc, 'AdvanceDeclined')[0]?.args;
+  let a = await v('advances', [jobId]);
+  check(
+    ev?.askNo === 1 && ev.asked === cap && ev.suggested === SUGGESTED && a[0] === 0n && a[1] === 0n && usdtTransfers(rc).length === 0 && (await vaultHeld()) === PRICE,
+    `the customer declines ask #1 and suggests ${usdt(SUGGESTED)}: the ask is closed, nothing released, no USDT moved`,
+  );
+
+  // The operator asks again at the suggestion.
+  notes.ask2 = noteFile({ jobId, move: 'ask', askNo: 2, amount: SUGGESTED, text: 'Accepting your suggestion.' });
+  rc = await call(operator.address, vault, vaultAbi, 'requestAdvance', [jobId, SUGGESTED, notes.ask2.hash], 'requestAdvance #2');
+  const askTx2 = rc.transactionHash;
+  ev = events(rc, 'AdvanceRequested')[0]?.args;
+  check(ev?.askNo === 2 && ev.amount === SUGGESTED && usdtTransfers(rc).length === 0, `ask #2 for ${usdt(SUGGESTED)}, the customer's suggestion`);
+  q = await v('releasable', [jobId]);
+  // The smallest release of an ask: max(MIN_ADVANCE, ceil(ask x MIN_RELEASE_BPS / 10000)).
+  const quarter = (SUGGESTED * rules.MIN_RELEASE_BPS + 9_999n) / 10_000n;
+  const minRelease = quarter > rules.MIN_ADVANCE ? quarter : rules.MIN_ADVANCE;
+  check(q.releaseBlocker === 0 && q.minRelease === minRelease && q.maxRelease === SUGGESTED, `releasable: a release of ${usdt(minRelease)} to ${usdt(SUGGESTED)} is possible now`);
+
+  // Only the customer releases, and only against the current ask.
+  let rev = await revertOf(customer.address, vault, vaultAbi, 'releaseAdvance', [jobId, 1, SUGGESTED, ZERO_HASH]);
+  check(rev?.name === 'StaleAsk', `releasing against ask #1 after ask #2 reverts ${rev ? rev.name : '(it did not revert)'}`);
+  rev = await revertOf(operator.address, vault, vaultAbi, 'releaseAdvance', [jobId, 2, SUGGESTED, ZERO_HASH]);
+  check(rev?.name === 'NotAuthorized', `the operator cannot release to itself: ${rev ? rev.name : '(it did not revert)'}`);
+
+  // The release: escrow to the operator, from the vault's own balance, in the customer's transaction.
+  notes.release = noteFile({ jobId, move: 'release', askNo: 2, amount: SUGGESTED, text: 'Released 1.00 early.' });
+  rc = await call(customer.address, vault, vaultAbi, 'releaseAdvance', [jobId, 2, SUGGESTED, notes.release.hash], 'releaseAdvance #2');
+  const releaseTx = rc.transactionHash;
+  ev = events(rc, 'AdvanceReleased')[0]?.args;
+  const releaseMoves = usdtTransfers(rc);
+  console.log(`  release receipt: ${showTransfers(releaseMoves, names)}`);
+  check(
+    releaseMoves.length === 1 && same(releaseMoves[0].args.from, vault) && same(releaseMoves[0].args.to, operator.address) && releaseMoves[0].args.value === SUGGESTED,
+    `releaseAdvance moves exactly ${usdt(SUGGESTED)}, JobVault to the operator, and nothing else`,
+  );
+  check(
+    ev?.askNo === 2 && ev.amount === SUGGESTED && ev.cap === cap && ev.rateBps === creditBefore.rateBps,
+    `the AdvanceReleased event carries the cap measured before the money moved, ${usdt(cap)}, and the rate`,
+  );
+  check(
+    (await vaultHeld()) === PRICE - SUGGESTED &&
+      (await v('totalEscrowed')) === PRICE - SUGGESTED &&
+      (await v('idOutstanding', [opId])) === SUGGESTED &&
+      (await v('idHeadroom', [opId])) === creditBefore.headroom - SUGGESTED &&
+      (await allowance(customer.address, vault)) === 0n,
+    `after the release: JobVault holds ${usdt(PRICE - SUGGESTED)}, the operator's ID has ${usdt(SUGGESTED)} outstanding, and no allowance was used`,
+  );
 
   await call(operator.address, vault, vaultAbi, 'startWork', [jobId]);
   await call(operator.address, vault, vaultAbi, 'submitDelivery', [jobId, deliveryHash]);
-  must(STATUS[await read(vault, vaultAbi, 'jobStatus', [jobId])] === 'Delivered', 'startWork, then submitDelivery: the job is Delivered');
+  must(STATUS[await v('jobStatus', [jobId])] === 'Delivered', 'startWork, then submitDelivery: the job is Delivered');
 
-  const opBeforeSettle = await balanceOf(operator.address);
   rc = await call(customer.address, vault, vaultAbi, 'acceptDelivery', [jobId]);
   const settleBlock = rc.blockNumber;
-  must(STATUS[await read(vault, vaultAbi, 'jobStatus', [jobId])] === 'Accepted', `the customer accepts the delivery (block ${settleBlock}, tx ${rc.transactionHash})`);
+  must(STATUS[await v('jobStatus', [jobId])] === 'Accepted', `the customer accepts the delivery (block ${settleBlock}, tx ${rc.transactionHash})`);
 
-  const transfers = parseEventLogs({ abi: ERC20, logs: rc.logs.filter((l) => same(l.address, BSC_USDT)), eventName: 'Transfer' });
-  const repaid = principal + fee;
-  const net = PRICE - repaid;
-  for (const t of transfers) console.log(`  log ${t.logIndex}: USDT ${t.args.from} -> ${t.args.to}  ${usdt(t.args.value)}`);
+  const net = PRICE - SUGGESTED;
+  const settleMoves = usdtTransfers(rc);
+  console.log(`  settlement receipt: ${showTransfers(settleMoves, names)}`);
   check(
-    transfers.length === 2 &&
-      same(transfers[0].args.from, vault) && same(transfers[0].args.to, pool) && transfers[0].args.value === repaid &&
-      same(transfers[1].args.from, vault) && same(transfers[1].args.to, operator.address) && transfers[1].args.value === net &&
-      transfers[0].logIndex < transfers[1].logIndex,
-    `in the acceptDelivery receipt the pool's repayment (${usdt(repaid)}) comes before the operator's ${usdt(net)}`,
+    settleMoves.length === 1 && same(settleMoves[0].args.from, vault) && same(settleMoves[0].args.to, operator.address) && settleMoves[0].args.value === net,
+    `acceptDelivery moves exactly the rest of the price, ${usdt(net)}, JobVault to the operator, and nothing else`,
   );
-  check((await balanceOf(operator.address)) === opBeforeSettle + net, `the operator received ${usdt(principal)} early and ${usdt(net)} at settlement, ${usdt(principal + net)} in all`);
-
-  // Credit: an accepted repayment of at least MIN_CREDIT_PRINCIPAL, with no earlier credit for this pair.
-  const creditAfter = await read(pool, poolAbi, 'creditOf', [operator.address]);
-  const credited = principal >= rules.MIN_CREDIT_PRINCIPAL;
-  const rateAfter = credited ? min(BigInt(creditBefore.rateBps) + rules.GROWTH_BPS, rules.CAP_BPS) : BigInt(creditBefore.rateBps);
-  const limitAfter = credited ? min(creditBefore.grossLimit + rules.LIMIT_STEP, rules.MAX_ID_LIMIT) : creditBefore.grossLimit;
+  const recorded = events(rc, 'CreditRepaymentRecorded')[0];
+  const rateChanged = events(rc, 'RateChanged')[0];
+  const settled = events(rc, 'JobSettled')[0]?.args;
   check(
-    BigInt(creditAfter.rateBps) === rateAfter &&
+    events(rc, 'AdvanceSettled')[0]?.args.amount === SUGGESTED &&
+      recorded?.args.credited === true &&
+      rateChanged?.logIndex === recorded.logIndex + 1 &&
+      settled?.releasedEarly === SUGGESTED &&
+      settled?.operatorNet === net &&
+      events(rc, 'SettlementRecorded')[0]?.args.explicitCustomerAcceptance === true,
+    'the settlement is credited, RateChanged is the log right after CreditRepaymentRecorded, and JobSettled splits the price into released early plus net',
+  );
+  check(
+    (await balanceOf(operator.address)) === operatorHad + PRICE && (await balanceOf(customer.address)) === customerHad,
+    `the operator received ${usdt(SUGGESTED)} early and ${usdt(net)} at settlement, ${usdt(PRICE)} in all; the customer paid exactly ${usdt(PRICE)}`,
+  );
+
+  // Credit: rate max(floor, min(cap, base + growth x credited) - penalty x penalties), limit
+  // min(max, starter + step x credited). An accepted job with a release of at least 1 USDT, the
+  // pair's first, and one of the customer's first three credits granted, moves both.
+  const creditAfter = await v('creditOf', [operator.address]);
+  const penalties = BigInt(await v('penaltyJobs', [opId]));
+  const credited = Number(creditAfter.creditedRepayments);
+  const grown = min(rules.BASE_BPS + rules.GROWTH_BPS * BigInt(credited), rules.CAP_BPS);
+  const cut = rules.PENALTY_BPS * penalties;
+  const rateAfter = grown - cut < rules.FLOOR_BPS || cut > grown ? rules.FLOOR_BPS : grown - cut;
+  const limitAfter = min(creditBefore.grossLimit + rules.LIMIT_STEP, rules.MAX_ID_LIMIT);
+  check(
+    credited === Number(creditBefore.creditedRepayments) + 1 &&
+      BigInt(creditAfter.rateBps) === rateAfter &&
+      creditAfter.rateBps > creditBefore.rateBps &&
       creditAfter.grossLimit === limitAfter &&
-      creditAfter.creditedRepayments === creditBefore.creditedRepayments + (credited ? 1 : 0) &&
       creditAfter.outstanding === 0n &&
-      creditAfter.headroom === limitAfter,
-    `operator credit moved as FloatPool's rules say: rate ${creditBefore.rateBps} -> ${creditAfter.rateBps} bps, limit ${usdt(creditBefore.grossLimit)} -> ${usdt(creditAfter.grossLimit)}, nothing outstanding`,
+      creditAfter.headroom === limitAfter &&
+      rateChanged?.args.newRateBps === creditAfter.rateBps,
+    `the operator's credit rose: rate ${creditBefore.rateBps} -> ${creditAfter.rateBps} bps, limit ${usdt(creditBefore.grossLimit)} -> ${usdt(creditAfter.grossLimit)}, nothing outstanding`,
   );
-  const toReserve = (fee * rules.RESERVE_CUT_BPS) / 10_000n;
   check(
-    (await read(pool, poolAbi, 'totalAssets')) === seed + fee - toReserve &&
-      (await read(pool, poolAbi, 'reserve')) === toReserve &&
-      (await read(pool, poolAbi, 'totalOutstanding')) === 0n &&
-      (await balanceOf(pool)) === seed + fee,
-    `the pool's books match: advance repaid, nothing outstanding, the ${usdt(fee)} fee booked with ${usdt(toReserve)} to the reserve`,
+    (await v('creditsGranted', [custId])) === 1 && (await v('pairCredited', [opId, custId])) === 1 && (await v('repaidJobs', [opId])) === 1,
+    "the customer's ID has granted 1 credit, and this pair has used its one credit",
   );
-  check((await balanceOf(vault)) === 0n && (await read(vault, vaultAbi, 'totalEscrowed')) === 0n, 'JobVault holds nothing and has nothing escrowed');
+  check(
+    (await balanceOf(vault)) === 0n && (await v('totalEscrowed')) === 0n && (await v('totalOutstanding')) === 0n,
+    'JobVault holds nothing and has nothing escrowed or outstanding',
+  );
   const allowances = [
-    ['the Safe to FloatPool', await allowance(SAFE, pool)],
     ['the customer to JobVault', await allowance(customer.address, vault)],
-    ['JobVault to FloatPool', await allowance(vault, pool)],
+    ['the Safe to JobVault', await allowance(SAFE, vault)],
+    ['JobVault to the operator', await allowance(vault, operator.address)],
+    ['JobVault to the customer', await allowance(vault, customer.address)],
   ];
-  check(allowances.every(([, v]) => v === 0n), `every USDT allowance used is back to 0 (${allowances.map(([n, v]) => `${n} ${usdt(v)}`).join(', ')})`);
+  check(allowances.every(([, x]) => x === 0n), `every USDT allowance is 0 (${allowances.map(([n, x]) => `${n} ${usdt(x)}`).join(', ')})`);
 
-  // A wallet with no Agent ID is refused, with the error the contracts name.
-  for (const [label, address, abi, fn, args] of [
-    ['JobVault.postJob', vault, vaultAbi, 'postJob', [salt, PRICE, BUDGET, termsHash, deadline]],
-    ['JobVault.createJob', vault, vaultAbi, 'createJob', [salt, customer.address, NON_HOLDER, PRICE, BUDGET, termsHash, deadline]],
-    ['FloatPool.requestAdvance', pool, poolAbi, 'requestAdvance', [jobId]],
+  // A wallet with no Agent ID is refused, with the error the contract names.
+  for (const [fn, args] of [
+    ['postJob', [salt, PRICE, BUDGET, termsHash, deadline]],
+    ['createJob', [salt, customer.address, NON_HOLDER, PRICE, BUDGET, termsHash, deadline]],
+    ['requestAdvance', [jobId, SUGGESTED, ZERO_HASH]],
   ]) {
-    const rev = await revertOf(NON_HOLDER, address, abi, fn, args);
-    check(rev?.name === 'AgentIdRequired' && same(rev.args[0], NON_HOLDER), `${label} from a non-holder reverts ${rev ? `${rev.name}(${rev.args.join(', ')})` : '(it did not revert)'}`);
+    rev = await revertOf(NON_HOLDER, vault, vaultAbi, fn, args);
+    check(rev?.name === 'AgentIdRequired' && same(rev.args[0], NON_HOLDER), `JobVault.${fn} from a non-holder reverts ${rev ? `${rev.name}(${rev.args.join(', ')})` : '(it did not revert)'}`);
   }
+
+  r = await npmRun('check:deployment', [...checkArgs, '--stage', 'live']);
+  check(r.code === 0, 'npm run check:deployment --stage live still passes after the job');
 
   // The indexer stays INDEX_CONFIRMATIONS (2) blocks behind the head; mine past that.
   await rpc('anvil_mine', ['0x3']);
 
-  // 8 ── the API
-  section('8. The backend API, indexing the fork');
+  // 7 ── the API
+  section('7. The backend API, indexing the fork');
   const apiDir = join(tmp, 'api');
   mkdirSync(apiDir, { recursive: true });
   const config = JSON.parse(readFileSync(join(ROOT, 'skills', 'floatline', 'config.json'), 'utf8'));
-  Object.assign(config, { rpcUrls: [FORK], logsRpcUrls: [], jobVault: vault, floatPool: pool, deploymentBlock: Number(deploymentBlock) });
+  Object.assign(config, { rpcUrls: [FORK], logsRpcUrls: [], jobVault: vault, deploymentBlock: Number(deploymentBlock) });
+  delete config.floatPool;
   const configPath = join(apiDir, 'config.json');
   writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
   const apiEnv = { ...process.env };
@@ -790,8 +896,15 @@ async function main() {
     if (api.exitCode !== null) break;
     try {
       health = (await getJson('/health')).body;
-      if (health.index?.indexedThrough >= Number(settleBlock)) break;
+      // A server that does not see the vault in this config will never index it.
+      if (health?.contractsDeployed === false) break;
+      if (health?.index?.indexedThrough >= Number(settleBlock)) break;
     } catch {}
+  }
+  if (health?.contractsDeployed === false) {
+    throw new Abort(
+      `src/server.mjs answers contractsDeployed: false for a config with jobVault ${vault} and no floatPool: this backend/src does not read the single-contract config yet, so the API checks cannot run`,
+    );
   }
   if (!(health?.index?.indexedThrough >= Number(settleBlock))) {
     console.log(indent(redact(apiLog.text)));
@@ -799,25 +912,52 @@ async function main() {
   }
   check(health.chainId === BSC_CHAIN_ID && health.contractsDeployed, `src/server.mjs on ${API} indexed the fork through block ${health.index.indexedThrough}`);
 
-  const gate = (await getJson('/api/gate')).body;
+  const gate = (await getJson('/api/gate')).body ?? {};
   const counted = (gate.holders ?? []).map((h) => getAddress(h.address));
-  const expected = [customer.address, operator.address];
-  console.log(`  /api/gate: count ${gate.count}, holders ${(gate.holders ?? []).map((h) => `${h.address} (${h.agentId})`).join(', ')}, senders without an Agent ID ${gate.sendersWithoutAgentId}`);
+  console.log(`  /api/gate: count ${gate.count}, contracts ${JSON.stringify(gate.contracts)}, holders ${(gate.holders ?? []).map((h) => `${h.address} (${h.agentId})`).join(', ')}`);
   check(
-    gate.count === 2 && counted.length === 2 && expected.every((a) => counted.includes(a)) && !counted.includes(SAFE) && gate.sendersWithoutAgentId === 1,
-    '/api/gate counts exactly the 2 holders; the Safe sent transactions too but holds no Agent ID, so it is not counted',
+    gate.count === 2 && counted.length === 2 && [customer.address, operator.address].every((x) => counted.includes(x)) && !counted.includes(SAFE),
+    '/api/gate counts exactly the 2 holders; the Safe sent transactions too but is not counted',
   );
-  const jobs = (await getJson('/api/jobs')).body;
-  const listed = (jobs.jobs ?? []).find((j) => j.jobId.toLowerCase() === jobId.toLowerCase());
+  check(Array.isArray(gate.contracts) && gate.contracts.length === 1 && same(gate.contracts[0], vault), '/api/gate counts calls to one contract, JobVault');
+
+  const jobs = (await getJson('/api/jobs')).body ?? {};
+  const listed = (jobs.jobs ?? []).find((j) => j.jobId?.toLowerCase() === jobId.toLowerCase());
   check(jobs.total === 1 && listed?.status === 'Accepted', `/api/jobs lists the job as ${listed?.status ?? 'missing'}`);
-  const detail = (await getJson(`/api/jobs/${jobId}`)).body;
-  const tr = detail.receipt?.transfers ?? [];
-  console.log(`  /api/jobs/${jobId.slice(0, 10)}..: receipt ${tr.map((t) => `${t.order}. ${t.toLabel} ${t.amount.usdt}`).join(', ')}; credit change ${JSON.stringify(detail.creditChange)}`);
-  check(detail.receipt?.poolPaidFirst === true, '/api/jobs/<id> receipt has poolPaidFirst: true');
-  check(
-    detail.settlement?.creditEarned === true && detail.creditChange?.beforeBps === Number(creditBefore.rateBps) && detail.creditChange?.afterBps === Number(creditAfter.rateBps),
-    `/api/jobs/<id> shows the repayment credited and the rate move ${creditBefore.rateBps} -> ${creditAfter.rateBps} bps`,
+
+  const detail = (await getJson(`/api/jobs/${jobId}`)).body ?? {};
+  const neg = detail.negotiation ?? {};
+  const txOf = (e) => String((typeof e?.tx === 'string' ? e.tx : e?.tx?.hash) ?? e?.txHash ?? e?.tx_hash ?? '').toLowerCase();
+  // The thread also has system lines (delivery, settlement); the moves are the entries with an ask
+  // number that a party made.
+  const kindOf = (e) => String(e?.move ?? e?.kind ?? e?.type ?? '');
+  const moves = (neg.thread ?? []).filter(
+    (e) => e && e.askNo !== undefined && e.askNo !== null && e.role !== 'system' && e.actor !== 'system' && !/settl|deliver|write/i.test(kindOf(e)),
   );
+  const sent = [askTx1, declineTx, askTx2, releaseTx].map((h) => h.toLowerCase());
+  console.log(`  /api/jobs/${jobId.slice(0, 10)}..: negotiation status ${neg.status}, asks ${neg.asks}, thread ${moves.length} moves; credit change ${JSON.stringify(detail.creditChange)}`);
+  check(neg.status === 'Settled' && Number(neg.asks) === 2, `/api/jobs/<id> negotiation is Settled after 2 asks (got ${neg.status}, ${neg.asks})`);
+  check(
+    moves.length === sent.length && moves.every((e, i) => txOf(e) === sent[i]),
+    '/api/jobs/<id> thread shows every move in order: ask #1, the decline with its suggestion, ask #2, the release',
+  );
+  check(
+    detail.creditChange?.beforeBps === Number(creditBefore.rateBps) && detail.creditChange?.afterBps === Number(creditAfter.rateBps),
+    `/api/jobs/<id> shows the credit change ${creditBefore.rateBps} -> ${creditAfter.rateBps} bps`,
+  );
+
+  // Notes: the store keeps a file only when an indexed move carries its hash.
+  const publish = async (bytes) => {
+    const res = await fetch(`${API}/api/documents`, { method: 'POST', body: bytes, signal: AbortSignal.timeout(30_000) });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+  let pub = await publish(notes.decline.bytes);
+  const back = await fetch(`${API}/api/documents/${notes.decline.hash}`, { signal: AbortSignal.timeout(30_000) });
+  const backBytes = Buffer.from(await back.arrayBuffer());
+  check(pub.status === 200 && back.status === 200 && backBytes.equals(notes.decline.bytes), "POST /api/documents keeps the decline's note, whose hash is on chain, and serves it back byte for byte");
+  pub = await publish(Buffer.from(JSON.stringify({ floatlineNote: 1, jobId, move: 'ask', askNo: 3, amountUSDT: '9.99', text: 'never on chain' })));
+  check(pub.status >= 400 && pub.status < 500, `POST /api/documents refuses a note no move carries (status ${pub.status})`);
+
   await stop(api);
   check(api.exitCode !== null || api.signalCode !== null, 'the API is stopped');
 }

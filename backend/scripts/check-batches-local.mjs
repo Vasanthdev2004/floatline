@@ -1,13 +1,14 @@
-// Proves safe-batches.mjs and check-deployment.mjs on a local chain. It deploys the contracts
-// with mock USDT and a mock Agent ID registry, gives a contract account the Safe's role, writes
-// the two batches, sends every transaction in them as that Safe, and runs check-deployment at
-// each stage. It also feeds the batch writer inputs it must refuse, tampers with a written file,
-// and breaks a cap on purpose, and expects each of those to fail.
+// Proves safe-batches.mjs and check-deployment.mjs on a local chain. It deploys JobVault with mock
+// USDT and a mock Agent ID registry, gives a contract account the Safe's role, writes the two
+// Safe transaction files, sends each transaction in them as that Safe, and runs check-deployment
+// at each stage. It also feeds the file writer inputs it must refuse, tampers with written files,
+// and breaks the deployment on purpose, and expects each of those to fail.
 //
-//   npm run check:batches        # needs `forge build` in ../contracts, and anvil
+//   npm run check:batches        # needs `forge build --skip test` in ../contracts, and anvil
 //
 // Nothing here touches a real network. The chain runs on port 8575 (CHECK_ANVIL_PORT) and is
-// stopped when the script exits, however it exits.
+// stopped when the script exits, however it exits. The scripts under test never see the
+// caller's BSC_RPC_URL.
 
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, existsSync, rmSync } from 'node:fs';
@@ -17,17 +18,14 @@ import { fileURLToPath } from 'node:url';
 import { createPublicClient, createWalletClient, http, parseUnits, getAddress, toHex, toFunctionSelector, encodeFunctionData, parseAbi, maxUint256 } from 'viem';
 import {
   VAULT_SETUP_ABI,
-  POOL_SETUP_ABI,
-  USDT_SETUP_ABI,
   VAULT_READ_ABI,
-  POOL_READ_ABI,
   USDT_READ_ABI,
   REGISTRY_ABI,
-  MAX_TOTAL_EXPOSURE,
-  MAX_ADVANCE,
+  MAX_JOB_PAYMENT,
   txBuilderChecksum,
   rawTxBuilderChecksum,
   decodeStep,
+  planProblems,
 } from './setup-plan.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -40,8 +38,13 @@ const CHAIN = { id: 31337, name: 'anvil', nativeCurrency: { name: 'ETH', symbol:
 const SAFE = getAddress('0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe');
 // A second contract account that is not the admin, to pass as a wrong --safe.
 const NOT_THE_SAFE = getAddress('0xbadbadbadbadbadbadbadbadbadbadbadbadbad0');
-const SEED = '60';
+const FILE_1 = '1-setMaxJobPayment.json';
+const FILE_2 = '2-setPaused-false.json';
 const u = (s) => parseUnits(s, 18);
+
+// Calls the Safe must never be asked to sign, and the admin calls used to break things on purpose.
+const ERC20_WRITE = parseAbi(['function approve(address spender, uint256 amount) returns (bool)']);
+const VAULT_ADMIN = parseAbi(['function transferAdmin(address newAdmin)']);
 
 const pub = createPublicClient({ chain: CHAIN, transport: http(RPC), pollingInterval: 50 });
 const wallet = createWalletClient({ chain: CHAIN, transport: http(RPC) });
@@ -63,7 +66,7 @@ function findAnvil() {
 }
 function artifact(name) {
   const path = join(OUT, `${name}.sol`, `${name}.json`);
-  if (!existsSync(path)) throw new Error(`missing ${path}; run "forge build" in contracts/ first`);
+  if (!existsSync(path)) throw new Error(`missing ${path}; run "forge build --skip test" in contracts/ first`);
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 async function deploy(name, args, from) {
@@ -89,16 +92,17 @@ function run(script, args) {
 }
 const failRow = (out, name) => out.split('\n').some((l) => l.includes(name) && /\bFAIL\s*$/.test(l));
 
-/// Sends one transaction from a batch file exactly as written, from the impersonated Safe.
+/// Sends one transaction exactly as written, from the impersonated Safe.
 async function sendAsSafe(tx) {
   try {
-    const hash = await rpc('eth_sendTransaction', [{ from: SAFE, to: tx.to, data: tx.data, value: toHex(BigInt(tx.value)) }]);
+    const hash = await rpc('eth_sendTransaction', [{ from: SAFE, to: tx.to, data: tx.data, value: toHex(BigInt(tx.value ?? '0')) }]);
     return (await pub.waitForTransactionReceipt({ hash })).status === 'success';
   } catch (err) {
     console.log(`    | reverted: ${err.shortMessage ?? err.message}`);
     return false;
   }
 }
+const safeCall = (to, abi, functionName, args) => sendAsSafe({ to, value: '0', data: encodeFunctionData({ abi, functionName, args }) });
 
 /// The shape the Transaction Builder imports (src/typings/models.ts), and its import rule that
 /// every value is a string (validateTransactionsInBatch).
@@ -174,14 +178,18 @@ async function main() {
   const missing = [];
   for (const [name, abi] of [
     ['JobVault', [...VAULT_SETUP_ABI, ...VAULT_READ_ABI]],
-    ['FloatPool', [...POOL_SETUP_ABI, ...POOL_READ_ABI]],
-    ['MockUSDT', [...USDT_SETUP_ABI, ...USDT_READ_ABI]],
+    ['MockUSDT', USDT_READ_ABI],
     ['MockRegistry', REGISTRY_ABI],
   ]) {
     const ids = new Set(Object.values(artifact(name).methodIdentifiers));
     for (const fn of abi.filter((x) => x.type === 'function')) if (!ids.has(toFunctionSelector(fn).slice(2))) missing.push(`${name}.${fn.name}`);
   }
   expect(missing.length === 0, `every function the scripts encode or read is in the compiled contracts${missing.length ? `; missing: ${missing.join(', ')}` : ''}`);
+  const fp = artifact('JobVault').methodIdentifiers;
+  expect(
+    !Object.keys(fp).some((sig) => /^(floatPool|wireFloatPool|setCaps|deposit|grantAdvanceEligibleCustomer)\(/.test(sig)),
+    'the compiled JobVault has no wiring, cap, deposit or customer-list function to call',
+  );
 
   if (await portInUse()) throw new Error(`something already answers on ${RPC}; set CHECK_ANVIL_PORT to a free port`);
   const anvil = spawn(findAnvil(), ['--port', String(PORT), '--silent'], { stdio: 'ignore' });
@@ -204,128 +212,153 @@ async function main() {
   const tmp = mkdtempSync(join(tmpdir(), 'floatline-batches-'));
   process.on('exit', () => {
     if (failures === 0) rmSync(tmp, { recursive: true, force: true });
-    else console.log(`\nBatch files kept in ${tmp}`);
+    else console.log(`\nSafe transaction files kept in ${tmp}`);
   });
 
-  // ── A fresh deployment, the way Deploy.s.sol leaves it: paused, the Safe as admin ──
+  // ── A fresh deployment, the way Deploy.s.sol leaves it: paused, no job cap, the Safe as admin ──
   const [deployer, custA, custB, stranger] = (await wallet.getAddresses()).map((a) => getAddress(a));
   const usdt = await deploy('MockUSDT', [], deployer);
   const registry = await deploy('MockRegistry', [], deployer);
   const vault = await deploy('JobVault', [usdt, registry, SAFE], deployer);
-  const pool = await deploy('FloatPool', [usdt, registry, SAFE], deployer);
-  const write = async (address, abi, functionName, args) =>
-    pub.waitForTransactionReceipt({ hash: await wallet.writeContract({ address, abi, functionName, args, account: deployer }) });
+  // A second vault to break on purpose, and a contract that is not a JobVault at all.
+  const other = await deploy('JobVault', [usdt, registry, SAFE], deployer);
+  const notVault = await deploy('MockUSDT', [], deployer);
+  const write = async (address, abi, functionName, args, account = deployer) =>
+    pub.waitForTransactionReceipt({ hash: await wallet.writeContract({ address, abi, functionName, args, account }) });
   const mocks = parseAbi(['function setHandle(address account, string handle)', 'function mint(address to, uint256 amount)']);
   await write(registry, mocks, 'setHandle', [custA, 'harborlane']);
-  await write(registry, mocks, 'setHandle', [custB, 'maplequay']); // the stranger has no Agent ID
-  await write(usdt, mocks, 'mint', [SAFE, u(SEED)]);
+  await write(registry, mocks, 'setHandle', [custB, 'maplequay']);
   // The Safe is a contract on mainnet; any code makes the "has code" checks see one here.
   await rpc('anvil_setCode', [SAFE, '0x00']);
   await rpc('anvil_setCode', [NOT_THE_SAFE, '0x00']);
   await rpc('anvil_setBalance', [SAFE, toHex(u('100'))]);
   await rpc('anvil_impersonateAccount', [SAFE]);
 
-  console.log(`\nLocal chain ${RPC}: JobVault ${vault}, FloatPool ${pool}, USDT ${usdt}, registry ${registry}, Safe ${SAFE}\n`);
+  console.log(`\nLocal chain ${RPC}: JobVault ${vault}, USDT ${usdt}, registry ${registry}, Safe ${SAFE}\n`);
 
   const local = ['--chain-id', '31337', '--usdt', usdt, '--registry', registry];
-  const ids = ['--safe', SAFE, '--vault', vault, '--pool', pool];
-  const customers = [custA, custB].join(',');
-  const check = (stage, extra = []) =>
-    run('check-deployment.mjs', [...ids, ...local, '--customers', customers, '--seed', SEED, '--stage', stage, '--rpc-env', RPC_ENV, ...extra]);
+  const ids = ['--safe', SAFE, '--vault', vault];
+  const check = (stage, { vault: v = vault } = {}) => run('check-deployment.mjs', ['--safe', SAFE, '--vault', v, ...local, '--stage', stage, '--rpc-env', RPC_ENV]);
   const batches = (extra) => run('safe-batches.mjs', [...local, '--rpc-env', RPC_ENV, ...extra]);
-  const dir = join(tmp, 'batches');
+  const dir = join(tmp, 'safe-batches');
 
   let r = check('deployed');
   expect(r.code === 0, 'check-deployment --stage deployed passes on the fresh deployment');
-  r = check('wired');
-  expect(r.code === 1 && failRow(r.out, 'JobVault.floatPool()'), 'check-deployment --stage wired fails before batch A');
+  r = check('capped');
+  expect(r.code === 1 && failRow(r.out, 'JobVault.maxJobPayment()'), 'check-deployment --stage capped fails before transaction 1');
 
   // ── What safe-batches must refuse ──
   // A string must appear in the output; a row name must be a FAIL row of the on-chain table.
-  const refused = (what, extra, { text, row }) => {
+  const refused = (what, args, { text, row }) => {
     const neg = join(tmp, `refused-${total}`);
-    const res = batches([...extra, '--out', neg]);
-    expect(res.code === 1 && (text ? res.out.includes(text) : failRow(res.out, row)) && !existsSync(join(neg, 'batch-a.json')), `safe-batches refuses ${what}, and writes nothing`);
+    const res = run('safe-batches.mjs', [...args, '--out', neg]);
+    expect(res.code === 1 && (text ? res.out.includes(text) : failRow(res.out, row)) && !existsSync(join(neg, FILE_1)), `safe-batches refuses ${what}, and writes nothing`);
   };
-  refused('a seed above the pool hard ceiling', [...ids, '--customers', customers, '--seed', '101'], { text: "above the pool's hard ceiling" });
-  refused('a customer with no Agent ID', [...ids, '--customers', `${custA},${stranger}`, '--seed', SEED], { row: `${stranger} holds an Agent ID` });
-  refused('a Safe that is not the admin', ['--safe', NOT_THE_SAFE, '--vault', vault, '--pool', pool, '--customers', customers, '--seed', SEED], { row: 'JobVault.admin()' });
-  refused('a seed in wei instead of USDT', [...ids, '--customers', customers, '--seed', '6e19'], { text: 'plain USDT amount' });
+  const onLocal = (extra) => [...local, '--rpc-env', RPC_ENV, ...extra];
+  refused('a Safe that is not the admin', onLocal(['--safe', NOT_THE_SAFE, '--vault', vault]), { row: 'JobVault.admin()' });
+  refused('an address that is not a JobVault', onLocal(['--safe', SAFE, '--vault', notVault]), { row: 'JobVault.asset()' });
+  refused('the old --pool flag of the two-contract setup', onLocal([...ids, '--pool', other]), { text: 'FloatPool is gone' });
+  refused('the old --seed flag', onLocal([...ids, '--seed', '60']), { text: 'nothing is seeded' });
+  refused('another token for chain 56', ['--usdt', usdt, ...ids], { text: 'cannot be changed on BSC' });
+  refused('chain 56 with no RPC to check against', [...ids], { text: 'nothing could be checked on chain 56' });
   {
-    const res = run('safe-batches.mjs', ['--usdt', usdt, ...ids, '--customers', customers, '--seed', SEED, '--out', join(tmp, 'refused-mainnet')]);
-    expect(res.code === 1 && res.out.includes('cannot be changed on BSC'), 'safe-batches refuses another token for chain 56');
+    const drafts = join(tmp, 'drafts');
+    const res = run('safe-batches.mjs', [...ids, '--offline', '--out', drafts]);
+    expect(res.code === 0 && res.out.includes('drafts') && existsSync(join(drafts, FILE_1)), 'with --offline it writes chain 56 drafts and says they are drafts');
   }
+  // Break the second vault one way at a time: any preflight mismatch is a FAIL.
+  expect(await safeCall(other, VAULT_SETUP_ABI, 'setMaxJobPayment', [u('7')]), 'the Safe sets a 7 USDT job cap on a second vault');
+  refused('a vault whose job cap is already something other than 5 USDT', onLocal(['--safe', SAFE, '--vault', other]), { row: 'JobVault.maxJobPayment()' });
+  expect(await safeCall(other, VAULT_SETUP_ABI, 'setMaxJobPayment', [MAX_JOB_PAYMENT]), 'and puts it back to 5 USDT');
+  expect(await safeCall(other, VAULT_ADMIN, 'transferAdmin', [stranger]), 'the Safe starts an admin handoff on the second vault');
+  refused('a vault with an admin handoff under way', onLocal(['--safe', SAFE, '--vault', other]), { row: 'JobVault.pendingAdmin()' });
+  expect(await safeCall(usdt, ERC20_WRITE, 'approve', [vault, 1n]), 'the Safe approves the vault for 1 unit of USDT, by mistake');
+  refused('a Safe with a stray allowance to the vault', onLocal(ids), { row: 'USDT.allowance(the Safe, JobVault)' });
+  expect(await safeCall(usdt, ERC20_WRITE, 'approve', [vault, 0n]), 'and sets it back to 0');
 
-  // ── Write the batches and check the files ──
-  r = batches([...ids, '--customers', customers, '--seed', SEED, '--out', dir]);
-  expect(r.code === 0, 'safe-batches writes both batches after the on-chain checks pass');
-  const fileA = JSON.parse(readFileSync(join(dir, 'batch-a.json'), 'utf8'));
-  const fileB = JSON.parse(readFileSync(join(dir, 'batch-b.json'), 'utf8'));
-  for (const [name, file] of [['batch-a.json', fileA], ['batch-b.json', fileB]]) {
+  // ── Write the files and check them ──
+  r = batches([...ids, '--out', dir]);
+  expect(r.code === 0, 'safe-batches writes both files after the on-chain checks pass');
+  const file1 = JSON.parse(readFileSync(join(dir, FILE_1), 'utf8'));
+  const file2 = JSON.parse(readFileSync(join(dir, FILE_2), 'utf8'));
+  for (const [name, file] of [[FILE_1, file1], [FILE_2, file2]]) {
     const problems = formatProblems(file, 31337);
     expect(problems.length === 0, `${name} is in the Transaction Builder format, with a checksum the app accepts${problems.length ? `; ${problems.join(', ')}` : ''}`);
   }
-  const ctx = { vault, pool, usdt };
-  const callsA = fileA.transactions.map((tx) => decodeStep(tx, ctx));
-  const callsB = fileB.transactions.map((tx) => decodeStep(tx, ctx));
-  expect(
-    callsA.map((s) => s?.functionName).join(',') === 'wireFloatPool,wireJobVault,setCaps,setMaxJobPayment,grantAdvanceEligibleCustomer,grantAdvanceEligibleCustomer',
-    'batch A holds the runbook calls in order, one grant per customer',
-  );
-  expect(callsB.map((s) => s?.functionName).join(',') === 'setPaused,approve,deposit,setPaused', 'batch B holds the runbook calls in order');
-  expect(callsB[1].args[0] === pool && callsB[1].args[1] === u(SEED), `batch B approves the pool for exactly ${SEED} USDT (${u(SEED)} units)`);
+  const ctx = { vault };
+  const calls1 = file1.transactions.map((tx) => decodeStep(tx, ctx));
+  const calls2 = file2.transactions.map((tx) => decodeStep(tx, ctx));
+  expect(calls1.length === 1 && calls1[0]?.functionName === 'setMaxJobPayment' && calls1[0].args[0] === MAX_JOB_PAYMENT, `${FILE_1} holds exactly JobVault.setMaxJobPayment(${MAX_JOB_PAYMENT})`);
+  expect(calls2.length === 1 && calls2[0]?.functionName === 'setPaused' && calls2[0].args[0] === false, `${FILE_2} holds exactly JobVault.setPaused(false)`);
+  expect(planProblems([...file1.transactions, ...file2.transactions], ctx).length === 0, 'neither file approves anything, calls anything but the vault, or sends value');
 
-  r = batches([...ids, '--customers', customers, '--seed', SEED, '--out', dir, '--verify']);
+  r = batches([...ids, '--out', dir, '--verify']);
   expect(r.code === 0, 'safe-batches --verify accepts the files it wrote');
-  for (const [what, amount, needle] of [
-    ['an unlimited approve', maxUint256, 'unlimited'],
-    ['an approve one unit above the seed', u(SEED) + 1n, 'not exactly the seed'],
-  ]) {
+  const tamper = (what, needle, edit) => {
     const bad = join(tmp, `tampered-${total}`);
     mkdirSync(bad);
-    writeFileSync(join(bad, 'batch-a.json'), JSON.stringify(fileA));
-    const tampered = structuredClone(fileB);
-    tampered.transactions[1].data = encodeFunctionData({ abi: USDT_SETUP_ABI, functionName: 'approve', args: [pool, amount] });
-    tampered.meta.checksum = txBuilderChecksum(tampered); // so the approve is the only thing wrong
-    writeFileSync(join(bad, 'batch-b.json'), JSON.stringify(tampered));
-    r = batches([...ids, '--customers', customers, '--seed', SEED, '--out', bad, '--verify']);
-    expect(r.code === 1 && r.out.includes(needle), `safe-batches --verify refuses a file with ${what}`);
-  }
+    const files = { [FILE_1]: structuredClone(file1), [FILE_2]: structuredClone(file2) };
+    edit(files);
+    for (const [name, f] of Object.entries(files)) writeFileSync(join(bad, name), JSON.stringify(f));
+    const res = batches([...ids, '--out', bad, '--verify']);
+    expect(res.code === 1 && res.out.includes(needle), `safe-batches --verify refuses ${what}`);
+  };
+  const withChecksum = (f) => ((f.meta.checksum = txBuilderChecksum(f)), f);
+  tamper('a job cap of 20 USDT instead of 5', 'expected JobVault.setMaxJobPayment', (f) => {
+    f[FILE_1].transactions[0].data = encodeFunctionData({ abi: VAULT_SETUP_ABI, functionName: 'setMaxJobPayment', args: [u('20')] });
+    withChecksum(f[FILE_1]);
+  });
+  tamper('an unlimited USDT approve added to the file', 'unlimited approve', (f) => {
+    f[FILE_2].transactions.push({ to: usdt, value: '0', data: encodeFunctionData({ abi: ERC20_WRITE, functionName: 'approve', args: [vault, maxUint256] }), contractMethod: null, contractInputsValues: null });
+    withChecksum(f[FILE_2]);
+  });
+  tamper('the two transactions in the wrong order', 'expected JobVault.setMaxJobPayment', (f) => {
+    [f[FILE_1].transactions, f[FILE_2].transactions] = [f[FILE_2].transactions, f[FILE_1].transactions];
+    withChecksum(f[FILE_1]);
+    withChecksum(f[FILE_2]);
+  });
+  tamper('setPaused(true) where the file should open the vault', 'expected JobVault.setPaused', (f) => {
+    f[FILE_2].transactions[0].data = encodeFunctionData({ abi: VAULT_SETUP_ABI, functionName: 'setPaused', args: [true] });
+    withChecksum(f[FILE_2]);
+  });
+  tamper('a file edited without its checksum', 'checksum does not match', (f) => {
+    f[FILE_1].meta.description += ' (edited)';
+  });
 
-  // ── Run batch A as the Safe ──
+  // ── Send the transactions as the Safe ──
   console.log('');
-  let sent = true;
-  for (const tx of fileA.transactions) sent = (await sendAsSafe(tx)) && sent;
-  expect(sent, `the Safe sends all ${fileA.transactions.length} batch A transactions from the file`);
-  r = check('wired');
-  expect(r.code === 0, 'check-deployment --stage wired passes after batch A');
-
-  // ── Run batch B as the Safe, stopping before its last call to see the seeded stage ──
-  sent = true;
-  for (const tx of fileB.transactions.slice(0, 3)) sent = (await sendAsSafe(tx)) && sent;
-  expect(sent, 'the Safe sends batch B up to the deposit');
-  r = check('seeded');
-  expect(r.code === 0, 'check-deployment --stage seeded passes: pool open and seeded, vault paused');
+  expect(!(await sendAsSafe(file2.transactions[0])), 'the vault refuses to open before the job cap is set (transaction 2 sent first reverts)');
+  expect(await sendAsSafe(file1.transactions[0]), `the Safe sends transaction 1 from ${FILE_1}`);
+  r = check('capped');
+  expect(r.code === 0, 'check-deployment --stage capped passes after transaction 1');
   r = check('live');
   expect(r.code === 1 && failRow(r.out, 'JobVault.paused()'), 'check-deployment --stage live fails while the vault is still paused');
-  expect(await sendAsSafe(fileB.transactions[3]), 'the Safe sends the last batch B transaction');
+  r = batches([...ids, '--out', join(tmp, 'again')]);
+  expect(r.code === 0 && r.out.includes('transaction 1 has run'), 'safe-batches run again says transaction 1 has run');
+  expect(await sendAsSafe(file2.transactions[0]), `the Safe sends transaction 2 from ${FILE_2}`);
   r = check('live');
-  expect(r.code === 0, 'check-deployment --stage live passes after batch B');
+  expect(r.code === 0, 'check-deployment --stage live passes after transaction 2');
 
-  // ── A wrong cap, on purpose ──
-  const setCaps = (exposure, advance) => ({ to: pool, value: '0', data: encodeFunctionData({ abi: POOL_SETUP_ABI, functionName: 'setCaps', args: [exposure, advance] }) });
-  expect(await sendAsSafe(setCaps(MAX_TOTAL_EXPOSURE, u('1'))), 'the Safe lowers maxAdvance to 1 USDT (applies at once)');
+  // ── With a job in escrow ──
+  const price = u('3');
+  await write(usdt, mocks, 'mint', [custA, price]);
+  await write(usdt, ERC20_WRITE, 'approve', [vault, price], custA);
+  const deadline = (await pub.getBlock()).timestamp + 86400n;
+  const post = parseAbi(['function postJob(bytes32 jobSalt, uint256 customerPayment, uint256 maxOperatingBudget, bytes32 termsHash, uint64 deadline) returns (bytes32)']);
+  const posted = await write(vault, post, 'postJob', [toHex(1n, { size: 32 }), price, price, toHex(2n, { size: 32 }), deadline], custA);
+  expect(posted.status === 'success', 'a holder posts a 3 USDT job with an exact approval');
   r = check('live');
-  expect(r.code === 1 && failRow(r.out, 'FloatPool.maxAdvance()'), 'check-deployment fails on the wrong maxAdvance');
-  expect(await sendAsSafe(setCaps(MAX_TOTAL_EXPOSURE, MAX_ADVANCE)), 'the Safe sets it back to 2 USDT (a raise, so it queues for 2 days)');
+  expect(r.code === 0 && r.out.includes('3 USDT held, 3 USDT escrowed'), 'check-deployment --stage live passes with the job in escrow');
+
+  // ── Wrong on purpose ──
+  expect(await safeCall(vault, VAULT_SETUP_ABI, 'setMaxJobPayment', [u('6')]), 'the Safe sets the job cap to 6 USDT');
   r = check('live');
-  expect(r.code === 1 && failRow(r.out, 'FloatPool queued cap raise') && failRow(r.out, 'FloatPool.maxAdvance()'), 'check-deployment fails on the queued raise and the cap still at 1 USDT');
-  r = check('live', ['--expect-cap-raise']);
-  expect(r.code === 1 && !failRow(r.out, 'FloatPool queued cap raise'), 'with --expect-cap-raise the queued raise passes, the cap still fails');
-  await rpc('evm_increaseTime', [2 * 86400 + 1]);
-  await rpc('evm_mine');
-  const execute = encodeFunctionData({ abi: parseAbi(['function executeCapsRaise()']), functionName: 'executeCapsRaise' });
-  expect(await sendAsSafe({ to: pool, value: '0', data: execute }), 'the Safe executes the raise after the delay');
+  expect(r.code === 1 && failRow(r.out, 'JobVault.maxJobPayment()'), 'check-deployment fails on the wrong job cap');
+  expect(await safeCall(vault, VAULT_SETUP_ABI, 'setMaxJobPayment', [MAX_JOB_PAYMENT]), 'the Safe sets it back to 5 USDT');
+  expect(await safeCall(vault, VAULT_SETUP_ABI, 'setPaused', [true]), 'the Safe pauses the vault');
+  r = check('live');
+  expect(r.code === 1 && failRow(r.out, 'JobVault.paused()'), 'check-deployment --stage live fails while paused');
+  expect(await safeCall(vault, VAULT_SETUP_ABI, 'setPaused', [false]), 'the Safe opens it again');
   r = check('live');
   expect(r.code === 0, 'check-deployment --stage live passes again');
 

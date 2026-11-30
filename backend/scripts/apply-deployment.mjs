@@ -1,19 +1,22 @@
 // Records a finished deployment: reads the broadcast file forge wrote for script/Deploy.s.sol and
-// puts the two contract addresses where the rest of the project reads them.
+// puts the JobVault address where the rest of the project reads it. There is one contract.
 //
 //   npm run apply:deployment -- --broadcast ../contracts/broadcast/Deploy.s.sol/56/run-latest.json \
 //     [--merchant 0x...] [--api-url https://...] [--website https://...]
 //
 // It writes exactly two files and nothing else:
 //
-//   skills/floatline/config.json   jobVault, floatPool and deploymentBlock (the lower of the two
-//                                  deployment blocks), plus merchant.address, apiUrl and
-//                                  merchant.baseUrl, and website when those flags are given. Only
-//                                  those values change: every other field, the key order, the
-//                                  indentation and the line endings stay exactly as they were.
-//   deployments/bsc-mainnet.json   the deployment manifest that gets committed: addresses, deploy
-//                                  transactions and blocks, deployer, Safe, token, registry,
+//   skills/floatline/config.json   jobVault and deploymentBlock (the block JobVault was deployed
+//                                  in), plus merchant.address, apiUrl and merchant.baseUrl, and
+//                                  website when those flags are given. Only those values change:
+//                                  every other field, the key order, the indentation and the line
+//                                  endings stay exactly as they were.
+//   deployments/bsc-mainnet.json   the deployment manifest that gets committed: address, deploy
+//                                  transaction and block, deployer, Safe, token, registry,
 //                                  compiler settings, constructor arguments, git commit, links.
+//
+// A broadcast that creates anything besides one JobVault (a FloatPool from the retired
+// two-contract design, say) is refused.
 //
 // Options:
 //   --broadcast <file>   forge's run-latest.json from the run with --broadcast (required)
@@ -28,9 +31,9 @@
 //   --dry-run            check everything and print the changes, write nothing
 //
 // Environment:
-//   BSC_RPC_URL          optional but recommended on deploy day. When set, every deploy
-//                        transaction is looked up on that chain, and the Safe is read from admin()
-//                        on both contracts instead of being taken from the constructor arguments.
+//   BSC_RPC_URL          optional but recommended on deploy day. When set, the deploy
+//                        transaction is looked up on that chain, and the Safe is read from the
+//                        vault's admin() instead of being taken from the constructor arguments.
 //
 // It never signs or sends a transaction and holds no key.
 
@@ -45,7 +48,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(here, '..', '..');
 const MAINNET = 56;
 const ZERO = '0x0000000000000000000000000000000000000000';
-const NAMES = ['JobVault', 'FloatPool'];
+// The contracts Deploy.s.sol creates: one JobVault, nothing else.
+const NAMES = ['JobVault'];
 
 const VIEWS = [
   { type: 'function', name: 'admin', stateMutability: 'view', inputs: [], outputs: [{ type: 'address' }] },
@@ -118,7 +122,7 @@ function checkWallet(flag, value) {
 
 const toNumber = (hexOrNumber) => Number(BigInt(hexOrNumber));
 
-/// The two CREATE transactions and their receipts, checked against each other.
+/// The JobVault CREATE transaction and its receipt, checked against each other.
 function readBroadcast(path, allowChain) {
   if (/[\\/]dry-run[\\/]/.test(path)) refuse('That is a dry-run file. Use the run-latest.json written by the run with --broadcast.');
   if (!existsSync(path)) refuse(`No broadcast file at ${path}`);
@@ -138,6 +142,15 @@ function readBroadcast(path, allowChain) {
   }
   const receipts = Array.isArray(file.receipts) ? file.receipts : [];
   if (!receipts.length) refuse('The broadcast has no receipts, so nothing was sent. Was --broadcast left off?');
+
+  // Anything else created in the same run is not part of this deployment, so the file is not
+  // the output of the current Deploy.s.sol.
+  const others = (file.transactions || []).filter((t) => /^CREATE2?$/.test(t.transactionType) && !NAMES.includes(t.contractName));
+  if (others.length) {
+    const what = others.map((t) => t.contractName ?? t.contractAddress).join(', ');
+    const old = others.some((t) => t.contractName === 'FloatPool') ? ' FloatPool belongs to the retired two-contract design; deploy with the current script/Deploy.s.sol.' : '';
+    refuse(`The broadcast also creates ${what}. Deploy.s.sol creates one JobVault and nothing else.${old}`);
+  }
 
   const deployed = {};
   for (const name of NAMES) {
@@ -163,16 +176,11 @@ function readBroadcast(path, allowChain) {
     };
   }
 
-  const [vault, pool] = NAMES.map((n) => deployed[n]);
-  for (const key of ['asset', 'registry', 'safe']) {
-    if (vault.args[key] !== pool.args[key]) refuse(`JobVault and FloatPool were deployed with different ${key} arguments (${vault.args[key]} and ${pool.args[key]}).`);
-  }
-  if (vault.deployer !== pool.deployer) refuse(`JobVault and FloatPool were sent from different deployers (${vault.deployer} and ${pool.deployer}).`);
   return { chainId, deployed, commit: typeof file.commit === 'string' ? file.commit : null, timestamp: file.timestamp ?? null };
 }
 
 /// When BSC_RPC_URL is set: the deployment must really be on that chain, and the Safe is read
-/// from both contracts. A fork rehearsal's file is refused against the real chain here.
+/// from the vault. A fork rehearsal's file is refused against the real chain here.
 async function checkOnChain(rpcUrl, run, explicitPaths) {
   let host = 'unknown';
   try {
@@ -206,22 +214,12 @@ async function checkOnChain(rpcUrl, run, explicitPaths) {
   }
 
   const read = (name, functionName) => client.readContract({ address: run.deployed[name].address, abi: VIEWS, functionName });
-  const [vaultAdmin, poolAdmin, vaultAsset, poolAsset, vaultRegistry, poolRegistry] = await Promise.all([
-    read('JobVault', 'admin'),
-    read('FloatPool', 'admin'),
-    read('JobVault', 'asset'),
-    read('FloatPool', 'asset'),
-    read('JobVault', 'registry'),
-    read('FloatPool', 'registry'),
-  ]);
-  if (vaultAdmin !== poolAdmin) refuse(`JobVault's admin is ${vaultAdmin} but FloatPool's is ${poolAdmin}. Both must be the same Safe.`);
+  const [vaultAdmin, vaultAsset, vaultRegistry] = await Promise.all([read('JobVault', 'admin'), read('JobVault', 'asset'), read('JobVault', 'registry')]);
   const { args } = run.deployed.JobVault;
-  if (vaultAdmin !== args.safe) warn(`admin() is ${vaultAdmin}, not the ${args.safe} the contracts were deployed with. An admin transfer has completed since.`);
+  if (vaultAdmin !== args.safe) warn(`admin() is ${vaultAdmin}, not the ${args.safe} the vault was deployed with. An admin transfer has completed since.`);
   for (const [label, got, want] of [
     ['JobVault asset()', vaultAsset, args.asset],
-    ['FloatPool asset()', poolAsset, args.asset],
     ['JobVault registry()', vaultRegistry, args.registry],
-    ['FloatPool registry()', poolRegistry, args.registry],
   ]) {
     if (got !== want) refuse(`${label} is ${got}, not ${want}.`);
   }
@@ -229,12 +227,11 @@ async function checkOnChain(rpcUrl, run, explicitPaths) {
   if (!safeCode || safeCode === '0x') refuse(`The admin ${vaultAdmin} has no code on ${host}. The admin must be the Safe, never a plain wallet.`);
 
   const head = await client.getBlockNumber();
-  const first = Math.min(...NAMES.map((n) => run.deployed[n].block));
-  const block = await client.getBlock({ blockNumber: BigInt(first) });
+  const block = await client.getBlock({ blockNumber: BigInt(run.deployed.JobVault.block) });
   return {
     host,
     safe: vaultAdmin,
-    safeSource: `admin() on both contracts, read at block ${head}`,
+    safeSource: `JobVault admin(), read at block ${head}`,
     deployedAt: new Date(Number(block.timestamp) * 1000).toISOString(),
   };
 }
@@ -428,7 +425,6 @@ async function main() {
   const run = readBroadcast(broadcastPath, args['allow-chain']);
   const { chainId, deployed } = run;
   const vault = deployed.JobVault;
-  const pool = deployed.FloatPool;
 
   const cfgPath = resolve(args.config ?? resolve(REPO, 'skills', 'floatline', 'config.json'));
   const outPath = resolve(args.out ?? resolve(REPO, 'deployments', chainId === MAINNET ? 'bsc-mainnet.json' : `chain-${chainId}.json`));
@@ -443,12 +439,14 @@ async function main() {
   if (!sameAddress(cfg.usdt, vault.args.asset)) refuse(`The contracts were deployed with asset ${vault.args.asset}, but config.json says USDT is ${cfg.usdt}.`);
   if (!sameAddress(cfg.registry, vault.args.registry)) refuse(`The contracts were deployed with registry ${vault.args.registry}, but config.json says ${cfg.registry}.`);
 
-  // A second deployment resets every holder's history, so replacing live addresses is never silent.
-  for (const [key, d] of [['jobVault', vault], ['floatPool', pool]]) {
-    const current = cfg[key];
-    if (current && !sameAddress(current, ZERO) && !sameAddress(current, d.address) && !args.replace) {
-      refuse(`config.json already has ${key} ${current}. Replacing a live deployment is a stop rule in docs/MAINNET.md; pass --replace only if nobody outside the team has used it.`);
-    }
+  // A second deployment resets every holder's history, so replacing a live address is never silent.
+  const current = cfg.jobVault;
+  if (current && !sameAddress(current, ZERO) && !sameAddress(current, vault.address) && !args.replace) {
+    refuse(`config.json already has jobVault ${current}. Replacing a live deployment is a stop rule in docs/MAINNET.md; pass --replace only if nobody outside the team has used it.`);
+  }
+  // Left from the two-contract design. Nothing reads it now; this script never writes it.
+  if (cfg.floatPool !== undefined && !sameAddress(String(cfg.floatPool), ZERO)) {
+    warn(`config.json still has floatPool ${cfg.floatPool} from the retired two-contract design. Nothing reads it; remove it by hand.`);
   }
   if (existsSync(outPath)) {
     const previous = JSON.parse(readFileSync(outPath, 'utf8'));
@@ -460,8 +458,7 @@ async function main() {
 
   const changes = {
     jobVault: vault.address,
-    floatPool: pool.address,
-    deploymentBlock: Math.min(vault.block, pool.block),
+    deploymentBlock: vault.block,
   };
   if (args.merchant) changes['merchant.address'] = checkWallet('--merchant', args.merchant);
   if (args['api-url']) {
@@ -474,7 +471,7 @@ async function main() {
   let onChain = null;
   const rpcUrl = process.env.BSC_RPC_URL;
   if (rpcUrl) onChain = await checkOnChain(rpcUrl, run, Boolean(args.config && args.out));
-  else warn('BSC_RPC_URL is not set: the deploy transactions were not looked up on chain, and the Safe is taken from the constructor arguments.');
+  else warn('BSC_RPC_URL is not set: the deploy transaction was not looked up on chain, and the Safe is taken from the constructor argument.');
 
   const { compiler, contracts } = compilerInfo(run);
   const git = gitInfo(run.commit);
@@ -496,7 +493,7 @@ async function main() {
   const manifest = {
     network: chainId === MAINNET ? 'BSC mainnet' : `chain ${chainId} (rehearsal)`,
     chainId,
-    contracts: { JobVault: contractEntry('JobVault'), FloatPool: contractEntry('FloatPool') },
+    contracts: { JobVault: contractEntry('JobVault') },
     deploymentBlock: changes.deploymentBlock,
     deployedAt: onChain?.deployedAt ?? (run.timestamp ? new Date(Number(run.timestamp)).toISOString() : null),
     deployer: vault.deployer,
@@ -508,9 +505,7 @@ async function main() {
     git,
     bscscan: {
       JobVault: link('address', vault.address, '#code'),
-      FloatPool: link('address', pool.address, '#code'),
       JobVaultDeployTx: link('tx', vault.deployTx),
-      FloatPoolDeployTx: link('tx', pool.deployTx),
       deployer: link('address', vault.deployer),
       safe: link('address', safe),
     },
@@ -522,11 +517,10 @@ async function main() {
 
   console.log(`Broadcast ${rel(broadcastPath)}: chain ${chainId}`);
   console.log(`  JobVault   ${vault.address}  block ${vault.block}  tx ${vault.deployTx}`);
-  console.log(`  FloatPool  ${pool.address}  block ${pool.block}  tx ${pool.deployTx}`);
   console.log(`  deployer   ${vault.deployer}`);
   console.log(`  Safe       ${safe}  from ${manifest.safeSource}`);
   console.log(`  compiler   solc ${compiler.solc}, optimizer ${compiler.optimizer ? `${compiler.optimizerRuns} runs` : 'off'}, evm ${compiler.evmVersion}`);
-  if (onChain) console.log(`  checked on ${onChain.host}: both deploy transactions, both admins, asset and registry`);
+  if (onChain) console.log(`  checked on ${onChain.host}: the deploy transaction, admin, asset and registry`);
   console.log(`\n${rel(cfgPath)}:`);
   for (const [path, next] of Object.entries(changes)) {
     const before = path.split('.').reduce((o, k) => o?.[k], cfg);
@@ -541,8 +535,8 @@ async function main() {
   }
   writeAtomic(outPath, manifestText);
   writeAtomic(cfgPath, nextCfg);
-  console.log('\nWritten. Next, generate the Safe batches:');
-  console.log(`  npm run safe:batches -- --safe ${safe} --vault ${vault.address} --pool ${pool.address} --customers <0x..,0x..> --seed <USDT>`);
+  console.log('\nWritten. Next, write the two Safe transactions (setMaxJobPayment, then setPaused(false)):');
+  console.log(`  npm run safe:batches -- --safe ${safe} --vault ${vault.address}`);
 }
 
 main().catch((err) => {
