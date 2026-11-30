@@ -11,10 +11,13 @@ import { rowAdvanceStatus, ZERO_ADDRESS } from './indexer.mjs';
 const STATUSES = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled', 'Posted'];
 const ADVANCE_STATUSES = ['None', 'Asked', 'Declined', 'Released', 'Settled', 'WrittenOff', 'Lapsed', 'NoRelease'];
 const LIVE = new Set(['Posted', 'Funded', 'InProgress', 'Delivered']); // escrow still held
-const ASKING = new Set(['Funded', 'InProgress']);
+const ASKING = new Set(['Funded', 'InProgress']); // the asking window; also, not yet delivered
 const HOLDER_TTL_S = 600;
 const STARTING_RATE_BPS = 5000; // JobVault.BASE_BPS
 const MAX_ASKS = 3; // JobVault.MAX_ASKS
+const REVIEW_PERIOD_S = 3 * 86400; // JobVault.REVIEW_PERIOD
+// The JobVault events each followed, in the same call, by one USDT transfer out of JobVault.
+const PAYOUT_EVENTS = new Set(['AdvanceReleased', 'JobSettled', 'JobRefunded', 'JobCancelled']);
 
 // What the blocker codes of JobVault.releasable mean (spec 19, A5).
 const ASK_BLOCKED = {
@@ -152,6 +155,29 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     };
   }
 
+  /// JobVault's pause flag and current per-job price cap, read live and cached briefly.
+  const pauseAndCap = () => cache('pause-and-cap', () => Promise.all([readVault('paused'), readVault('maxJobPayment')]));
+
+  /// Whether claimJob on this posted job would pass the checks that do not depend on who calls:
+  /// not paused, before the deadline, and a price within the current maxJobPayment (the Safe can
+  /// lower the cap after a job is posted; claimJob then reverts JobTooLarge). If JobVault cannot
+  /// be read, the job is not shown as claimable.
+  async function claimCheck(r, now) {
+    let live = null;
+    try {
+      live = await pauseAndCap();
+    } catch {
+      // handled below
+    }
+    if (live && live[0]) return { claimable: false, because: 'JobVault is paused, so no job can be claimed.' };
+    if (now >= r.deadline) return { claimable: false, because: 'The deadline has passed.' };
+    if (!live) return { claimable: false, because: 'JobVault could not be read just now, so whether it can be claimed is unknown.' };
+    if (BigInt(r.price) > live[1]) {
+      return { claimable: false, because: `The price is above the current job cap of ${money(live[1]).usdt} USDT, so claimJob would revert.` };
+    }
+    return { claimable: true, because: null };
+  }
+
   async function jobView(r, now) {
     const unclaimed = r.operator === ZERO_ADDRESS;
     const [customer, operator] = await Promise.all([party(r.customer), unclaimed ? null : party(r.operator)]);
@@ -160,7 +186,8 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     if (r.status !== 'Posted') return view;
     // An open job's brief travels with it, so the board can show what is asked without a second read.
     const brief = documents ? documents.forJob(r).brief : null;
-    return { ...view, claimable: r.deadline > now, brief };
+    const claim = await claimCheck(r, now);
+    return { ...view, claimable: claim.claimable, claimBlockedBecause: claim.because, brief };
   }
 
   async function listJobs({ status, party: who, advance, limit = 50, offset = 0 } = {}) {
@@ -196,29 +223,48 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     return { total: rows.length, limit: lim, offset: off, jobs: await mapLimit(page, 8, (r) => jobView(r, now)), ...indexer.state() };
   }
 
-  /// The USDT transfers inside one transaction, in log order, with the job's parties named.
-  async function transfersIn(txHash, names) {
+  /// One transaction's USDT transfers and JobVault payout events, in log order. Cached by hash.
+  async function txLogs(txHash) {
     if (!receipts.has(txHash)) {
       const r = await client.getTransactionReceipt({ hash: txHash });
-      const list = parseEventLogs({
+      const transfers = parseEventLogs({
         abi: ERC20_ABI,
         logs: r.logs.filter((l) => lower(l.address) === lower(cfg.usdt)),
         eventName: 'Transfer',
         strict: false,
       }).map((e) => ({ logIndex: Number(e.logIndex), from: lower(e.args.from), to: lower(e.args.to), value: e.args.value.toString() }));
-      receipts.set(txHash, list);
+      const payouts = parseEventLogs({ abi: VAULT_ABI, logs: r.logs.filter((l) => lower(l.address) === vault), strict: false })
+        .filter((e) => PAYOUT_EVENTS.has(e.eventName))
+        .map((e) => ({ logIndex: Number(e.logIndex), name: e.eventName, jobId: lower(e.args.jobId) }))
+        .sort((x, y) => x.logIndex - y.logIndex);
+      receipts.set(txHash, { transfers, payouts });
       if (receipts.size > 2000) receipts.delete(receipts.keys().next().value);
     }
+    return receipts.get(txHash);
+  }
+
+  /// The USDT that JobVault paid for this job in one step, with the job's parties named. One
+  /// transaction can pay out for several jobs (a Safe or smart-wallet batch), so a transfer
+  /// belongs to the job only when it comes after the job's own `eventName` (AdvanceReleased,
+  /// JobSettled or JobRefunded) and before the next payout event in the transaction, leaves
+  /// JobVault, and goes to `payee` for exactly `amount`. JobVault makes that transfer last in
+  /// the same call, so each job gets its own payout and no other.
+  async function payoutIn(txHash, jobId, eventName, payee, amount, names) {
+    const { transfers, payouts } = await txLogs(txHash);
+    const own = payouts.find((p) => p.name === eventName && p.jobId === jobId);
+    if (!own) return [];
+    const next = payouts.find((p) => p.logIndex > own.logIndex);
+    const t = transfers.find(
+      (x) =>
+        x.logIndex > own.logIndex &&
+        (!next || x.logIndex < next.logIndex) &&
+        x.from === vault &&
+        x.to === lower(payee) &&
+        x.value === BigInt(amount).toString(),
+    );
+    if (!t) return [];
     const label = (a) => names[a] ?? null;
-    return receipts.get(txHash).map((t, i) => ({
-      order: i + 1,
-      logIndex: t.logIndex,
-      from: getAddress(t.from),
-      fromLabel: label(t.from),
-      to: getAddress(t.to),
-      toLabel: label(t.to),
-      amount: money(t.value),
-    }));
+    return [{ order: 1, logIndex: t.logIndex, from: getAddress(t.from), fromLabel: label(t.from), to: getAddress(t.to), toLabel: label(t.to), amount: money(t.value) }];
   }
 
   function settlementCreditChange(row, events) {
@@ -405,6 +451,49 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     };
   }
 
+  /// The ways a delivered job can still end, by JobVault's rules. The customer can accept, or
+  /// dispute within the 3-day review period. If the customer does nothing for those 3 days, the
+  /// operator can finalize for what is left in escrow. A dispute made in time holds the escrow
+  /// until the customer accepts, the operator refunds, or the Safe rules. The operator can refund
+  /// at any time. `available` is whether that call would pass its timing and dispute checks now.
+  function deliveredExits(r, now) {
+    const released = BigInt(r.advance_released);
+    const held = BigInt(r.price) - released;
+    const left = `${money(held).usdt} USDT left in escrow`;
+    const reviewEnds = Number(r.delivered_ts) + REVIEW_PERIOD_S;
+    const reviewOpen = now < reviewEnds;
+    const disputed = r.disputed === 1;
+    const writeOff = released > 0n ? `; the ${money(released).usdt} USDT released early is written off against the operator's Agent ID` : '';
+    const holdLine = `The ${left} stays in JobVault until the customer accepts, the operator refunds, or the Safe rules.`;
+    const moves = [
+      { by: 'customer', call: 'acceptDelivery', available: true, effect: `The operator receives the ${left}.` },
+      { by: 'customer', call: 'dispute', available: !disputed && reviewOpen, until: iso(reviewEnds), effect: holdLine },
+      {
+        by: 'operator',
+        call: 'finalizeDelivery',
+        available: !disputed && !reviewOpen,
+        from: iso(reviewEnds),
+        effect: `If the customer neither accepts nor disputes within the 3-day review period, the operator can finalize and receive the ${left}.`,
+      },
+      { by: 'operator', call: 'refund', available: true, effect: `The customer gets back the ${left}${writeOff}.` },
+      {
+        by: 'Safe',
+        call: 'resolveDispute',
+        available: disputed,
+        effect: `Only on a disputed delivery: the Safe settles the ${left} to the operator with no credit, or refunds it to the customer${writeOff}.`,
+      },
+    ];
+    let line;
+    if (disputed) line = `The customer disputed the delivery in time. ${holdLine} No deadline applies to the ruling.`;
+    else if (reviewOpen) {
+      line =
+        `Delivered. Within the 3-day review period the customer can accept, which pays the operator the ${left}, or dispute, which holds the ` +
+        'escrow until the customer accepts, the operator refunds, or the Safe rules. If the customer does nothing for the 3 days, the operator can ' +
+        `then finalize for the ${left}.`;
+    } else line = `The 3-day review period ended with no dispute. The operator can finalize now for the ${left}; the customer can still accept.`;
+    return { reviewEndsAt: iso(reviewEnds), reviewOpen, disputed, inEscrow: money(held), moves, line };
+  }
+
   async function jobDetail(jobId) {
     if (typeof jobId !== 'string' || !isHex(jobId) || jobId.length !== 66) throw new HttpError(400, 'bad_job_id', 'A job ID is 0x + 64 hex characters.');
     const r = db.get('SELECT * FROM jobs WHERE job_id = ?', jobId.toLowerCase());
@@ -427,15 +516,20 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     const released = BigInt(r.advance_released);
     const names = { [vault]: 'JobVault', [r.operator]: 'Operator', [r.customer]: 'Customer' };
 
-    // Two steps at most: the early release, then the settlement or refund. What leaves JobVault
+    // Two steps at most: the early release, then the settlement or refund. Each lists only this
+    // job's payout, even when its transaction paid out for other jobs too. What leaves JobVault
     // across them adds up to the price.
     let receipt = null;
     if (r.ended_tx && (r.status === 'Accepted' || r.status === 'Refunded')) {
       const steps = [];
       if (r.advance_released_tx) {
-        steps.push({ kind: 'release', tx: r.advance_released_tx, txUrl: explorerTx(r.advance_released_tx), at: iso(r.advance_released_ts), transfers: await transfersIn(r.advance_released_tx, names) });
+        const transfers = await payoutIn(r.advance_released_tx, r.job_id, 'AdvanceReleased', r.operator, released, names);
+        steps.push({ kind: 'release', tx: r.advance_released_tx, txUrl: explorerTx(r.advance_released_tx), at: iso(r.advance_released_ts), transfers });
       }
-      const transfers = await transfersIn(r.ended_tx, names);
+      const transfers =
+        r.status === 'Accepted'
+          ? await payoutIn(r.ended_tx, r.job_id, 'JobSettled', r.operator, r.operator_net ?? price - released, names)
+          : await payoutIn(r.ended_tx, r.job_id, 'JobRefunded', r.customer, price - released, names);
       const kind = r.status === 'Accepted' ? 'settlement' : 'refund';
       steps.push({ kind, tx: r.ended_tx, txUrl: explorerTx(r.ended_tx), at: iso(r.ended_ts), transfers });
       const fromVault = (s) => s.transfers.filter((t) => t.fromLabel === 'JobVault').reduce((acc, t) => acc + BigInt(t.amount.wei), 0n);
@@ -458,8 +552,11 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       openAskNo: BigInt(r.advance_open_ask) > 0n ? r.advance_asks : null,
       released: money(released),
       inEscrow: money(live ? price - released : 0n),
-      // What each side would end with if the operator walked away now.
-      ifWalkAway: live && r.status !== 'Posted' ? { customerRecovers: money(price - released), keptByOperator: money(released) } : null,
+      // What each side would end with if the operator walked away now. Only before delivery: a
+      // delivered job has other exits (below), and the customer cannot then take a timeout refund.
+      ifWalkAway: ASKING.has(r.status) ? { customerRecovers: money(price - released), keptByOperator: money(released) } : null,
+      // How a delivered job can end, and who can sign each step.
+      exits: r.status === 'Delivered' ? deliveredExits(r, now) : null,
       releasableNow: releasable,
       thread,
     };
@@ -559,9 +656,16 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     );
     const history = [{ rateBps: STARTING_RATE_BPS, at: null, reason: 'starting rate', tx: null, txUrl: null, jobId: null }];
     for (const e of changes) {
+      // JobVault emits RateChanged right after this operator's CreditRepaymentRecorded (or after
+      // its AdvanceWrittenOff and CustomerSideWriteOffRecorded). A batch can settle or refund
+      // several jobs in one transaction, so the cause is the nearest such event before this log
+      // for this same Agent ID, not the earliest one in the transaction.
       const cause = db.get(
-        "SELECT name, job_id FROM events WHERE tx_hash = ? AND name IN ('AdvanceWrittenOff', 'CreditRepaymentRecorded') ORDER BY log_index LIMIT 1",
-        e.tx_hash,
+        `SELECT name, job_id FROM events
+         WHERE tx_hash = ? AND block = ? AND log_index < ? AND name IN ('AdvanceWrittenOff', 'CreditRepaymentRecorded')
+           AND json_extract(args, '$.operatorId') = ?
+         ORDER BY log_index DESC LIMIT 1`,
+        e.tx_hash, e.block, e.log_index, id,
       );
       const rateBps = Number(JSON.parse(e.args).newRateBps);
       // The real change: a penalty near the 30% floor, or growth at the 85% cap, moves it by less.
@@ -911,7 +1015,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     const [c, k, live, opParty, custCredit] = await Promise.all([
       cache(`credit:${op}`, () => readVault('creditOf', [op])),
       constants(),
-      cache('quote-live', () => Promise.all([readVault('paused'), readVault('maxJobPayment')])),
+      pauseAndCap(),
       party(op),
       cust ? cache(`credit:${cust}`, () => readVault('creditOf', [cust])) : null,
     ]);

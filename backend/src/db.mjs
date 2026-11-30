@@ -173,7 +173,7 @@ export function openDb(path) {
   if (version !== SCHEMA_VERSION) {
     // An index from an older schema: drop what the chain can rebuild, keep the rest.
     for (const t of CHAIN_TABLES) db.exec(`DROP TABLE IF EXISTS ${t}`);
-    db.exec("DELETE FROM meta WHERE key IN ('lastBlock', 'lastSyncAt')");
+    db.exec("DELETE FROM meta WHERE key IN ('lastBlock', 'lastBlockHash', 'lastSyncAt')");
   }
   db.exec(SCHEMA);
   db.prepare("INSERT INTO meta (key, value) VALUES ('schemaVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(SCHEMA_VERSION);

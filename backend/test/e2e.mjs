@@ -8,13 +8,18 @@
 // against what actually happened on chain: the thread, both records, what can be released now,
 // the display statuses, the stats, the rules, and the holder gate's counting rules. It also
 // checks that the merchant's receipt hash equals the one the skill's helper CLI computes.
+// Then: claimable is false while paused or above the job cap; a wallet contract releases on two
+// jobs and settles both in single transactions, and each job's receipt and rate change are its
+// own; delivered jobs show their exits, not walk-away numbers; the index stops at a finalized
+// block when asked to, and drops a block that a reorg removed.
 //
-// Needs `forge build` in ../contracts, `npm install` in ../skills/floatline, and anvil.
+// Needs `forge build` in ../contracts, `npm install` in ../skills/floatline, and anvil and
+// forge (foundry).
 //   node test/e2e.mjs
 
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFileSync, writeFileSync, mkdtempSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, existsSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +31,8 @@ import { createApp } from '../src/server.mjs';
 import { createApi } from '../src/api.mjs';
 import { VAULT_ABI } from '../src/abi.mjs';
 import { noteFile, MAX_NOTE_BYTES } from '../src/documents.mjs';
+import { openDb } from '../src/db.mjs';
+import { createIndexer, REORG_WINDOW } from '../src/indexer.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const OUT = resolve(here, '..', '..', 'contracts', 'out');
@@ -56,10 +63,40 @@ async function skillCli(configPath, args) {
   }
 }
 
-function findAnvil() {
-  if (process.env.ANVIL) return process.env.ANVIL;
-  const local = join(homedir(), '.foundry', 'bin', process.platform === 'win32' ? 'anvil.exe' : 'anvil');
-  return existsSync(local) ? local : 'anvil';
+function findFoundryTool(name) {
+  if (process.env[name.toUpperCase()]) return process.env[name.toUpperCase()];
+  const local = join(homedir(), '.foundry', 'bin', process.platform === 'win32' ? `${name}.exe` : name);
+  return existsSync(local) ? local : name;
+}
+const findAnvil = () => findFoundryTool('anvil');
+
+// A wallet contract that makes several calls in one transaction, as a Safe batch or a smart
+// wallet does. Test only: anyone may call it. contracts/ has no such contract, so it is compiled
+// here with forge, in a scratch project.
+const BATCH_WALLET_SOURCE = `// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+contract BatchWallet {
+    function exec(address[] calldata to, bytes[] calldata data) external {
+        for (uint256 i = 0; i < to.length; i++) {
+            (bool ok, bytes memory ret) = to[i].call(data[i]);
+            if (!ok) {
+                assembly {
+                    revert(add(ret, 32), mload(ret))
+                }
+            }
+        }
+    }
+}
+`;
+function compileBatchWallet(dir) {
+  const root = join(dir, 'batch-wallet');
+  mkdirSync(join(root, 'src'), { recursive: true });
+  writeFileSync(join(root, 'src', 'BatchWallet.sol'), BATCH_WALLET_SOURCE);
+  writeFileSync(join(root, 'foundry.toml'), '[profile.default]\nsrc = "src"\nout = "out"\nlibs = []\nsolc_version = "0.8.26"\n');
+  execFileSync(findFoundryTool('forge'), ['build', '--root', root, '--offline'], { stdio: 'pipe' });
+  const a = JSON.parse(readFileSync(join(root, 'out', 'BatchWallet.sol', 'BatchWallet.json'), 'utf8'));
+  return { abi: a.abi, bytecode: a.bytecode.object };
 }
 
 function artifact(name) {
@@ -95,6 +132,8 @@ async function deploy(name, args, from) {
   return { address: getAddress(r.contractAddress), abi };
 }
 const write = async (c, functionName, args, from) => mined(await wallet.writeContract({ address: c.address, abi: c.abi, functionName, args, account: from }));
+/// The call run against the latest block without sending it; rejects with the decoded revert.
+const simulate = (c, functionName, args, from) => pub.simulateContract({ address: c.address, abi: c.abi, functionName, args, account: from });
 const rpc = (method, params = []) => pub.request({ method, params });
 const mine = (n) => rpc('anvil_mine', [`0x${n.toString(16)}`]);
 const chainNow = async () => Number((await pub.getBlock({ blockTag: 'latest' })).timestamp);
@@ -232,6 +271,7 @@ async function main() {
     assert.equal(d1.negotiation.releasableNow.releaseBlockedBecause, 'No ask is open.');
     assert.equal(d1.negotiation.inEscrow.usdt, '3.00');
     assert.deepEqual([d1.negotiation.ifWalkAway.customerRecovers.usdt, d1.negotiation.ifWalkAway.keptByOperator.usdt], ['3.00', '0.00']);
+    assert.equal(d1.negotiation.exits, null); // not delivered: walk-away numbers, no exits
     ok('releasableNow: the cap, its three terms, the binding term and the blockers, read from JobVault');
 
     // ── job 1: ask with a note, decline with a suggestion, re-ask, release ──
@@ -480,6 +520,9 @@ async function main() {
     d3 = await job(job3);
     assert.equal(d3.advance.status, 'Lapsed'); // delivery closed the asking window
     assert.deepEqual(d3.negotiation.thread.filter((t) => t.kind === 'ask').map((t) => t.outcome), ['declined', 'lapsed']);
+    // Delivered: no walk-away numbers; the exits instead.
+    assert.equal(d3.negotiation.ifWalkAway, null);
+    assert.deepEqual([d3.negotiation.exits.reviewOpen, d3.negotiation.exits.disputed, d3.negotiation.exits.inEscrow.usdt], [true, false, '2.00']);
     await write(vault, 'acceptDelivery', [job3], customer);
     d3 = await job(job3);
     assert.equal(d3.advance.status, 'NoRelease');
@@ -520,6 +563,25 @@ async function main() {
     assert.deepEqual([waiting.price.usdt, waiting.budget.usdt, waiting.advance.status], ['3.00', '1.00', 'None']);
     assert.equal((await get('/api/jobs?status=open')).body.total, 2); // live work includes posted jobs
     assert.deepEqual([(await job(claimed)).negotiation.releasableNow.askBlocker, (await job(claimed)).negotiation.ifWalkAway], [2, null]);
+
+    // claimJob also reverts while JobVault is paused, and on a price above the current job cap
+    // (the Safe can lower it after a job is posted). The board says so before anyone tries.
+    const claimFlags = async () =>
+      Object.fromEntries((await get('/api/jobs?status=posted')).body.jobs.map((j) => [j.jobId, [j.claimable, j.claimBlockedBecause]]));
+    await write(vault, 'setMaxJobPayment', [u('2')], admin);
+    let flags = await claimFlags();
+    assert.deepEqual(flags[claimed], [false, 'The price is above the current job cap of 2.00 USDT, so claimJob would revert.']);
+    assert.deepEqual(flags[withdrawn], [true, null]); // 2.00 is within the cap
+    await assert.rejects(simulate(vault, 'claimJob', [claimed, terms], claimer), /JobTooLarge/);
+    await write(vault, 'setMaxJobPayment', [u('5')], admin);
+    await write(vault, 'setPaused', [true], admin);
+    flags = await claimFlags();
+    for (const id of [claimed, withdrawn]) assert.deepEqual(flags[id], [false, 'JobVault is paused, so no job can be claimed.']);
+    await assert.rejects(simulate(vault, 'claimJob', [withdrawn, terms], claimer), /EnforcedPause/);
+    await write(vault, 'setPaused', [false], admin);
+    flags = await claimFlags();
+    for (const id of [claimed, withdrawn]) assert.deepEqual(flags[id], [true, null]);
+    ok('posted jobs: claimable is false while JobVault is paused and when the price is above the current job cap');
 
     const claimTx = await write(vault, 'claimJob', [claimed, terms], claimer);
     let dp = await job(claimed);
@@ -784,6 +846,96 @@ async function main() {
     assert.equal((await viaApi('jobs', '--operator', customer)).total, 0);
     ok('skill CLI: jobs come from the API when apiUrl is configured');
 
+    // ── a batch: one transaction releases on two jobs, another settles both ──
+    // The customer is a wallet contract that makes several calls in one transaction, as a Safe
+    // or a smart wallet does. Each job's receipt lists only its own payouts and its own
+    // operator's rate change.
+    const bwArt = compileBatchWallet(dir);
+    const bwDeployed = await mined(await wallet.deployContract({ abi: bwArt.abi, bytecode: bwArt.bytecode, account: admin }));
+    const bw = { address: getAddress(bwDeployed.contractAddress), abi: bwArt.abi };
+    await write(registry, 'setHandle', [bw.address, 'batchco'], admin);
+    await write(usdt, 'mint', [bw.address, u('6')], admin);
+    const vaultCall = (functionName, args) => [vault.address, encodeFunctionData({ abi: vault.abi, functionName, args })];
+    const approveCall = (amount) => [usdt.address, encodeFunctionData({ abi: usdt.abi, functionName: 'approve', args: [vault.address, u(amount)] })];
+    const batch = (calls) => write(bw, 'exec', [calls.map((c) => c[0]), calls.map((c) => c[1])], relayer);
+    const batchA = await jobIdOf(operator, salt(40)); // alice
+    const batchB = await jobIdOf(dora, salt(41)); // dora
+    await write(vault, 'createJob', [salt(40), bw.address, operator, u('3'), u('3'), terms, await deadlineIn(86400)], operator);
+    await write(vault, 'createJob', [salt(41), bw.address, dora, u('3'), u('3'), terms, await deadlineIn(86400)], dora);
+    await batch([approveCall('3'), vaultCall('fund', [batchA]), approveCall('3'), vaultCall('fund', [batchB])]);
+    await ask(batchA, '1');
+    await ask(batchB, '1', ZERO_HASH, dora);
+    const releasedBoth = await batch([vaultCall('releaseAdvance', [batchA, 1, u('1'), ZERO_HASH]), vaultCall('releaseAdvance', [batchB, 1, u('1'), ZERO_HASH])]);
+    for (const [id, op] of [[batchA, operator], [batchB, dora]]) {
+      await write(vault, 'startWork', [id], op);
+      await write(vault, 'submitDelivery', [id, `0x${'e1'.repeat(32)}`], op);
+    }
+    const settledBoth = await batch([vaultCall('acceptDelivery', [batchA]), vaultCall('acceptDelivery', [batchB])]);
+    const fromVault = (r) => r.logs.filter((l) => getAddress(l.address) === usdt.address && l.topics[1] === `0x${vault.address.slice(2).toLowerCase().padStart(64, '0')}`);
+    assert.equal(fromVault(releasedBoth).length, 2); // the batch really paid out for two jobs in each transaction
+    assert.equal(fromVault(settledBoth).length, 2);
+    const dA = await job(batchA);
+    const dB = await job(batchB);
+    for (const [d, op] of [[dA, operator], [dB, dora]]) {
+      assert.deepEqual(
+        d.receipt.steps.map((s) => [s.kind, s.tx, s.transfers.map((t) => [t.fromLabel, t.toLabel, t.to, t.amount.usdt])]),
+        [
+          ['release', releasedBoth.transactionHash, [['JobVault', 'Operator', op, '1.00']]],
+          ['settlement', settledBoth.transactionHash, [['JobVault', 'Operator', op, '2.00']]],
+        ],
+      );
+      assert.deepEqual([d.receipt.paidOut.usdt, d.receipt.addsUpToPrice, d.settlement.credited], ['3.00', true, true]);
+    }
+    // alice: three credits and one penalty, min(85%, 50% + 3 × 5%) − 15% = 50%; dora: her own.
+    assert.deepEqual(dA.creditChange, { beforeBps: 4500, afterBps: 5000 });
+    assert.deepEqual(dB.creditChange, { beforeBps: 5000, afterBps: 5500 });
+    const lastRateChange = async (who) => {
+      const h = (await get(`/api/credit/${who}`)).body.rateHistory.at(-1);
+      return [h.rateBps, h.jobId, h.tx, h.reason];
+    };
+    assert.deepEqual(await lastRateChange(operator), [5000, batchA, settledBoth.transactionHash, 'credited settlement (+5 points)']);
+    assert.deepEqual(await lastRateChange(dora), [5500, batchB, settledBoth.transactionHash, 'credited settlement (+5 points)']);
+    ok('a batch: one transaction releases on two jobs and one settles both; each receipt adds up to its own price and each rate change is its own');
+
+    // ── delivered jobs: the exits, not walk-away numbers ──
+    await write(usdt, 'mint', [customer, u('6')], admin);
+    const { id: quiet } = await fundedJob(42, operator, customer, '3');
+    const { id: fought } = await fundedJob(43, operator, customer, '3');
+    await ask(quiet, '0.5');
+    await release(quiet, 1, '0.5');
+    for (const id of [quiet, fought]) {
+      await write(vault, 'startWork', [id], operator);
+      await write(vault, 'submitDelivery', [id, `0x${'e2'.repeat(32)}`], operator);
+    }
+    await write(vault, 'dispute', [fought], customer);
+    const exitsOf = async (id) => {
+      const n = (await job(id)).negotiation;
+      assert.equal(n.ifWalkAway, null);
+      return n.exits;
+    };
+    const can = (e) => Object.fromEntries(e.moves.map((m) => [m.call, m.available]));
+    let eq = await exitsOf(quiet);
+    assert.deepEqual([eq.reviewOpen, eq.disputed, eq.inEscrow.usdt], [true, false, '2.50']);
+    assert.deepEqual(can(eq), { acceptDelivery: true, dispute: true, finalizeDelivery: false, refund: true, resolveDispute: false });
+    assert.match(eq.line, /If the customer does nothing for the 3 days, the operator can then finalize for the 2\.50 USDT left in escrow\./);
+    assert.match(eq.moves.find((m) => m.call === 'refund').effect, /the 0\.50 USDT released early is written off against the operator's Agent ID/);
+    let ef = await exitsOf(fought);
+    assert.deepEqual([ef.reviewOpen, ef.disputed, ef.inEscrow.usdt], [true, true, '3.00']);
+    assert.deepEqual(can(ef), { acceptDelivery: true, dispute: false, finalizeDelivery: false, refund: true, resolveDispute: true });
+    assert.match(ef.line, /stays in JobVault until the customer accepts, the operator refunds, or the Safe rules/);
+    await skip(3 * 86400 + 60);
+    eq = await exitsOf(quiet);
+    assert.deepEqual(can(eq), { acceptDelivery: true, dispute: false, finalizeDelivery: true, refund: true, resolveDispute: false });
+    assert.match(eq.line, /review period ended with no dispute/);
+    ef = await exitsOf(fought);
+    assert.deepEqual(can(ef), { acceptDelivery: true, dispute: false, finalizeDelivery: false, refund: true, resolveDispute: true });
+    // The flags agree with JobVault: a disputed delivery cannot be finalized; a silent one can.
+    await assert.rejects(simulate(vault, 'finalizeDelivery', [fought], operator), /AlreadyDisputed/);
+    await assert.rejects(simulate(vault, 'dispute', [quiet], customer), /ReviewPeriodOver/);
+    await write(vault, 'finalizeDelivery', [quiet], operator);
+    assert.deepEqual([(await job(quiet)).status, (await job(quiet)).negotiation.exits], ['Accepted', null]);
+    ok('delivered jobs: no walk-away numbers; accept, dispute in the review period, finalize after 3 silent days, and a dispute holds the escrow');
+
     // ── before deployment: merchant works, API says so ──
     const bareConfig = join(dir, 'bare.json');
     writeFileSync(bareConfig, JSON.stringify({ ...fileConfig, jobVault: '0x0000000000000000000000000000000000000000' }));
@@ -794,6 +946,73 @@ async function main() {
     assert.equal((await bare.app.request('/catalog')).status, 200);
     assert.equal((await (await bare.app.request('/health')).json()).contractsDeployed, false);
     ok('before deployment: merchant routes work, API routes answer "not deployed"');
+
+    // ── finality: where the index stops ──
+    // anvil's finalized tag is made up (the head minus 64), so 'auto' stays INDEX_CONFIRMATIONS
+    // behind the head there. Told to use the tag, the index stops at the finalized block.
+    await sync().catch(() => {});
+    assert.equal((await sync()).finality, 'confirmations');
+    const finDb = openDb(':memory:');
+    const finRun = await createIndexer({ cfg: { ...cfg, indexFinality: 'finalized' }, db: finDb, client: built.client }).sync();
+    const finalized = Number((await pub.getBlock({ blockTag: 'finalized' })).number);
+    assert.ok(finalized < Number(await pub.getBlockNumber()));
+    assert.deepEqual([finRun.finality, finRun.indexedThrough], ['finalized', finalized]);
+    assert.ok(finDb.get('SELECT COUNT(*) AS n FROM events').n > 0);
+    assert.ok(finDb.get('SELECT MAX(block) AS b FROM events').b <= finalized);
+    finDb.close();
+    ok("finality: the index stops at the chain's finalized block when told to use the tag, else confirmations behind the head");
+
+    // ── a reorg: an indexed block leaves the chain ──
+    // The saved hash of the last indexed block no longer matches, so the index deletes the rows
+    // of the last REORG_WINDOW blocks, rebuilds the jobs they touched and reads them again.
+    const rowsOf = (jobIds, txHashes) => ({
+      jobs: built.db.all('SELECT * FROM jobs ORDER BY job_id').filter((r) => !jobIds.includes(r.job_id)),
+      moves: built.db.all('SELECT * FROM advance_moves ORDER BY block, log_index').filter((r) => !jobIds.includes(r.job_id)),
+      events: built.db.all('SELECT * FROM events ORDER BY block, log_index').filter((r) => !jobIds.includes(r.job_id)),
+      txs: built.db.all('SELECT * FROM txs ORDER BY tx_hash').filter((r) => !txHashes.includes(r.tx_hash)),
+    });
+    const settleSync = async () => {
+      await sync().catch(() => {}); // a sync a request started may still be running
+      return sync();
+    };
+    await settleSync();
+    const snap = await rpc('evm_snapshot');
+    const orphan = await jobIdOf(operator, salt(50));
+    const orphanTx = await write(vault, 'createJob', [salt(50), customer, operator, u('2'), u('2'), terms, await deadlineIn(86400)], operator);
+    await settleSync();
+    assert.equal((await get(`/api/jobs/${orphan}`)).status, 200);
+    const before = rowsOf([orphan.toLowerCase()], [orphanTx.transactionHash]);
+    // The rewound window holds real history, so the rebuild is tested, not only the delete.
+    const windowStart = Number(orphanTx.blockNumber) - Number(REORG_WINDOW) + 1;
+    assert.ok(before.events.filter((e) => e.block >= windowStart && e.job_id).length > 10);
+    assert.equal(await rpc('evm_revert', [snap]), true);
+    // A different block at the same height: another job takes the orphan's place.
+    const replacement = await jobIdOf(operator, salt(51));
+    const replacementTx = await write(vault, 'createJob', [salt(51), customer, operator, u('2'), u('2'), terms, await deadlineIn(86400)], operator);
+    assert.equal(replacementTx.blockNumber, orphanTx.blockNumber);
+    assert.notEqual(replacementTx.blockHash, orphanTx.blockHash);
+    await settleSync();
+    assert.equal((await get(`/api/jobs/${orphan}`)).status, 404);
+    assert.equal(built.db.get('SELECT COUNT(*) AS n FROM events WHERE job_id = ? OR tx_hash = ?', orphan.toLowerCase(), orphanTx.transactionHash).n, 0);
+    assert.equal((await get(`/api/jobs/${replacement}`)).body.status, 'Created');
+    assert.deepEqual(rowsOf([replacement.toLowerCase()], [replacementTx.transactionHash]), before);
+    assert.equal(built.indexer.state().indexedThrough, Number(await pub.getBlockNumber()));
+    ok('reorg: an orphaned event is dropped, the replacement block is read, and every other row is rebuilt as it was');
+
+    // A sync that stopped part way left rows past the saved block, here one from a chain that is
+    // gone. The next sync drops them and reads those blocks again.
+    await settleSync();
+    const intact = rowsOf([], []);
+    const savedBlock = replacementTx.blockNumber - 3n;
+    built.db.run(
+      "INSERT INTO events (block, log_index, tx_hash, ts, contract, name, job_id, args) VALUES (?, 999, ?, 0, 'JobVault', 'PauseSet', NULL, '{}')",
+      Number(savedBlock) + 1, `0x${'99'.repeat(32)}`,
+    );
+    built.db.meta.set('lastBlock', savedBlock);
+    built.db.meta.set('lastBlockHash', (await pub.getBlock({ blockNumber: savedBlock })).hash);
+    await settleSync();
+    assert.deepEqual(rowsOf([], []), intact);
+    ok('an interrupted sync: rows past the saved block are dropped and their blocks read again');
 
     console.log(`\nall ${step} checks passed`);
   } finally {

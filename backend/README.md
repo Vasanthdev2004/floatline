@@ -21,7 +21,7 @@ Needs Node 22.5 or newer (it uses Node's built-in SQLite).
 ```
 npm install
 npm start            # http://localhost:8787
-npm test             # needs `forge build --skip test` in ../contracts, `npm install` in ../skills/floatline, and anvil
+npm test             # needs `forge build --skip test` in ../contracts, `npm install` in ../skills/floatline, anvil and forge
 npm run gate         # the 30-holder count, from the same index the API uses
 npm run datasets     # rebuild datasets/ from live BSC data
 npm run demo         # local chain + JobVault + jobs in every state, API on :8787 (needs anvil)
@@ -43,6 +43,16 @@ address is set, and the `/api/*` routes answer `503 not_deployed`.
 The index schema is versioned. A database written by an older version is rebuilt from the chain
 on the next start: its event, job and sender tables are dropped and re-read from the deployment
 block. Published documents and dataset redemptions are kept.
+
+The index reads up to the chain's finalized block when the node reports one (BSC does), and
+otherwise up to `INDEX_CONFIRMATIONS` (default 2) blocks behind the head. `INDEX_FINALITY` picks
+the rule: `auto` (default) uses the finalized block unless the node is a local dev chain (anvil,
+Hardhat, Ganache, whose finalized tag is made up), `finalized` uses it whenever the node answers
+the tag, and `confirmations` never does. Staying behind the head makes a reorg of indexed blocks
+unlikely, not impossible, so the index saves the hash of the last block it read and checks it on
+every sync. If that block has left the chain, it deletes every row from the last 64 blocks,
+rebuilds the jobs those rows touched from the events that remain, and reads the blocks again. A
+reorg deeper than that is not detected.
 
 ### The local demo
 
@@ -242,7 +252,7 @@ first in this list wins:
 | `Settled` | An amount was released and the job settled. |
 | `Released` | An amount was released; the job is still live. |
 | `NoRelease` | The job ended after at least one ask, with nothing released. |
-| `Lapsed` | An ask is open but can no longer be answered: the job was delivered (or left Funded/InProgress) or its deadline passed. |
+| `Lapsed` | An ask is open and the job was delivered, ended or passed its deadline, so nothing can release it any more. A job delivered while an ask was open shows `Lapsed`. An ended job with an open ask shows `NoRelease`, which comes earlier in this list. |
 | `Asked` | An ask is open and the customer can answer it. |
 | `Declined` | The last ask was declined; the operator may ask again while asks remain. |
 | `None` | No ask yet. |
@@ -297,7 +307,12 @@ set on a `Refunded` job: `customerAmount + writtenOff` is the price, and `penalt
 the write-off was 1 USDT or more and so cut the operator's rate.
 
 A posted job still waiting for a claim has status `Posted` and `operator: null`, and also
-carries `claimable` (its deadline has not passed) and `brief` (below, or `null`).
+carries `claimable`, `claimBlockedBecause` and `brief` (below, or `null`). `claimable` is true
+only when `claimJob` would pass the checks that do not depend on who calls: JobVault is not
+paused, the deadline has not passed, and the price is within the current `maxJobPayment` (the
+Safe can lower the cap after a job is posted, and `claimJob` then reverts `JobTooLarge`). When it
+is false, `claimBlockedBecause` says which; it is also false, with a reason, when JobVault cannot
+be read.
 
 ### `GET /api/jobs/featured`
 
@@ -315,7 +330,11 @@ operatorAgentIdHash, customerAgentIdHash
 negotiation: {
   status, asks, maxAsks, openAsk, openAskNo, released,
   inEscrow,                   what is still escrowed on a live job
-  ifWalkAway: null | { customerRecovers, keptByOperator },
+  ifWalkAway: null | { customerRecovers, keptByOperator },     Funded or InProgress only
+  exits: null | {                                               Delivered only
+    reviewEndsAt, reviewOpen, disputed, inEscrow, line,
+    moves: [{ by, call, available, effect, until?, from? }]
+  },
   releasableNow: null | {
     cap, byRate, headroom, budget, rateBps, limitedBy,          "rate" | "headroom" | "budget"
     minRelease, maxRelease,                                      set when a release is possible
@@ -352,6 +371,17 @@ used, 6 paused, 7 cap under 0.10 USDT; release: 1, 2, 3, 4, 6, 8 no open ask, 9 
 below this ask's smallest release). It never reads the registry, so a changed identity shows
 only when the call itself reverts.
 
+`ifWalkAway` is set only before delivery (Funded or InProgress): what the customer would get back
+and what the operator would keep if the operator walked away now. A `Delivered` job has
+`ifWalkAway: null` and `exits` instead. The customer can accept (the operator receives what is
+left in escrow) or dispute within the 3-day review period from `reviewEndsAt`. If the customer
+does nothing for those 3 days, the operator can finalize for what is left in escrow. A dispute
+made in time holds the escrow until the customer accepts, the operator refunds, or the Safe
+rules, with no deadline on the ruling. The operator can refund at any time, which writes off any
+early release. `moves` lists `acceptDelivery`, `dispute`, `finalizeDelivery`, `refund` and
+`resolveDispute` with who signs each and whether its timing and dispute checks pass now
+(`available`); `line` says the same in one paragraph.
+
 A thread `move` is one ask, decline or release, in chain order:
 
 ```
@@ -376,14 +406,19 @@ is `verified` only when the published file hashes to the event's `noteHash` and 
 count are always the event's.
 
 `receipt.steps` holds at most two transactions, the release and then the settlement or refund,
-each with its USDT transfers labelled `JobVault`, `Operator` and `Customer`. `paidOut` is what
-left JobVault across them, and `addsUpToPrice` checks it against the price. `transfers` is the
-last step's list, kept for older readers.
+each with the USDT transfer JobVault made for this job, labelled `JobVault`, `Operator` and
+`Customer`. One transaction can pay out for several jobs (a Safe or smart-wallet batch), so a
+transfer is listed for a job only when it comes after that job's own `AdvanceReleased`,
+`JobSettled` or `JobRefunded` event and before the next payout event in the transaction, leaves
+JobVault, and goes to the job's operator (release, settlement) or customer (refund) for exactly
+the amount the job paid. `paidOut` is what left JobVault for this job across the steps, and
+`addsUpToPrice` checks it against the price. `transfers` is the last step's list, kept for older
+readers.
 
 `creditChange` comes from the credited settlement's `RateChanged` event (the log right after
-`CreditRepaymentRecorded`) and the preceding rate for the job's operator Agent ID. A first
-rate change uses the contract's starting rate. Equal values mean the credited settlement left
-the rate unchanged at a bound.
+this job's `CreditRepaymentRecorded`) and the preceding rate for the job's operator Agent ID,
+or the contract's starting rate when there is none. Equal values mean the credited settlement
+left the rate unchanged at a bound.
 
 ### `GET /api/credit/:address`
 
@@ -400,8 +435,11 @@ jobsAsOperator: [job], jobsAsCustomer: [job]
 
 Read live from `JobVault.creditOf` and the per-ID views, so it follows the address's current
 Agent ID. `reason` is `credited settlement (+5 points)` or `write-off of 1 USDT or more (−15
-points)`; near the 30% floor or the 85% ceiling the change can be smaller. For an address with no
-Agent ID: `hasAgentId: false` and a `note`.
+points)`; near the 30% floor or the 85% ceiling the change can be smaller. `jobId` is the job
+behind the change: the `CreditRepaymentRecorded` or `AdvanceWrittenOff` for this same Agent ID
+immediately before the `RateChanged` log, so in a transaction that settles or refunds several
+jobs each operator's change points at its own job. For an address with no Agent ID:
+`hasAgentId: false` and a `note`.
 
 ### `GET /api/rules`
 

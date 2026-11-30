@@ -43,7 +43,12 @@ export function loadConfig(overrides = {}) {
     corsOrigin: env.CORS_ORIGIN || '*',
     // A payment must be this deep before a dataset is released.
     minConfirmations: Number(env.MIN_CONFIRMATIONS ?? 3),
-    // The indexer stays this many blocks behind the head, so it never records a reorged log.
+    // Where the indexer stops. 'auto': the chain's finalized block when the node reports one
+    // (BSC does) and is not a local dev node; 'finalized': whenever the node reports one;
+    // 'confirmations': never. Without a finalized block it stays INDEX_CONFIRMATIONS blocks
+    // behind the head. Either way it checks the hash of the last block it indexed on every sync
+    // and reads the last blocks again if a reorg replaced it (see indexer.mjs).
+    indexFinality: ['auto', 'finalized', 'confirmations'].includes(env.INDEX_FINALITY) ? env.INDEX_FINALITY : 'auto',
     indexConfirmations: BigInt(env.INDEX_CONFIRMATIONS ?? 2),
     syncIntervalMs: Number(env.SYNC_INTERVAL_MS ?? 15_000),
     cacheMs: Number(env.CACHE_MS ?? 30_000),

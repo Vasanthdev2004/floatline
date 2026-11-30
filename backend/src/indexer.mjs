@@ -1,30 +1,45 @@
 // Event indexer: reads every JobVault log from the deployment block, stores it decoded, and
 // folds it into the current state of each job and its negotiation (advance_moves).
 //
-// It is the only writer of the events, jobs, advance_moves and txs tables. It stays a few
-// blocks behind the chain head so it never records a log that a reorg could remove.
+// It is the only writer of the events, jobs, advance_moves and txs tables.
+//
+// Reorgs. The index reads only up to the chain's finalized block when the node reports one
+// (BSC does), else up to the head minus INDEX_CONFIRMATIONS. Staying behind the head makes a
+// reorg of indexed blocks unlikely, not impossible, so the hash of the last indexed block is
+// saved and checked on every sync. When that block is no longer on the chain, the index rewinds
+// REORG_WINDOW blocks: it deletes every row from those blocks, rebuilds the affected jobs from
+// the events that remain, and reads the blocks again. A reorg deeper than REORG_WINDOW below
+// the saved block is not detected.
 
-import { parseEventLogs } from 'viem';
+import { parseEventLogs, toHex } from 'viem';
 import { VAULT_ABI } from './abi.mjs';
 import { lower, plainArgs, mapLimit, logsServedAt } from './chain.mjs';
 
 // How far behind the head a range must be before its log history is checked.
 const CANARY_DEPTH = 2000n;
+// How many blocks are read again when the saved block has left the chain.
+export const REORG_WINDOW = 64n;
 // The operator of a posted job that nobody has claimed yet.
 export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 export const ZERO_HASH = `0x${'0'.repeat(64)}`;
 
 export class LogHistoryError extends Error {}
 
-const ASKING = new Set(['Funded', 'InProgress']);
 const ENDED = new Set(['Accepted', 'Refunded', 'Cancelled']);
 
 /**
  * The display status of a job's early release (spec 19, A8). First match wins:
- * WrittenOff (released, job Refunded), Settled (released, job Accepted), Released (released),
- * NoRelease (job ended after at least one ask), Lapsed (an ask is open but can no longer be
- * released: the deadline passed, or the job left Funded/InProgress by delivery), Asked (an ask
- * is open), Declined (the last move was a decline), None.
+ * - WrittenOff: released > 0 and the job was Refunded;
+ * - Settled: released > 0 and the job was Accepted;
+ * - Released: released > 0;
+ * - NoRelease: the job ended after at least one ask;
+ * - Lapsed: openAsk > 0 and (the job was delivered, or it ended, or its deadline passed).
+ *   Nothing can release the ask any more. A job delivered while an ask was open shows Lapsed:
+ *   delivery closes the asking window. An ended job with an open ask has asks > 0, so it
+ *   matches NoRelease above before it gets here;
+ * - Asked: openAsk > 0 (the job is Funded or InProgress and before its deadline);
+ * - Declined: the last move was a decline;
+ * - None.
  *
  * `now` is the chain's clock in seconds; without it the deadline is not considered.
  */
@@ -32,8 +47,12 @@ export function advanceStatus({ status, asks, openAsk, released, lastMove, deadl
   if (BigInt(released ?? 0) > 0n) return status === 'Refunded' ? 'WrittenOff' : status === 'Accepted' ? 'Settled' : 'Released';
   if (ENDED.has(status) && asks > 0) return 'NoRelease';
   if (BigInt(openAsk ?? 0) > 0n) {
+    const delivered = status === 'Delivered';
+    const ended = ENDED.has(status);
     const pastDeadline = now !== null && now >= Number(deadline);
-    return pastDeadline || !ASKING.has(status) ? 'Lapsed' : 'Asked';
+    // An ask can be opened only on a Funded or InProgress job, and such a job leaves that state
+    // only by delivery or by ending, so these three cover every way the asking window closes.
+    return delivered || ended || pastDeadline ? 'Lapsed' : 'Asked';
   }
   if (asks > 0 && lastMove === 'decline') return 'Declined';
   return 'None';
@@ -229,15 +248,113 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
     return decoded.length;
   }
 
-  async function syncOnce() {
+  /// The hash of a block on the read node's chain now, or null if it has no block at that height.
+  async function hashAt(blockNumber) {
+    const b = await client.request({ method: 'eth_getBlockByNumber', params: [toHex(blockNumber), false] });
+    return b?.hash ? lower(b.hash) : null;
+  }
+
+  /// A local dev node (anvil, Hardhat, Ganache) answers the finalized tag with a block it makes
+  /// up (anvil: the head minus 64), not with any real finality. Asked once per process.
+  let devNodeOnce = null;
+  function isDevNode() {
+    devNodeOnce ??= client
+      .request({ method: 'web3_clientVersion' })
+      .then((v) => /^(anvil|hardhat|ganache)/i.test(String(v)))
+      .catch(() => false);
+    return devNodeOnce;
+  }
+
+  /// Where this sync stops. `indexFinality` (INDEX_FINALITY): 'auto' (the default) uses the
+  /// chain's finalized block when the node reports one and is not a local dev node; 'finalized'
+  /// uses it whenever the node reports one; 'confirmations' never does. Without a finalized
+  /// block the index stops INDEX_CONFIRMATIONS blocks behind the head.
+  async function indexTarget() {
     const head = await client.getBlockNumber({ cacheTime: 0 });
-    const target = head - cfg.indexConfirmations;
+    const mode = cfg.indexFinality ?? 'auto';
+    if (mode === 'finalized' || (mode === 'auto' && !(await isDevNode()))) {
+      let finalized = null;
+      try {
+        finalized = await client.request({ method: 'eth_getBlockByNumber', params: ['finalized', false] });
+      } catch {
+        // The node does not know the tag.
+      }
+      if (finalized?.number) {
+        const n = BigInt(finalized.number);
+        return { head, target: n < head ? n : head, finality: 'finalized' };
+      }
+    }
+    return { head, target: head - cfg.indexConfirmations, finality: 'confirmations' };
+  }
+
+  /// Delete every row from `fromBlock` on and rebuild the jobs those rows touched from the events
+  /// that remain. `then` runs in the same database transaction.
+  function dropFrom(fromBlock, then = () => {}) {
+    const from = Number(fromBlock);
+    db.tx(() => {
+      const touched = db.all('SELECT DISTINCT job_id FROM events WHERE block >= ? AND job_id IS NOT NULL', from).map((r) => r.job_id);
+      db.run('DELETE FROM events WHERE block >= ?', from);
+      db.run('DELETE FROM advance_moves WHERE block >= ?', from);
+      db.run('DELETE FROM txs WHERE block >= ?', from);
+      for (const id of touched) {
+        db.run('DELETE FROM jobs WHERE job_id = ?', id);
+        db.run('DELETE FROM advance_moves WHERE job_id = ?', id);
+        // The same fold the live index uses, over the job's events still on the chain.
+        for (const row of db.all('SELECT * FROM events WHERE job_id = ? ORDER BY block, log_index', id)) {
+          fold({ block: row.block, logIndex: row.log_index, txHash: row.tx_hash, ts: row.ts, name: row.name, jobId: row.job_id, args: JSON.parse(row.args) });
+        }
+      }
+      then();
+    });
+    // A block at the same height on the new chain can have another timestamp.
+    blockTs.clear();
+  }
+
+  /// Is the last indexed block still on the chain? If its hash changed (or no hash was saved),
+  /// rewind the REORG_WINDOW blocks that end at it, and let this sync read them again.
+  async function checkCanonical(head) {
+    const last = db.meta.get('lastBlock');
+    if (last === null) return null;
+    const lastBlock = BigInt(last);
+    // A node behind the index (or a chain that got shorter) cannot answer yet; nothing new is
+    // read either. The hash is checked once the chain reaches the saved block again.
+    if (lastBlock > head) return null;
+    const saved = db.meta.get('lastBlockHash');
+    const now = await hashAt(lastBlock);
+    if (saved !== null && now === saved) return null;
+    let from = lastBlock - REORG_WINDOW + 1n;
+    if (from < cfg.deploymentBlock) from = cfg.deploymentBlock;
+    let base = null;
+    if (from > cfg.deploymentBlock) {
+      const hash = await hashAt(from - 1n);
+      if (!hash) throw new Error(`block ${from - 1n} is not on the read node`);
+      base = { block: (from - 1n).toString(), hash };
+    }
+    dropFrom(from, () => {
+      if (base) {
+        db.meta.set('lastBlock', base.block);
+        db.meta.set('lastBlockHash', base.hash);
+      } else {
+        db.run("DELETE FROM meta WHERE key IN ('lastBlock', 'lastBlockHash')");
+      }
+    });
+    const why = saved === null ? 'no saved hash' : now === null ? 'no longer on the chain' : 'hash changed';
+    log(`block ${lastBlock} ${why}: rewound to block ${from} to read it again`);
+    return { block: Number(lastBlock), reason: why, rewoundFrom: Number(from) };
+  }
+
+  async function syncOnce() {
+    const { head, target, finality } = await indexTarget();
+    const reorg = await checkCanonical(head);
     const last = db.meta.get('lastBlock');
     let from = last === null ? cfg.deploymentBlock : BigInt(last) + 1n;
+    // Rows past the saved block come from a sync that stopped part way. The chain may have
+    // changed since, so those blocks are read again from scratch.
+    if (db.get('SELECT 1 AS x FROM events WHERE block >= ? LIMIT 1', Number(from))) dropFrom(from);
     if (target < from) {
       // Nothing new to read, but the index did check the chain just now.
       db.meta.set('lastSyncAt', Math.floor(Date.now() / 1000));
-      return { indexedThrough: last === null ? null : Number(last), head: Number(head), added: 0 };
+      return { indexedThrough: last === null ? null : Number(last), head: Number(head), added: 0, finality, reorg };
     }
 
     let added = 0;
@@ -257,12 +374,20 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
           `The log RPC does not serve event logs as far back as block ${ranges[0][0]}. The index is stopped there so no events are skipped. Set logsRpcUrls (or FLOATLINE_LOGS_RPC_URL) to a node with full log history and restart.`,
         );
       }
+      // The end block's hash is read before its logs. If the chain changes in between, the
+      // saved hash no longer matches and the next sync reads these blocks again.
+      const end = ranges[ranges.length - 1][1];
+      const endHash = await hashAt(end);
+      if (!endHash) throw new Error(`block ${end} is not on the read node yet`);
       for (const [a, b] of ranges) added += await indexRange(a, b);
-      db.meta.set('lastBlock', ranges[ranges.length - 1][1]);
+      db.tx(() => {
+        db.meta.set('lastBlock', end);
+        db.meta.set('lastBlockHash', endHash);
+      });
     }
     db.meta.set('lastSyncAt', Math.floor(Date.now() / 1000));
     if (added > 0) log(`indexed ${added} events through block ${target}`);
-    return { indexedThrough: Number(target), head: Number(head), added };
+    return { indexedThrough: Number(target), head: Number(head), added, finality, reorg };
   }
 
   return {
