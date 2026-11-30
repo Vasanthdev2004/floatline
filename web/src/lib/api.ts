@@ -431,6 +431,13 @@ export type Receipt = {
   addsUpToPrice: boolean;
 };
 
+/**
+ * The clock the API used for its time decisions on one answer: `now` in unix seconds, and `fromChain`
+ * whether it is the chain's (the latest block's time) or, when the node could not be read, the API
+ * machine's own. See chainTime.
+ */
+export type ApiClock = { now: number; fromChain: boolean };
+
 export type JobDetail = Job &
   Meta & {
     operatorAgentIdHash: string | null;
@@ -441,6 +448,8 @@ export type JobDetail = Job &
     receipt: Receipt | null;
     creditChange: CreditChange | null;
     documents: Documents;
+    /** Absent from an older API. */
+    clock?: ApiClock;
   };
 
 export type FeaturedSettlement = Meta & { job: JobDetail | null };
@@ -666,9 +675,10 @@ export type Catalog = {
 
 export type Problem = "not_deployed" | "index_unavailable" | "unreachable" | "not_found" | "bad_request" | "error";
 
+// `at`: this browser's Date.now() when the answer arrived, so a page can move the API's clock on (chainTime).
 export type Loaded<T> =
   | { state: "loading" }
-  | { state: "ok"; data: T }
+  | { state: "ok"; data: T; at?: number }
   | { state: "problem"; problem: Problem; message: string };
 
 export async function getJson<T>(path: string, signal?: AbortSignal): Promise<Loaded<T>> {
@@ -680,13 +690,14 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<Lo
     if ((e as Error).name === "AbortError") throw e;
     return { state: "problem", problem: "unreachable", message: "" };
   }
+  const at = Date.now();
   let body: unknown = null;
   try {
     body = await res.json();
   } catch {
     body = null;
   }
-  if (res.ok && body && typeof body === "object") return { state: "ok", data: body as T };
+  if (res.ok && body && typeof body === "object") return { state: "ok", data: body as T, at };
   const err = (body as { error?: string; message?: string } | null) || {};
   const message = typeof err.message === "string" ? err.message : "";
   if (res.status === 503 && err.error === "not_deployed") return { state: "problem", problem: "not_deployed", message };
@@ -748,6 +759,39 @@ export function useNow(everyMs = 1000): number {
     };
   }, [everyMs]);
   return now;
+}
+
+/**
+ * The chain's time now, in milliseconds, for a page built on one API answer. JobVault checks every
+ * deadline against the block's time, not this browser's, so the page starts from the clock the answer
+ * carried (`clock.now`, the moment the API made its time decisions) and moves it on by this browser's
+ * ticks since the answer arrived (`at`, see Loaded); it never runs behind `clock.now`. `tick` is useNow's
+ * value. 0 means "not known": before the first tick, and when the API's clock was not the chain's, so
+ * the page announces no time-based step as possible now. An older API sends no clock: then the
+ * browser's clock is all there is.
+ */
+export function chainTime(tick: number, clock: ApiClock | null | undefined, at: number | undefined): number {
+  if (!tick) return 0;
+  if (!clock || !Number.isFinite(clock.now)) return tick;
+  if (!clock.fromChain) return 0;
+  const then = clock.now * 1000;
+  return at ? Math.max(then, tick + (then - at)) : then;
+}
+
+/**
+ * A job read again at `now` (chainTime's milliseconds), for the flag the API set at its own moment: the
+ * customer's idle-claim refund is open once the chain's clock reaches `possibleFrom` under the
+ * idle-claim rule, and from the deadline on the object is gone, as the API itself would answer. With
+ * an older API (no clock) the API's flag stands; when its clock was not the chain's, nothing is open now.
+ */
+export function atChainTime(job: JobDetail, now: number): JobDetail {
+  const idle = job.negotiation?.idleClaimRefund;
+  if (!idle || !job.clock || (job.clock.fromChain && !now)) return job;
+  const end = Date.parse(job.deadline);
+  const from = idle.possibleFrom ? Date.parse(idle.possibleFrom) : NaN;
+  if (now > 0 && now >= end) return { ...job, negotiation: { ...job.negotiation, idleClaimRefund: null } };
+  const open = now > 0 && idle.rule !== "deadline" && from < end && now >= from;
+  return open === idle.possibleNow ? job : { ...job, negotiation: { ...job.negotiation, idleClaimRefund: { ...idle, possibleNow: open } } };
 }
 
 /** "12s ago", "4m ago", "3h ago", "2d ago"; a date past a week; "" before the clock has started. */
@@ -865,12 +909,13 @@ export function share(part: Amount | null | undefined, whole: Amount | null | un
   return w > 0 ? Math.max(0, Math.min(1, Number(part?.exact ?? 0) / w)) : 0;
 }
 
-export function whenParts(iso: string | null | undefined): { day: string; time: string } | null {
+/** `seconds`: "12:00:30 UTC", for two cutoffs that could fall in the same minute. */
+export function whenParts(iso: string | null | undefined, seconds = false): { day: string; time: string } | null {
   if (!iso) return null;
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return null;
   return {
     day: d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }),
-    time: d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) + " UTC",
+    time: d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}), timeZone: "UTC" }) + " UTC",
   };
 }

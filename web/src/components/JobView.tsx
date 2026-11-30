@@ -6,6 +6,8 @@ import { ActionButton, Chip, Copy, Ext, Hash, Money, PageHeader, Panel, StatusCh
 import { Identicon } from "@/components/ds/identicon";
 import {
   amountFromWei,
+  atChainTime,
+  chainTime,
   isJobId,
   pct,
   readSubject,
@@ -111,9 +113,9 @@ function later(from: string | null, to: string | null): string {
   return h % 24 ? `${d}d ${h % 24}h later` : `${d}d later`;
 }
 
-/** "30 Nov, 14:02 UTC". */
-function clockTime(iso: string | null | undefined): string {
-  const p = whenParts(iso);
+/** "30 Nov, 14:02 UTC"; with `seconds`, "30 Nov, 14:02:30 UTC". */
+function clockTime(iso: string | null | undefined, seconds = false): string {
+  const p = whenParts(iso, seconds);
   return p ? `${p.day.replace(/ \d{4}$/, "")}, ${p.time}` : "";
 }
 
@@ -132,8 +134,9 @@ function left(iso: string, now: number): string {
 /* ------------------------------------------------------------------ the job, read */
 
 // `reviewOver`: a delivery's review cutoff has passed, so the customer can no longer dispute it;
-// `now` is the page's clock, 0 before the first tick.
-type Ctx = { job: JobDetail; op: string; cust: string; ev: (name: string) => TimelineEvent | undefined; ruled: boolean; reviewOver: boolean; now: number };
+// `now` is the chain's time (chainTime), 0 while it is not known; `unsure`: the API could not read
+// the chain's clock, so no time-based step is shown as possible now.
+type Ctx = { job: JobDetail; op: string; cust: string; ev: (name: string) => TimelineEvent | undefined; ruled: boolean; reviewOver: boolean; now: number; unsure: boolean };
 
 /** A posted job nobody claimed before its deadline: claimJob refuses it now, so it only waits to be withdrawn. */
 const unclaimedLate = (c: Ctx) => c.job.status === "Posted" && (c.job.claimable === false || !!deliverClock(c.job.deadline, c.now)?.passed);
@@ -327,6 +330,8 @@ function waitingFor(c: Ctx): string | null {
   if (status === "Funded") return c.job.negotiation.status === "Asked" ? `Waiting for ${c.op} to start work and ${c.cust} to answer the ask` : `Waiting for ${c.op} to start work`;
   if (status === "InProgress") return c.job.negotiation.status === "Asked" ? `Waiting for ${c.op} to deliver and ${c.cust} to answer the ask` : `Waiting for ${c.op} to deliver`;
   if (status === "Delivered") {
+    // JobVault refuses a ruling by a Safe that is the job's customer or operator (spec 19, A17)
+    if (disputed && c.job.negotiation.exits?.safeIsParty) return `Waiting for ${c.cust} to accept, ${c.op} to refund, or an admin that is not a party to rule`;
     if (disputed) return "Waiting for the team's Safe to settle or refund";
     return c.reviewOver ? `Waiting for ${c.op} to finalize or ${c.cust} to accept` : `Waiting for ${c.cust} to accept or dispute`;
   }
@@ -442,7 +447,13 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
       tone: "danger",
       icon: Scale,
       lead: "Disputed.",
-      body: <>{cust} disputed the delivery, so the team&apos;s Safe decides what happens to the rest of the escrow.</>,
+      body: n.exits?.safeIsParty ? (
+        <>
+          {cust} disputed the delivery. The team&apos;s Safe is a party to this job, so it cannot rule it: the dispute ends when {cust} accepts, {op} refunds, or a later admin that is not a party rules.
+        </>
+      ) : (
+        <>{cust} disputed the delivery, so the team&apos;s Safe decides what happens to the rest of the escrow.</>
+      ),
     };
   }
   const early = released ? (
@@ -481,12 +492,12 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
   if (job.status === "InProgress") return { tone: "live", icon: Hourglass, lead: "In progress.", body: <>{op} delivers next.{early}</> };
   if (job.status === "Funded") {
     // a claimed posted job: the customer can take back a claim left idle (spec 19, A15), or refund
-    // from the deadline when that comes first
-    const idle = n.idleClaimRefund;
+    // from the deadline when that comes first; only while nothing is released
+    const idle = released ? null : n.idleClaimRefund;
     const earliest = earliestRefund(idle, job);
     const idleText =
       idle?.possibleFrom && idle.possibleNow ? (
-        <> {c.op} has not started work an hour after claiming, so {c.cust} can refund the full price now.</>
+        <> {c.op} has not started work an hour after claiming and nothing was released, so {c.cust} can refund the full price now.</>
       ) : earliest?.rule === "deadline" ? (
         <>
           {" "}
@@ -497,16 +508,22 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
       ) : idle?.possibleFrom ? (
         <>
           {" "}
-          If {c.op} has not started by {clockTime(idle.possibleFrom)}, {c.cust} can refund the full price.
+          If {c.op} has not started work and nothing is released by {clockTime(idle.possibleFrom)}, {c.cust} can refund the full price.
         </>
       ) : null;
     return {
       tone: "live",
       icon: Hourglass,
       lead: "Funded.",
+      // after a release, `early` says what is still in escrow: the price less what was released
       body: (
         <>
-          <Amt a={job.price} /> is in escrow. {op} starts work next.{idleText}
+          {released ? null : (
+            <>
+              <Amt a={job.price} /> is in escrow.{" "}
+            </>
+          )}
+          {op} starts work next.{idleText}
           {early}
         </>
       ),
@@ -580,6 +597,9 @@ function DeliverNotice({ c }: { c: Ctx }) {
   const due = when(job.deadline);
   const chip = clock?.passed ? <Chip tone="danger">Past the deadline</Chip> : clock?.short ? <Chip tone="danger">Short on time</Chip> : null;
   const released = !isZero(n.released);
+  const unsure = c.unsure ? (
+    <p className="t-small mt-2 text-faint">The API could not read the chain&apos;s clock just now, so this page does not say whether the deadline has passed.</p>
+  ) : null;
   const refund = (
     <>
       {c.cust} or the team&apos;s Safe can refund the <Amt a={job.status === "Posted" ? job.price : n.inEscrow} /> still in escrow to {c.cust}
@@ -609,6 +629,7 @@ function DeliverNotice({ c }: { c: Ctx }) {
           At the deadline, {due}, claims and delivery close. If nobody has claimed it by then, {c.cust} or the team&apos;s Safe can withdraw it. If it was claimed and the work is not delivered, the
           job can only be refunded.
         </p>
+        {unsure}
       </Notice>
     );
   }
@@ -636,6 +657,7 @@ function DeliverNotice({ c }: { c: Ctx }) {
       <p className="mt-2">
         At the deadline, {due}, delivery closes. If the work is not delivered by then, {refund}. {c.op} can also refund at any time.
       </p>
+      {unsure}
     </Notice>
   );
 }
@@ -658,7 +680,7 @@ function IdleClaimNotice({ c, grace, reviewSecs }: { c: Ctx; grace: number; revi
   const review = period(reviewSecs);
 
   // after startWork or a release: the idle refund is gone; say what is left
-  if (!idle.possibleFrom) {
+  if (!idle.possibleFrom || !isZero(job.negotiation.released)) {
     const started = job.status === "InProgress";
     return (
       <Notice label="What the customer can still do" aside={<Chip tone="ended">Idle-claim refund closed</Chip>}>
@@ -687,21 +709,28 @@ function IdleClaimNotice({ c, grace, reviewSecs }: { c: Ctx; grace: number; revi
     );
   }
 
-  const left = Math.max(0, idle.secondsLeft ?? 0);
   const claimed = clockTime(job.claimedAt);
 
   // claimed less than the hour before the deadline: the deadline comes first, and from it the
   // customer can refund undelivered work even if work has started (JobVault: the earlier of
   // claimedAt + CLAIM_START_GRACE and the deadline). At an exact tie the hour gives nothing earlier.
   const earliest = earliestRefund(idle, job, grace);
+  // seconds from now to that refund by the chain's clock, counted to the time chosen above (an older
+  // API's secondsLeft runs to the end of the hour even when the deadline comes first); null while the
+  // chain's time is not known
+  const target = earliest ? Date.parse(earliest.at) : NaN;
+  const left = c.now > 0 && Number.isFinite(target) ? Math.max(0, (target - c.now) / 1000) : null;
   if (earliest?.rule === "deadline") {
-    const at = clockTime(earliest.at);
+    // the two cutoffs can fall in the same minute, so both show their seconds, and so does the claim
+    // they are measured from
+    const at = clockTime(earliest.at, true);
+    const claimedAt = clockTime(job.claimedAt, true);
     const claimedMs = job.claimedAt ? Date.parse(job.claimedAt) : NaN;
     const span = Date.parse(job.deadline) - claimedMs; // from the claim to the deadline, ms
-    const share = Number.isFinite(span) && span > 0 ? Math.max(0, Math.min(1, 1 - (left * 1000) / span)) : 0;
-    const hourEnds = Number.isFinite(claimedMs) ? clockTime(new Date(claimedMs + grace * 1000).toISOString()) : "";
+    const share = left !== null && Number.isFinite(span) && span > 0 ? Math.max(0, Math.min(1, 1 - (left * 1000) / span)) : 0;
+    const hourEnds = Number.isFinite(claimedMs) ? clockTime(new Date(claimedMs + grace * 1000).toISOString(), true) : "";
     return (
-      <Notice label="If the claim sits idle" aside={<Chip tone="open">{duration(left * 1000)} to the deadline</Chip>}>
+      <Notice label="If the claim sits idle" aside={left !== null ? <Chip tone="open">{duration(left * 1000)} to the deadline</Chip> : null}>
         <p>
           {c.op} claimed this job {earliest.tie ? `exactly ${period(grace)}` : `less than ${period(grace)}`} before the deadline and has not started work yet.{" "}
           {earliest.tie ? (
@@ -716,30 +745,31 @@ function IdleClaimNotice({ c, grace, reviewSecs }: { c: Ctx; grace: number; revi
             </>
           )}
         </p>
-        <div className="mt-4" role="img" aria-label={`${duration(left * 1000)} from now to the deadline, by the chain's clock.`}>
+        <div className="mt-4" role="img" aria-label={left !== null ? `${duration(left * 1000)} from now to the deadline, by the chain's clock.` : `From the claim to the deadline, ${at}.`}>
           <div className="relative h-2 rounded-full bg-raised-2">
             <span className="absolute inset-y-0 left-0 rounded-full bg-info/70" style={{ width: `${share * 100}%` }} />
             <span aria-hidden className="absolute -inset-y-1 right-0 w-0.5 rounded-full bg-ink" />
           </div>
           <div aria-hidden className="t-small mt-1.5 flex justify-between gap-3 text-faint">
-            <span>Claimed {claimed}</span>
+            <span>Claimed {claimedAt}</span>
             <span className="text-right text-muted">Deadline, refund possible from {at}</span>
           </div>
         </div>
         <p className="t-small mt-3 text-faint">
-          By the chain&apos;s clock. Starting work does not change this: if nothing is delivered by {at}, {c.cust} can refund what is still in escrow. A delivery can be disputed within {review} of it.
+          {left !== null ? "By the chain's clock. " : ""}Starting work does not change this: if nothing is delivered by {at}, {c.cust} can refund what is still in escrow. A delivery can be disputed within {review} of it.
         </p>
       </Notice>
     );
   }
 
-  const done = idle.possibleNow || left === 0;
-  const share = done ? 1 : Math.max(0, Math.min(1, 1 - left / Math.max(1, grace)));
+  // possibleNow is read at the chain's time (atChainTime), never from this browser's clock
+  const done = idle.possibleNow;
+  const share = done ? 1 : left !== null ? Math.max(0, Math.min(1, 1 - left / Math.max(1, grace))) : 0;
   const from = clockTime(idle.possibleFrom);
   return (
     <Notice
       label="If the claim sits idle"
-      aside={done ? <Chip tone="funded">Refund possible now</Chip> : <Chip tone="open">{duration(left * 1000)} to go</Chip>}
+      aside={done ? <Chip tone="funded">Refund possible now</Chip> : left !== null ? <Chip tone="open">{duration(left * 1000)} to go</Chip> : null}
     >
       <p>
         {done ? (
@@ -754,7 +784,17 @@ function IdleClaimNotice({ c, grace, reviewSecs }: { c: Ctx; grace: number; revi
           </>
         )}
       </p>
-      <div className="mt-4" role="img" aria-label={done ? `The hour after the claim has passed: the idle-claim refund is possible since ${from}.` : `${duration(left * 1000)} of the hour after the claim left, by the chain's clock.`}>
+      <div
+        className="mt-4"
+        role="img"
+        aria-label={
+          done
+            ? `The hour after the claim has passed: the idle-claim refund is possible since ${from}.`
+            : left !== null
+              ? `${duration(left * 1000)} of the hour after the claim left, by the chain's clock.`
+              : `The hour after the claim ends at ${from}.`
+        }
+      >
         <div className="relative h-2 rounded-full bg-raised-2">
           <span className={cn("absolute inset-y-0 left-0 rounded-full", done ? "bg-muted" : "bg-info/70")} style={{ width: `${share * 100}%` }} />
           <span aria-hidden className="absolute -inset-y-1 right-0 w-0.5 rounded-full bg-ink" />
@@ -772,7 +812,7 @@ function IdleClaimNotice({ c, grace, reviewSecs }: { c: Ctx; grace: number; revi
       <p className="t-small mt-3 text-faint">
         {done
           ? `If ${c.op} starts work first, this refund closes; then only the deadline refund and a dispute within ${review} of delivery are left.`
-          : `By the chain's clock. Once ${c.op} starts work this refund closes; then only the deadline refund and a dispute within ${review} of delivery are left.`}
+          : `${left !== null ? "By the chain's clock. " : ""}Once ${c.op} starts work this refund closes; then only the deadline refund and a dispute within ${review} of delivery are left.`}
       </p>
     </Notice>
   );
@@ -845,6 +885,26 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, reviewSecs: number | null): Re
   if (job.status === "Refunded") return <RefundNotice c={c} />;
   if (job.status === "Delivered" && job.disputed) {
     const d = ev("DeliveryDisputed");
+    // JobVault refuses resolveDispute from an admin that is the job's customer or operator (spec 19, A17)
+    if (n.exits?.safeIsParty) {
+      return (
+        <Notice label="The ruling" aside={<Chip tone="ended">The Safe cannot rule</Chip>}>
+          <p>
+            {d ? `Disputed on ${when(d.at)}. ` : ""}The team&apos;s Safe is a party to this job, so it cannot rule it: JobVault refuses a ruling from the job&apos;s customer or operator. The{" "}
+            <Amt a={n.inEscrow} /> still in escrow stays in JobVault until one of three things happens: {c.cust} accepts, which pays it to {c.op}; {c.op} refunds it to {c.cust}
+            {released ? (
+              <>
+                , writing off the <Amt a={n.released} /> released early
+              </>
+            ) : null}
+            ; or a later admin that is not a party to the job rules. None of these has a deadline.{" "}
+            <a className={inline} href="/rules/#disputes">
+              Read the dispute policy
+            </a>
+          </p>
+        </Notice>
+      );
+    }
     return (
       <Notice label="The ruling">
         <p>
@@ -1070,7 +1130,8 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
   // the deadline only governs a job until it is delivered; after that the review cutoff does
   const delivering = job.status === "Posted" || job.status === "Funded" || job.status === "InProgress";
   const clock = delivering ? deliverClock(job.deadline, now) : null;
-  const earliest = earliestRefund(job.negotiation?.idleClaimRefund, job);
+  // the idle-claim refund exists only while nothing is released
+  const earliest = isZero(job.negotiation?.released) ? earliestRefund(job.negotiation?.idleClaimRefund, job) : null;
   const reviewing = job.status === "Delivered" && !job.disputed;
   const adv = job.advance;
   return (
@@ -1339,7 +1400,8 @@ export function JobView() {
     window.history.pushState(null, "", `/job/?id=${next}`);
     setId(next);
   };
-  const now = useNow(30000);
+  // this browser's clock; the page's time is the chain's, worked out from it below (chainTime)
+  const tick = useNow(30000);
   const valid = id !== null && isJobId(id);
   // a job that can still change refreshes every 15 seconds; an ended one is read once
   const [every, setEvery] = useState<number | undefined>(undefined);
@@ -1391,7 +1453,11 @@ export function JobView() {
     );
   }
 
-  const job = (got as { state: "ok"; data: JobDetail }).data;
+  const answer = got as { state: "ok"; data: JobDetail; at?: number };
+  // every time-based state (deadline passed, idle-claim refund open, review over, countdowns) is
+  // judged by the chain's clock as the API last read it, moved on by this browser's ticks
+  const now = chainTime(tick, answer.data.clock, answer.at);
+  const job = atChainTime(answer.data, now);
   const ev = (name: string) => job.timeline.find((e) => e.event === name);
 
   const rules = rulesGot && rulesGot.state === "ok" ? rulesGot.data : null;
@@ -1400,7 +1466,16 @@ export function JobView() {
   const end = secs && job.deliveredAt ? new Date(Date.parse(job.deliveredAt) + secs * 1000) : null;
   const reviewEnd = end && !Number.isNaN(end.getTime()) ? end : null;
   const reviewOver = !!reviewEnd && now > 0 && reviewEnd.getTime() <= now;
-  const c: Ctx = { job, op: job.operator ? nameOf(job.operator) : "whoever claims it", cust: nameOf(job.customer), ev, ruled: !!ev("DisputeResolved"), reviewOver, now };
+  const c: Ctx = {
+    job,
+    op: job.operator ? nameOf(job.operator) : "whoever claims it",
+    cust: nameOf(job.customer),
+    ev,
+    ruled: !!ev("DisputeResolved"),
+    reviewOver,
+    now,
+    unsure: job.clock?.fromChain === false,
+  };
   const notice = noticeOf(c, reviewEnd, secs);
 
   return (

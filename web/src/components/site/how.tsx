@@ -23,7 +23,7 @@ import type {
   ThreadSystem,
   WalkAway,
 } from "@/lib/api";
-import { amountFromWei, short, useApi, useDocument, whenParts } from "@/lib/api";
+import { amountFromWei, atChainTime, chainTime, short, useApi, useDocument, useNow, whenParts } from "@/lib/api";
 import { earliestRefund, isMove, limitedByTag, moveTitle, NOTE_HASH_MISMATCH, NOTE_STATUS, systemLine, walkAwaySentence, type EarliestRefundRule } from "@/lib/negotiation";
 import { cn } from "@/lib/utils";
 
@@ -793,6 +793,8 @@ type Neg = {
   walk: WalkAway | null;
   /** A claimed posted job not started yet: when the customer's earliest refund opens (the idle-claim hour or the deadline, whichever comes first), and whether it has. */
   idle?: { at: string; now: boolean; rule: EarliestRefundRule; tie: boolean } | null;
+  /** Funded or in progress with the deadline passed by the chain's clock: it can no longer be delivered, only refunded. */
+  late?: boolean;
   records: { operator: OperatorRecord | null; customer: CustomerRecord | null };
   thread: ThreadEntry[];
   receipt: { label: string; at: string | null; amount: Amount; to: string; early?: boolean; pending?: boolean; loss?: boolean }[];
@@ -800,9 +802,12 @@ type Neg = {
   creditChange: CreditChange | null;
 };
 
-function fromDetail(d: JobDetail): Neg | null {
+/** `now` is the chain's time (chainTime), 0 while it is not known. */
+function fromDetail(d: JobDetail, now: number): Neg | null {
   const n = d.negotiation;
   if (!n || !d.operator) return null;
+  // past the deadline undelivered work can only be refunded (JobVault refuses a delivery)
+  const late = (d.status === "Funded" || d.status === "InProgress") && now > 0 && Date.parse(d.deadline) <= now;
   const thread = n.thread ?? [];
   const release = thread.find(isRelease);
   const lastAsk = [...thread].reverse().find(isAsk);
@@ -835,7 +840,12 @@ function fromDetail(d: JobDetail): Neg | null {
     }
   } else {
     if (some(n.released)) receipt.push({ label: "Released early", at: d.advance.releasedAt, amount: n.released, to: opName, early: true });
-    if (some(n.inEscrow)) receipt.push({ label: `Settlement, when ${cuName} accepts`, at: null, amount: n.inEscrow, to: opName, pending: true });
+    if (some(n.inEscrow))
+      receipt.push(
+        late
+          ? { label: "Refund, possible now: the deadline has passed", at: null, amount: n.inEscrow, to: cuName, pending: true }
+          : { label: `Settlement, when ${cuName} accepts`, at: null, amount: n.inEscrow, to: opName, pending: true },
+      );
   }
   return {
     jobId: d.jobId,
@@ -851,6 +861,7 @@ function fromDetail(d: JobDetail): Neg | null {
     cap: capFrom ? { amount: capFrom.cap, rateBps: capFrom.rateBps, ...capTerms(d.price, d.budget, capFrom.cap, capFrom.rateBps) } : null,
     walk: n.ifWalkAway,
     idle: earliest && idleAt ? { at: `${idleAt.day}, ${idleAt.time}`, now: earliest.now, rule: earliest.rule, tie: earliest.tie } : null,
+    late,
     records: d.records ?? { operator: null, customer: null },
     thread,
     receipt,
@@ -1033,9 +1044,10 @@ function Track({ n }: { n: Neg }) {
     { label: "Released", done: some(n.released) },
     { label: "Started", done: kinds.has("started") },
     { label: "Delivered", done: kinds.has("delivered") || n.rest.kind === "settled" },
-    { label: n.rest.kind === "refunded" ? "Refunded" : "Settled", done: ended },
+    { label: n.rest.kind === "refunded" || n.late ? "Refunded" : "Settled", done: ended },
   ];
-  const now = steps.findIndex((s, i) => !s.done && steps.slice(i + 1).every((x) => !x.done));
+  // past the deadline the refund is next, and delivery is skipped
+  const now = n.late && !ended ? steps.length - 1 : steps.findIndex((s, i) => !s.done && steps.slice(i + 1).every((x) => !x.done));
   return (
     <ol className="grid grid-cols-3 gap-x-1.5 gap-y-3.5 sm:grid-cols-6" aria-label="Where the job stands">
       {steps.map((s, i) => {
@@ -1109,7 +1121,9 @@ function EscrowBar({ n }: { n: Neg }) {
                 cap > 62 ? "right-1.5 pl-1" : cap > 35 ? "left-1.5 pr-1 max-sm:left-auto max-sm:right-1.5 max-sm:pl-1 max-sm:pr-0" : "left-1.5 pr-1",
               )}
             >
-              cap {n.cap.amount.usdt} · {limitedByTag(n.cap.by)}
+              cap {n.cap.amount.usdt}
+              {/* on a phone the long label can run past the card; the operator card marks the term that binds */}
+              <span className="max-sm:hidden"> · {limitedByTag(n.cap.by)}</span>
             </span>
           </div>
         ) : null}
@@ -1145,7 +1159,11 @@ function Outcome({ n }: { n: Neg }) {
   const op = named(n.operator, "the operator");
   const cu = named(n.customer, "the customer");
   let text: string | null = null;
-  if (n.rest.kind === "escrow") text = walkAwaySentence(op, cu, n.walk, n.idle);
+  if (n.rest.kind === "escrow" && n.late)
+    text =
+      `The deadline passed with the work not delivered, so the job can only be refunded: ${cu} can get back the ${n.rest.amount.usdt} still in escrow now.` +
+      (some(n.released) ? ` At the refund the ${n.released.usdt} released early stays with ${op} and is written off against its Agent ID. Nobody reimburses ${cu}.` : " Nothing was released early.");
+  else if (n.rest.kind === "escrow") text = walkAwaySentence(op, cu, n.walk, n.idle);
   else if (n.rest.kind === "settled")
     text = some(n.released)
       ? `Settled: ${op} got ${n.released.usdt} early and ${n.rest.amount.usdt} at settlement, ${n.price.usdt} in all.`
@@ -1550,23 +1568,30 @@ function candidates(list: JobsList | null): string[] {
     .map((x) => x.id);
 }
 
+// The jobs here can still change (an operator starts work, a deadline passes): read again as often as
+// the other live figures on the home page.
+const LIVE_MS = 15000;
+
 export function Negotiation() {
-  const list = useApi<JobsList>("/api/jobs?limit=50");
+  const list = useApi<JobsList>("/api/jobs?limit=50", LIVE_MS);
   const rules = useApi<Rules>("/api/rules");
   const health = useHealth();
+  const tick = useNow(LIVE_MS);
   const links = !!health && EXPLORER_CHAINS.has(health.chainId);
   const ids = list?.state === "ok" ? candidates(list.data) : [];
-  const d0 = useApi<JobDetail>(ids[0] ? `/api/jobs/${ids[0]}` : null);
-  const d1 = useApi<JobDetail>(ids[1] ? `/api/jobs/${ids[1]}` : null);
-  const d2 = useApi<JobDetail>(ids[2] ? `/api/jobs/${ids[2]}` : null);
+  const d0 = useApi<JobDetail>(ids[0] ? `/api/jobs/${ids[0]}` : null, LIVE_MS);
+  const d1 = useApi<JobDetail>(ids[1] ? `/api/jobs/${ids[1]}` : null, LIVE_MS);
+  const d2 = useApi<JobDetail>(ids[2] ? `/api/jobs/${ids[2]}` : null, LIVE_MS);
   const details = [d0, d1, d2].slice(0, ids.length);
   const loading = !list || list.state === "loading" || details.some((d) => !d || d.state === "loading");
-  let best: JobDetail | null = null;
+  let best: { data: JobDetail; at?: number } | null = null;
   for (const d of details) {
     if (d?.state !== "ok") continue;
-    if (!best || score(d.data) > score(best)) best = d.data;
+    if (!best || score(d.data) > score(best.data)) best = d;
   }
-  const live = best && score(best) > 0 ? fromDetail(best) : null;
+  // time-based states (the idle-claim refund open, the deadline passed) by the chain's clock
+  const now = best ? chainTime(tick, best.data.clock, best.at) : 0;
+  const live = best && score(best.data) > 0 ? fromDetail(atChainTime(best.data, now), now) : null;
   const why: Problem | "none" | null = list?.state === "problem" ? list.problem : "none";
 
   return (

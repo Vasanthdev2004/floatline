@@ -95,7 +95,15 @@ export function TwoStepReceipt({ job, rules, op, cust, now }: { job: JobDetail; 
     } else rows.push({
       key: "settle",
       n: 2,
-      title: job.status === "Created" ? "Settlement, once funded and delivered" : job.status === "Delivered" ? `Settlement, when ${cust} accepts or the review ends` : "Settlement, after delivery",
+      // finalizeDelivery at the review's end only when nothing was disputed
+      title:
+        job.status === "Created"
+          ? "Settlement, once funded and delivered"
+          : job.status === "Delivered"
+            ? job.disputed
+              ? `Settlement, if ${cust} accepts or a ruling settles it`
+              : `Settlement, when ${cust} accepts or the review ends`
+            : "Settlement, after delivery",
       amount: rest,
       to: `JobVault → ${who}`,
       pending: true,

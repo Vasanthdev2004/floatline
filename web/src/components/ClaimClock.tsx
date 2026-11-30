@@ -40,13 +40,13 @@ export function ClaimClock({
       key: "work",
       title: "To the deadline",
       bar: "bg-accent",
-      text: "Once work has started, the escrow stays until delivery. Not delivered by the deadline: the customer can refund what is still in escrow.",
+      text: "Once work has started, the customer cannot refund before the deadline; the operator can still refund at any time. Not delivered by the deadline: the customer can refund what is still in escrow.",
     },
     {
       key: "review",
       title: `${span(review)} review`,
       bar: "bg-muted",
-      text: `After delivery the customer accepts or disputes. A dispute is possible only inside these ${span(review)}; after them the operator can finalize.`,
+      text: `After delivery the customer accepts or disputes. A dispute is possible only inside these ${span(review)}; after them, if the customer did not dispute, the operator can finalize.`,
     },
   ];
   return (
@@ -85,7 +85,7 @@ export function PostingAdvice({ grace, review, className }: { grace: number; rev
     {
       Icon: Scale,
       title: `Dispute junk deliveries within ${span(review)}`,
-      text: `If a delivery misses the brief, dispute it inside the ${span(review)} review. After that the operator can finalize.`,
+      text: `If a delivery misses the brief, dispute it inside the ${span(review)} review. Without a dispute, the operator can finalize after that.`,
     },
     {
       Icon: Timer,
