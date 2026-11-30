@@ -3,8 +3,26 @@
 import { useEffect, useState } from "react";
 import { keccak_256 } from "@noble/hashes/sha3";
 
-// Everything the site shows comes from the Floatline backend's read-only API (backend/README.md).
-// No route takes a name: lookups are by 0x address or job ID only.
+// Everything the site shows comes from the Floatline backend's read-only API (backend/src/api.mjs,
+// served by backend/src/server.mjs). No route takes a name: lookups are by 0x address or job ID only.
+//
+// Routes, and the type each one returns:
+//   GET /health                                         Health
+//   GET /catalog                                        Catalog
+//   GET /api/stats                                      Stats
+//   GET /api/jobs?status=&party=&advance=&limit=&offset= JobsList  (status: open or a JobStatus;
+//                                                                 advance: an AdvanceStatus)
+//   GET /api/jobs/featured                              FeaturedSettlement
+//   GET /api/jobs/:jobId                                JobDetail (the job page and a report page)
+//   GET /api/credit/:address                            Credit
+//   GET /api/rules                                      Rules
+//   GET /api/gate                                       GateInfo
+//   GET /api/quote?operator=&price=&customer=&budget=   Quote
+//   GET /api/reports?limit=                             Reports
+//   GET /api/documents/:hash                            the file's bytes (read with useDocument)
+//   GET /api/pool                                       301 to /api/rules: the pool is gone
+// A failed read answers { ok: false, error, message } with 400, 404, 429, 500 or 503; getJson
+// turns it into a Problem.
 
 // Where the API lives. In development it defaults to the local demo (npm run demo in backend/). A
 // production build without NEXT_PUBLIC_API_URL has no API yet: every read then answers "not deployed",
@@ -13,23 +31,57 @@ export const API_URL = (
   process.env.NEXT_PUBLIC_API_URL || (process.env.NODE_ENV === "development" ? "http://localhost:8787" : "")
 ).replace(/\/+$/, "");
 
+/** A link to a path the API gave (a document's or a note's `url` is a path such as /api/documents/0x…). */
+export const apiHref = (path: string | null | undefined): string | null => (path && API_URL ? `${API_URL}${path}` : null);
+
+/** A token amount: rounded to cents, exact, and in wei (18 decimals). */
 export type Amount = { usdt: string; exact: string; wei: string };
-export type Party = { address: string; agentId: string | null; url: string };
-export type Meta = { indexedThrough?: number; lastSyncAt?: number | string; indexError?: string | null };
+/** An address on chain, with the handle it holds now (for reading only). `url` is null without an explorer. */
+export type Party = { address: string; agentId: string | null; url: string | null };
+/** How fresh the event index is. `lastSyncAt` is in seconds. */
+export type Meta = { indexedThrough?: number | null; lastSyncAt?: number | null; indexError?: string | null };
 
 // Posted: the customer posted the job with the price already in escrow, and no operator has claimed it yet.
 export type JobStatus = "Created" | "Funded" | "InProgress" | "Delivered" | "Accepted" | "Refunded" | "Cancelled" | "Posted";
 
-export type Advance =
-  | { status: "None" }
-  | { status: string; principal: Amount; fee: Amount; rateBps: number };
+/**
+ * The display status of a job's early payment (spec 19, A8). First match wins: WrittenOff (released,
+ * job Refunded), Settled (released, job Accepted), Released, NoRelease (job ended after an ask),
+ * Lapsed (an ask is open but the deadline passed or the work was delivered), Asked (an ask is open),
+ * Declined (the last move was a decline), None. Words for each are in lib/negotiation.ts.
+ */
+export type AdvanceStatus = "None" | "Asked" | "Declined" | "Released" | "Settled" | "WrittenOff" | "Lapsed" | "NoRelease";
+
+/** Which term of min(price × rate, headroom, budget) set the cap. A tie is named budget, then headroom, then rate. */
+export type LimitedBy = "rate" | "headroom" | "budget";
+
+/**
+ * A job's early payment, in short: part of the customer's own escrowed price, released by the
+ * customer. `cap` and `rateBps` are the ones the latest ask or the release carried.
+ */
+export type Advance = {
+  status: AdvanceStatus;
+  asks: number;
+  openAsk: Amount;
+  released: Amount;
+  cap: Amount | null;
+  rateBps: number | null;
+  releasedAt: string | null;
+  releasedTx: string | null;
+  releasedTxUrl: string | null;
+};
+
+/** Only on an Accepted job. `releasedEarly + operatorNet` is the price. */
+export type Settlement = { releasedEarly: Amount; operatorNet: Amount; acceptedByCustomer: boolean; credited: boolean };
+/** Only on a Refunded job. `customerAmount + writtenOff` is the price; `penalty` when the write-off cut the rate. */
+export type Refund = { customerAmount: Amount; writtenOff: Amount; penalty: boolean };
 
 export type Job = {
   jobId: string;
   status: JobStatus;
-  customer?: Party;
+  customer: Party;
   // null on a posted job nobody has claimed yet
-  operator?: Party | null;
+  operator: Party | null;
   price: Amount;
   budget: Amount;
   expensesRecorded: Amount;
@@ -38,97 +90,314 @@ export type Job = {
   deadline: string;
   createdAt: string;
   createdTx: string;
-  createdTxUrl: string;
+  createdTxUrl: string | null;
+  // posted jobs: posted by the customer, then claimed by any other Agent ID holder
+  posted: boolean;
+  claimedAt: string | null;
+  claimedTx: string | null;
+  claimedTxUrl: string | null;
   deliveredAt: string | null;
   disputed: boolean;
   endedAt: string | null;
   endedTx: string | null;
   endedTxUrl: string | null;
   advance: Advance;
-  settlement: null | { poolRepaid: Amount; operatorNet: Amount; acceptedByCustomer: boolean; creditEarned: boolean };
-  // posted jobs: posted by the customer, then claimed by any other Agent ID holder
-  posted?: boolean;
-  claimedAt?: string | null;
-  claimedTx?: string | null;
-  claimedTxUrl?: string | null;
-  // only while the status is Posted: can it still be claimed, and can its operator draw an advance
-  claimable?: boolean;
-  advanceEligibleCustomer?: boolean | null;
+  settlement: Settlement | null;
+  refund: Refund | null;
   // the brief's title, when its terms file is published
-  title?: string | null;
-  // a posted job carries its whole brief, for the board
+  title: string | null;
+  // only while the status is Posted: can it still be claimed, and its whole brief, for the board
+  claimable?: boolean;
   brief?: Brief | null;
 };
 
-/** A published file: the bytes behind a hash on chain (GET /api/documents/:hash). */
+/** A published file: the bytes behind a hash on chain (GET /api/documents/:hash). `url` is a path; see apiHref. */
 export type Doc = { hash: string; size: number; publishedAt: string; url: string };
 /** What a terms file asks for, as the customer wrote it. */
 export type Brief = { title: string | null; deliverable: string | null; acceptanceCriteria: string[]; priceUSDT: string | null; budgetUSDT: string | null };
 export type Documents = { terms: Doc | null; delivery: Doc | null; brief: Brief | null };
 
+/** The operator's rate before and after a credited settlement. */
+export type CreditChange = { beforeBps: number; afterBps: number };
+
 /** GET /api/reports: delivered work whose file is published, newest first. */
-export type ReportRow = Job & { brief: Brief | null; excerpt: string | null; creditChange: { beforeBps: number; afterBps: number } | null };
+export type ReportRow = Job & { brief: Brief | null; excerpt: string | null; creditChange: CreditChange | null };
 export type Reports = Meta & { total: number; reports: ReportRow[] };
 
 export type TimelineEvent = {
   event: string;
   contract: string;
-  at: string;
+  at: string | null;
   block: number;
   logIndex: number;
   tx: string;
-  txUrl: string;
+  txUrl: string | null;
   args: Record<string, unknown>;
 };
 
+// ── the negotiation ──
+
+/**
+ * A move's note, checked by the API against the hash on chain and against the move itself.
+ *   none           no note hash on chain
+ *   not_published  a hash on chain, but nobody has published the file
+ *   mismatch       published, but its jobId, move, askNo or amounts differ from the event (or it is not a
+ *                  note file: mismatches ["format"], no text); show it flagged "does not match this move"
+ *   verified       published and it matches the move
+ * The browser re-hashes the bytes (useDocument(note.hash)) before it shows the text.
+ */
+export type NoteStatus = "none" | "not_published" | "mismatch" | "verified";
+export type NoteMismatch = "format" | "jobId" | "move" | "askNo" | "amountUSDT" | "suggestedUSDT";
+export type Note = {
+  status: NoteStatus;
+  hash: string | null;
+  /** A path, /api/documents/0x…; see apiHref. */
+  url: string | null;
+  text: string | null;
+  /** Present once the file is published. */
+  mismatches?: NoteMismatch[];
+  /** Present when the file parsed as a note: the bytes are the canonical form. */
+  canonical?: boolean;
+  publishedAt?: string;
+};
+
+/** How an ask ended: open (can still be answered), replaced by a newer ask, declined, released, or lapsed. */
+export type AskOutcome = "open" | "replaced" | "declined" | "released" | "lapsed";
+
+type MoveBase = {
+  type: "move";
+  askNo: number;
+  actor: Party;
+  amount: Amount;
+  note: Note;
+  at: string | null;
+  block: number;
+  logIndex: number;
+  tx: string;
+  txUrl: string | null;
+};
+/** The operator asks for `amount` early. `cap` and `rateBps` are JobVault's at that block. */
+export type AskMove = MoveBase & {
+  kind: "ask";
+  role: "operator";
+  cap: Amount;
+  rateBps: number;
+  outcome: AskOutcome;
+  /** The ask is at exactly the amount the customer's last decline suggested. */
+  acceptsSuggestion: boolean;
+  label: "Replaced" | "Lapsed" | "Accepted the suggestion" | `Ask #${number}`;
+};
+/** The customer declines ask `askNo`, maybe suggesting a lower amount. A decline carries no cap or rate. */
+export type DeclineMove = MoveBase & {
+  kind: "decline";
+  role: "customer";
+  cap: null;
+  rateBps: null;
+  /** The amount asked; the same as `amount`. */
+  asked: Amount;
+  suggested: Amount | null;
+  label: "Declined" | `Suggested ${string}`;
+};
+/** The customer releases `amount` of ask `askNo` from escrow to the operator. `cap` is the cap before the money moved. */
+export type ReleaseMove = MoveBase & {
+  kind: "release";
+  role: "customer";
+  cap: Amount;
+  rateBps: number;
+  asked: Amount;
+  /** Less than the ask was released. */
+  part: boolean;
+  label: "Released all" | "Released part";
+};
+export type ThreadMove = AskMove | DeclineMove | ReleaseMove;
+export type MoveKind = ThreadMove["kind"];
+
+type SystemBase = { type: "system"; at: string | null; block: number; logIndex: number; tx: string; txUrl: string | null };
+/** A line in the thread for something other than a negotiation move. */
+export type ThreadSystem = SystemBase &
+  (
+    | { kind: "funded"; amount: Amount }
+    | { kind: "started" }
+    | { kind: "delivered" }
+    | { kind: "disputed" }
+    | { kind: "ruling"; refunded: boolean }
+    | { kind: "settled"; releasedEarly: Amount; operatorNet: Amount }
+    | { kind: "refunded"; customerAmount: Amount }
+    | { kind: "writtenOff"; amount: Amount; penalty: boolean }
+  );
+export type SystemKind = ThreadSystem["kind"];
+/** The thread, in chain order: every ask, decline and release, with system lines between them. */
+export type ThreadEntry = ThreadMove | ThreadSystem;
+
+/** Why no ask is possible now (spec 19, A5); 0 means an ask is possible. Words in lib/negotiation.ts. */
+export type AskBlocker = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+/** Why no release is possible now (spec 19, A5); 0 means a release is possible. */
+export type ReleaseBlocker = 0 | 1 | 2 | 3 | 4 | 6 | 8 | 9;
+
+/**
+ * JobVault.releasable, read live. `cap` = min(byRate, headroom, budget). A release of the open ask can
+ * be from `minRelease` to `maxRelease` (both 0 when no release is possible). On a job that is not
+ * Funded or InProgress (askBlocker 1 or 2) every amount is 0 and `limitedBy` is null.
+ */
+export type Releasable = {
+  cap: Amount;
+  byRate: Amount;
+  headroom: Amount;
+  budget: Amount;
+  rateBps: number;
+  minRelease: Amount;
+  maxRelease: Amount;
+  askBlocker: AskBlocker;
+  releaseBlocker: ReleaseBlocker;
+  askBlockedBecause: string | null;
+  releaseBlockedBecause: string | null;
+  limitedBy: LimitedBy | null;
+};
+
+/** What each side would end with if the operator walked away now. */
+export type WalkAway = { customerRecovers: Amount; keptByOperator: Amount };
+
+export type Negotiation = {
+  status: AdvanceStatus;
+  asks: number;
+  maxAsks: number;
+  openAsk: Amount;
+  /** The number of the open ask; null when none is open. */
+  openAskNo: number | null;
+  released: Amount;
+  /** What JobVault still holds for this job: 0 once it has ended. */
+  inEscrow: Amount;
+  /** Only while the job is Funded, InProgress or Delivered. */
+  ifWalkAway: WalkAway | null;
+  /** null when the live read failed. */
+  releasableNow: Releasable | null;
+  thread: ThreadEntry[];
+};
+
+/** The operator's Agent ID record, by the ID snapshotted on the job (the one the cap uses). */
+export type OperatorRecord = {
+  agentIdHash: string;
+  rateBps: number;
+  limit: Amount;
+  headroom: Amount;
+  outstanding: Amount;
+  lostPrincipal: Amount;
+  creditedSettlements: number;
+  creditedFromCustomers: number;
+  settledWithRelease: number;
+  settledJobs: number;
+  writeOffs: number;
+  penalties: number;
+};
+/** The customer's side of an Agent ID: what it did as a customer, credits it granted, write-offs it took. */
+export type CustomerRecord = {
+  agentIdHash: string;
+  jobsFundedOrPosted: number;
+  accepted: number;
+  finalized: number;
+  disputed: number;
+  refunded: number;
+  declines: number;
+  releasesGranted: number;
+  releasedTotal: Amount;
+  creditsGranted: number;
+  writeOffs: number;
+  lostPrincipal: Amount;
+};
+/** operator is null on a posted job nobody has claimed. */
+export type Records = { operator: OperatorRecord | null; customer: CustomerRecord | null };
+
+/** One USDT transfer inside a transaction, in log order, with the job's parties named. */
+export type TransferLabel = "JobVault" | "Operator" | "Customer";
+export type Transfer = {
+  order: number;
+  logIndex: number;
+  from: string;
+  fromLabel: TransferLabel | null;
+  to: string;
+  toLabel: TransferLabel | null;
+  amount: Amount;
+};
+export type ReceiptStep = { kind: "release" | "settlement" | "refund"; tx: string; txUrl: string | null; at: string | null; transfers: Transfer[] };
+/**
+ * How the money left JobVault on an ended job: the early release (if any), then the settlement or
+ * refund. `tx`, `at` and `transfers` are the last step's. `paidOut` sums what left JobVault across
+ * the steps; `addsUpToPrice` says it equals the price.
+ */
 export type Receipt = {
   kind: "settlement" | "refund";
   tx: string;
-  txUrl: string;
-  at: string;
-  transfers: { order: number; logIndex: number; from: string; fromLabel: string | null; to: string; toLabel: string | null; amount: Amount }[];
-  poolPaidFirst: boolean | null;
+  txUrl: string | null;
+  at: string | null;
+  transfers: Transfer[];
+  steps: ReceiptStep[];
+  paidOut: Amount;
+  addsUpToPrice: boolean;
 };
 
-export type JobDetail = Job & Meta & {
-  operatorAgentIdHash: string;
-  customerAgentIdHash: string;
-  timeline: TimelineEvent[];
-  receipt: Receipt | null;
-  creditChange?: { beforeBps: number; afterBps: number } | null;
-  documents?: Documents;
-};
+export type JobDetail = Job &
+  Meta & {
+    operatorAgentIdHash: string | null;
+    customerAgentIdHash: string | null;
+    negotiation: Negotiation;
+    records: Records;
+    timeline: TimelineEvent[];
+    receipt: Receipt | null;
+    creditChange: CreditChange | null;
+    documents: Documents;
+  };
 
 export type FeaturedSettlement = Meta & { job: JobDetail | null };
 
 export type JobsList = Meta & { total: number; limit: number; offset: number; jobs: Job[] };
 
 export type Stats = Meta & {
-  jobs: { total: number; byStatus: Record<JobStatus, number> };
+  jobs: { total: number; byStatus: Record<JobStatus, number>; byAdvanceStatus: Record<AdvanceStatus, number> };
   holdersInteracted: number;
   gate: { count: number; target: number; reached: boolean };
-  advances: { issued: number; repaid: number; writtenOff: number; principalIssued: Amount; principalRepaid: Amount; feesPaid: Amount; principalWrittenOff: Amount };
+  advances: {
+    jobsWithAsk: number;
+    asks: number;
+    declines: number;
+    declinesWithSuggestion: number;
+    releases: number;
+    releasesInFull: number;
+    settled: number;
+    writtenOff: number;
+    penalties: number;
+    released: Amount;
+    releasedThenSettled: Amount;
+    principalWrittenOff: Amount;
+    /** Released on jobs still Funded, InProgress or Delivered. */
+    outstanding: Amount;
+  };
   settledVolume: Amount;
-  pool: { capital: Amount; outstanding: Amount; lifetimeWrittenOff: Amount; reserve: Amount; lending: boolean; acceptingJobs: boolean };
+  vault: { escrowed: Amount; outstanding: Amount; lifetimeWrittenOff: Amount; acceptingJobs: boolean };
 };
 
+/** The transaction that first counted a wallet (spec 19, A7). */
+export type QualifyingEvent = "JobCreated" | "JobPosted" | "JobFunded" | "JobClaimed" | "AdvanceRequested" | "AdvanceReleased";
+
 /**
- * GET /api/gate: distinct Agent ID holders that called JobVault or FloatPool inside the submission window.
- * `firstTx` is the holder's first counted transaction (From is the holder, To is `firstTxContract`), so a
- * row can be checked on the explorer alone. The fields marked optional are absent from an older API.
+ * GET /api/gate: distinct wallets JobVault itself proved to hold an Agent ID, by a successful
+ * transaction they sent directly to JobVault inside the window. `firstTx` is the wallet's first
+ * counted transaction (From is the wallet, To is JobVault), so a row can be checked on the explorer
+ * alone. `agentIdHash` is the Agent ID JobVault checked then; `agentId` is the handle now, for reading.
  */
 export type GateHolder = {
   address: string;
   agentId: string | null;
+  agentIdHash: string | null;
+  qualifiedBy: QualifyingEvent;
   firstInteraction: string | null;
   transactions: number;
-  url: string;
-  team: string | null;
-  firstTx?: string;
-  firstTxUrl?: string | null;
-  firstBlock?: number;
-  firstTxContract?: "JobVault" | "FloatPool";
-  agentIdCheckedAt?: string | null;
+  url: string | null;
+  /** Team wallets are flagged, never dropped: the count is the same either way. */
+  team: "team member" | null;
+  firstTx: string;
+  firstTxUrl: string | null;
+  firstBlock: number;
+  firstTxContract: "JobVault";
 };
 export type GateInfo = Meta & {
   chainId: number;
@@ -137,102 +406,145 @@ export type GateInfo = Meta & {
   reached: boolean;
   window: { start: string | null; end: string | null };
   contracts: string[];
-  contractLinks?: { name: string; address: string; url: string | null }[];
+  contractLinks: { name: string; address: string; url: string | null }[];
   cumulativeByDay: { date: string; count: number }[];
   holders: GateHolder[];
-  outsideTeam?: number;
-  /** Senders the registry said hold no Agent ID. */
-  sendersWithoutAgentId: number;
-  /** Senders the registry could not be read for and had never answered for: in neither number, asked again next time. */
-  holderLookupUnavailable?: number;
+  /** Counted wallets that are not flagged as team. */
+  outsideTeam: number;
+  /** Wallets that sent a successful transaction to JobVault in the window but made no qualifying call. */
+  sendersNotCounted: number;
+  /** Successful transactions in the window that reached JobVault through another contract. */
+  indirectCalls: number;
   method: string;
 };
 
-export type Credit = Meta & {
-  address: string;
-  url: string;
-  hasAgentId: boolean;
-  note?: string;
-  agentId?: string | null;
-  agentIdHash?: string;
-  rateBps?: number;
-  limit?: Amount;
-  headroom?: Amount;
-  outstanding?: Amount;
-  lostPrincipal?: Amount;
-  creditedRepayments?: number;
-  repayments?: number;
-  writeOffs?: number;
-  writeOffsAsCustomer?: number;
-  advanceEligibleAsCustomer?: boolean;
-  rateHistory?: { rateBps: number; at: string | null; reason: string; tx: string | null; txUrl: string | null; jobId: string | null }[];
-  jobsAsOperator?: Job[];
-  jobsAsCustomer?: Job[];
+/** One step of an operator's rate: the starting rate, then every change and what caused it. */
+export type RatePoint = {
+  rateBps: number;
+  /** Absent on the starting rate. */
+  changePoints?: number;
+  at: string | null;
+  reason: string;
+  tx: string | null;
+  txUrl: string | null;
+  jobId: string | null;
+};
+/** An early release made to this Agent ID as an operator. */
+export type EarlyRelease = {
+  jobId: string;
+  askNo: number;
+  amount: Amount;
+  price: Amount;
+  cap: Amount | null;
+  rateBps: number;
+  customer: Party;
+  status: AdvanceStatus;
+  at: string | null;
+  tx: string;
+  txUrl: string | null;
 };
 
-/** GET /api/quote: what FloatPool would advance on a job the operator has not posted yet. */
+type CreditBase = Meta & { address: string; url: string | null; jobsAsOperator: Job[]; jobsAsCustomer: Job[] };
+type CreditRecord = {
+  agentIdHash: string;
+  rateBps: number;
+  limit: Amount;
+  headroom: Amount;
+  outstanding: Amount;
+  lostPrincipal: Amount;
+  creditedRepayments: number;
+  creditedFromCustomers: number;
+  repayments: number;
+  settledJobs: number;
+  writeOffs: number;
+  penalties: number;
+  writeOffsAsCustomer: number;
+  asCustomer: CustomerRecord;
+  rateHistory: RatePoint[];
+  earlyReleases: EarlyRelease[];
+};
+/**
+ * GET /api/credit/:address. Without an Agent ID only the jobs and a `note` come back. The record
+ * fields read as possibly undefined until `hasAgentId` is checked, then as present.
+ */
+export type Credit =
+  | (CreditBase & { hasAgentId: false; agentId: null; note: string } & { [K in keyof CreditRecord]?: undefined })
+  | (CreditBase & { hasAgentId: true; agentId: string | null; note?: undefined } & CreditRecord);
+
+/** Why a quote allows no ask. */
+export type QuoteBlock = "no_agent_id" | "customer_no_agent_id" | "same_agent_id" | "paused" | "price_out_of_range" | "no_headroom" | "too_small";
+
+/**
+ * GET /api/quote: the most a customer could release early on a job this operator has not made yet,
+ * min(price × rate, headroom, budget), on live state. An estimate: the cap is checked again when the
+ * operator asks and when the customer releases, and the customer decides whether to release anything.
+ */
 export type Quote = Meta & {
   operator: Party;
   customer: Party | null;
   price: Amount;
   budget: Amount;
   rateBps: number;
-  steps: { rate: Amount; headroom: Amount; maxAdvance: Amount; budget: Amount };
-  limitedBy: "rate" | "headroom" | "maxAdvance" | "budget";
-  blocked: null | { code: string; message: string };
-  principal: Amount;
-  fee: Amount;
-  atSettlement: { poolRepaid: Amount; operatorNet: Amount };
+  steps: { rate: Amount; headroom: Amount; budget: Amount };
+  limitedBy: LimitedBy;
+  cap: Amount;
+  blocked: null | { code: QuoteBlock; message: string };
+  ifReleasedInFull: { releasedEarly: Amount; atSettlement: Amount };
+  ifWalkAway: WalkAway;
 };
 
-export type Pool = Meta & {
-  floatPool: {
-    address: string; url: string | null; paused: boolean; admin: string; pendingAdmin: string | null; pendingAdminAcceptableAt: string | null;
-    capital: Amount; idle: Amount; outstanding: Amount; lifetimeWrittenOff: Amount; reserve: Amount; exposureUsed: Amount;
-    caps: { maxTotalExposure: Amount; maxAdvance: Amount };
-    queuedCapRaise: null | { maxTotalExposure: Amount; maxAdvance: Amount; executableAt: string };
-    hardCeilings: { maxTotalExposure: Amount; maxAdvance: Amount };
-    perId: {
-      starterLimit: Amount;
-      limitStep: Amount;
-      maxLimit: Amount;
-      minAdvance: Amount;
-      minCreditPrincipal: Amount;
-      pairCreditCap: number;
-      startingRateBps: number;
-      stepBps: number;
-      penaltyBps: number;
-      floorBps: number;
-      capBps: number;
-      feeBps: number;
-    };
-  };
+/** GET /api/rules: the limits JobVault enforces, the formulas, and what the Safe can and cannot do. */
+export type Rules = Meta & {
   jobVault: {
-    address: string; url: string | null; paused: boolean; admin: string; pendingAdmin: string | null; pendingAdminAcceptableAt: string | null;
-    escrowed: Amount; jobPrice: { min: Amount; max: Amount; hardCeiling: Amount }; reviewPeriodSeconds: number;
+    address: string;
+    url: string | null;
+    paused: boolean;
+    admin: string;
+    pendingAdmin: string | null;
+    pendingAdminAcceptableAt: string | null;
+    escrowed: Amount;
+    outstanding: Amount;
+    lifetimeWrittenOff: Amount;
+    jobPrice: { min: Amount; max: Amount; hardCeiling: Amount };
+    deadlineDelaySeconds: { min: number; max: number };
+    reviewPeriodSeconds: number;
+    adminTransferDelaySeconds: number;
+    maxActiveClaims: number;
   };
-  safe: { address: string; url: string | null; sameAdminOnBoth: boolean };
-  advanceEligibleCustomers: { address: string; agentId: string | null; url: string; since: string; tx: string; txUrl: string }[];
+  perId: {
+    starterLimit: Amount;
+    limitStep: Amount;
+    maxLimit: Amount;
+    minAdvance: Amount;
+    minCreditPrincipal: Amount;
+    pairCreditCap: number;
+    maxCreditsGranted: number;
+    startingRateBps: number;
+    stepBps: number;
+    penaltyBps: number;
+    floorBps: number;
+    capBps: number;
+  };
+  negotiation: { maxAsks: number; minReleaseBps: number; minAdvance: Amount; releasesPerJob: number };
+  formulas: { rate: string; limit: string; headroom: string; cap: string; release: string; credit: string; penalty: string };
+  safe: { address: string; url: string | null; powers: { function: string; limit: string }[]; cannot: string[] };
+  /** Who signs each exit (spec 19, A12). */
+  signers: { release: string; accept: string; finalize: string; disputeRuling: string; refund: string; cancel: string; cancelPosted: string };
+  /** "Floatline charges no protocol fee; each user pays BSC network gas." */
+  fees: string;
   token: { symbol: string; address: string; decimals: number };
   registry: string;
 };
 
-/** GET /api/pool/history: every pool event that moves money, oldest first, with the totals after it. */
-export type PoolPoint = {
-  at: string;
-  block: number;
-  event: "Deposited" | "Withdrawn" | "AdvanceIssued" | "AdvanceRepaid" | "AdvanceWrittenOff";
-  jobId: string | null;
-  tx: string;
-  txUrl: string | null;
-  amount: Amount;
-  capital: Amount;
-  outstanding: Amount;
-  writtenOff: Amount;
+export type Dataset = { id: string; title: string; description: string; priceUSDT: string; payTo: string };
+export type Catalog = {
+  chainId: number;
+  token: { symbol: string; address: string; decimals: number };
+  payTo: string;
+  minConfirmations: number;
+  howToBuy: string;
+  datasets: Dataset[];
 };
-export type PoolHistory = Meta & { points: PoolPoint[] };
-
-export type Catalog = { chainId: number; payTo: string | null; minConfirmations: number };
 
 export type Problem = "not_deployed" | "index_unavailable" | "unreachable" | "not_found" | "bad_request" | "error";
 
@@ -267,7 +579,7 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<Lo
 }
 
 // Reads are shared: several parts of one page asking for the same path within a few seconds get the
-// same request (the home page has three readers of /api/pool), so a page never floods the API.
+// same request (the home page has several readers of /api/stats and /api/rules), so a page never floods the API.
 const shared = new Map<string, { at: number; p: Promise<Loaded<unknown>> }>();
 function readShared<T>(path: string, maxAgeMs = 3000): Promise<Loaded<T>> {
   const now = Date.now();
@@ -336,8 +648,9 @@ export function ago(iso: string | null | undefined, now: number): string {
 const hex = (b: Uint8Array) => `0x${Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")}`;
 
 /**
- * A published file, fetched and hashed here in the browser. `matches` says whether its keccak256 is
- * the hash the chain carries, so a reader never has to trust the server for what it shows.
+ * A published file (terms, delivery or a negotiation note), fetched and hashed here in the browser.
+ * `matches` says whether its keccak256 is the hash the chain carries, so a reader never has to trust
+ * the server for what it shows.
  */
 export type CheckedDoc = { state: "loading" } | { state: "missing" } | { state: "error" } | { state: "ok"; text: string; size: number; matches: boolean; got: string };
 export function useDocument(hash: string | null | undefined): CheckedDoc | null {
@@ -368,7 +681,15 @@ export function short(hex: string | null | undefined, head = 6, tail = 4): strin
   return hex.length <= head + tail + 1 ? hex : `${hex.slice(0, head)}…${hex.slice(-tail)}`;
 }
 
-export type Health = { ok: boolean; chainId: number; contractsDeployed: boolean; index?: { indexedThrough?: number; lastSyncAt?: number; indexError?: string | null } };
+export type Health = {
+  ok: boolean;
+  chainId: number;
+  contractsDeployed: boolean;
+  merchantConfigured: boolean;
+  datasets: number;
+  /** null when JobVault is not deployed. */
+  index: { indexedThrough: number | null; lastSyncAt: number | null; indexError: string | null } | null;
+};
 
 /** The network the API reads, named as it is: never claims mainnet when it is a local chain. */
 export const NETWORK: Record<number, string> = { 56: "BSC mainnet", 97: "BSC testnet", 31337: "Local devnet" };
@@ -394,9 +715,9 @@ export function when(iso: string | null | undefined): string {
   return d.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) + " UTC";
 }
 
-export const pct = (bps: number | undefined) => (typeof bps === "number" ? `${(bps / 100).toFixed(bps % 100 ? 1 : 0)}%` : "");
+export const pct = (bps: number | null | undefined) => (typeof bps === "number" ? `${(bps / 100).toFixed(bps % 100 ? 1 : 0)}%` : "");
 
-// An amount worked out from two the API gave (advance + net), in the API's own shape.
+// An amount worked out from two the API gave (released early + net), in the API's own shape.
 export function amountFromWei(wei: bigint): Amount {
   const unit = 10n ** 18n;
   const cents = (wei + unit / 200n) / (unit / 100n);
