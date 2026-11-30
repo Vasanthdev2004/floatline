@@ -8,6 +8,6 @@ export { Section, Micro, TwoTone, SplitHeader, Panel, PageHeader, Leader, delay 
 export { Gate, Waiting, Skeleton } from "./states";
 export { JobsTable } from "./jobs-table";
 export { RiskNotice, RISKS } from "./risk";
-export { NetworkChip, useHealth } from "./network";
+export { NetworkChip, useFreshness, useHealth, type Freshness } from "./network";
 export { ThemeToggle, useTheme, setTheme } from "./theme";
 export type { Theme } from "./theme";

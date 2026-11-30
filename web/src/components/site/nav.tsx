@@ -4,9 +4,9 @@ import NumberFlow from "@number-flow/react";
 import { AnimatePresence, LayoutGroup, MotionConfig, motion } from "motion/react";
 import { ArrowUpRight, Menu, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { Button, useHealth } from "@/components/ds";
+import { Button, useFreshness } from "@/components/ds";
 import { ThemeToggle } from "@/components/ds/theme";
-import { networkName } from "@/lib/api";
+import { ago, networkName, useNow } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 // The header. At the top of a page it is a plain row on the page's own ground, its ends on the
@@ -47,16 +47,30 @@ export function Logo({ className }: { className?: string }) {
   );
 }
 
-/** Which chain the site reads, whether the index is healthy, and the block it has read up to. */
+/**
+ * Which chain the site reads, the block it has read up to, and whether that is still current. While
+ * all is well the rolling block number is the only sign of life. When the index has not synced for a
+ * few minutes it says when it last did, and when the API stops answering it says so: the figures on
+ * screen are then from the last answer.
+ */
 function Network({ className }: { className?: string }) {
-  const h = useHealth();
+  const { health: h, state, okAt, syncedAt } = useFreshness();
+  const now = useNow(5000);
   if (!h) return null;
   const bad = Boolean(h.index?.indexError);
   const block = h.index?.indexedThrough;
+  const iso = (ms: number | null) => (ms ? new Date(ms).toISOString() : null);
+  const lag =
+    state === "offline"
+      ? { word: "Reconnecting", why: `The API stopped answering; these figures are from ${ago(iso(okAt), now) || "the last answer"}` }
+      : state === "behind"
+        ? { word: `Synced ${ago(iso(syncedAt), now)}`, why: "The index has not synced for a few minutes" }
+        : null;
   return (
     <span
+      role="status"
       className={cn("t-micro inline-flex h-8 items-center gap-2 whitespace-nowrap rounded-full px-2.5 text-faint", className)}
-      title={`Chain ${h.chainId}${typeof block === "number" ? `, indexed to block ${block.toLocaleString("en-US")}` : ""}${bad ? ", the last sync failed" : ""}`}
+      title={`Chain ${h.chainId}${typeof block === "number" ? `, indexed to block ${block.toLocaleString("en-US")}` : ""}${bad ? ", the last sync failed" : ""}${lag ? `. ${lag.why}.` : ""}`}
     >
       {networkName(h.chainId)}
       {typeof block === "number" ? (
@@ -70,7 +84,16 @@ function Network({ className }: { className?: string }) {
           </span>
         </>
       ) : null}
-      {bad ? <span className="text-danger">Sync failed</span> : null}
+      {lag ? (
+        <span className="inline-flex items-center gap-2 text-muted">
+          <span aria-hidden className="text-line-strong">
+            ·
+          </span>
+          {lag.word}
+        </span>
+      ) : bad ? (
+        <span className="text-danger">Sync failed</span>
+      ) : null}
     </span>
   );
 }
