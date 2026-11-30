@@ -33,7 +33,14 @@ merchant address is set, and the `/api/*` routes answer `503 not_deployed`.
 
 **Read this before deploying.** Many public BSC nodes keep event logs for only a few hours and
 answer older queries with an empty list, not an error. Measured on 27 Nov 2026:
-`bsc-rpc.publicnode.com` served logs for roughly the last 3 to 5 hours.
+`bsc-rpc.publicnode.com` served logs for roughly the last 3 to 5 hours. On 30 Nov 2026 it
+served about the last 100,000 blocks (about 12 hours) and nothing 110,000 blocks back, so the
+window moves.
+
+`bsc-dataseed.bnbchain.org` refuses `eth_getLogs` outright: on 30 Nov 2026 it answered
+`-32005 limit exceeded` even for a single block, while `eth_call` worked. That is why
+`rpcUrls` in the config lists publicnode first: with the dataseed node first, every log query
+spends a failed round trip before falling back.
 
 What that means here:
 

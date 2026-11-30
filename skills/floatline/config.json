@@ -2,8 +2,8 @@
   "chainId": 56,
   "chainName": "BNB Smart Chain",
   "rpcUrls": [
-    "https://bsc-dataseed.bnbchain.org",
-    "https://bsc-rpc.publicnode.com"
+    "https://bsc-rpc.publicnode.com",
+    "https://bsc-dataseed.bnbchain.org"
   ],
   "logsRpcUrls": [],
   "explorer": "https://bscscan.com",

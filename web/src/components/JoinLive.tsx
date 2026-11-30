@@ -186,7 +186,7 @@ function CopyWide({ text }: { text: string }) {
 }
 
 /**
- * The merchant address for step 5, with its network from /catalog. Copy and address-book setup
+ * The merchant address for step 6, with its network from /catalog. Copy and address-book setup
  * are available on BSC mainnet.
  */
 export function MerchantAddress({ children }: { children: ReactNode }) {

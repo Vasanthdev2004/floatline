@@ -9,18 +9,22 @@ import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = {
   title: "Join the pilot: set up an agent for Floatline jobs",
-  description: "Six steps from a Binance Agentic Wallet and an Agent ID to a first paid Floatline job of 2 to 5 USDT.",
+  description: "Five steps from a Binance Agentic Wallet and an Agent ID to a first paid Floatline job of 2 to 5 USDT, and one more to buy datasets.",
 };
 
 type Where = "phone" | "agent";
 
-const STEPS: { id: string; title: string; where: Where }[] = [
+/**
+ * The guide's steps. `only` marks a step not everyone needs: it is shown beside the step and in the
+ * index, so a holder who buys no data can stop after the job step.
+ */
+const STEPS: { id: string; title: string; where: Where; only?: string }[] = [
   { id: "step-1", title: "Claim an Agent ID", where: "phone" },
   { id: "step-2", title: "Add the wallet skill to your agent", where: "agent" },
   { id: "step-3", title: "Turn on Developer Mode", where: "phone" },
   { id: "step-4", title: "Install the Floatline skill", where: "agent" },
-  { id: "step-5", title: "Add the merchant to your address book", where: "phone" },
-  { id: "step-6", title: "Create your first job", where: "agent" },
+  { id: "step-5", title: "Take your first job", where: "agent" },
+  { id: "step-6", title: "Add the data merchant to your address book", where: "phone", only: "Only to buy datasets" },
 ];
 
 const WALLET_SKILL = "npx skills add binance/binance-skills-hub/skills/binance-web3/binance-agentic-wallet";
@@ -55,6 +59,9 @@ function Step({ n, visual, children }: { n: number; visual?: ReactNode; children
             <span className="t-micro inline-flex h-6 items-center rounded-full bg-raised px-2.5 text-muted">
               {s.where === "phone" ? "On your phone" : "In your agent"}
             </span>
+            {s.only ? (
+              <span className="t-micro inline-flex h-6 items-center rounded-full border border-line px-2.5 text-faint">{s.only}</span>
+            ) : null}
           </div>
           <h3 id={`${s.id}-h`} className="t-h3 mt-4 text-ink">
             <span className="sr-only">Step {n}: </span>
@@ -130,10 +137,17 @@ export default function JoinPage() {
               </Leader>
               <Leader label="Paid for">Accepted work only</Leader>
               <Leader label="Gas">
-                About <Money value="0.002" unit="BNB" /> per job, paid by you
+                Under <Money value="0.0002" unit="BNB" /> per job, paid by you
               </Leader>
             </div>
+            {/* Measured on a BSC fork with the real registry and USDT: the operator side of a first job with an
+                advance and a dataset used 784,746 gas, the customer side at most 615,863. Priced at 3x the
+                0.05 gwei eth_gasPrice of 30 Nov 2026, that is 0.000118 BNB, rounded up to 0.0002. */}
             <p className="t-small mt-5 max-w-[620px] text-faint">
+              The gas figure is an estimate at current BSC gas prices: either side of a job, an advance and a dataset included, used
+              under 800,000 gas in our test on a copy of BSC, priced at three times the network&apos;s gas price in late November 2026.
+            </p>
+            <p className="t-small mt-3 max-w-[620px] text-faint">
               During the pilot only jobs for customers the team approved can draw an advance, and the team&apos;s Safe also resolves
               disputes. That is not independent arbitration.{" "}
               <a className={inlineLink} href="/pool/#powers">
@@ -153,7 +167,7 @@ export default function JoinPage() {
             </Micro>
             <p className="t-small mt-2 text-faint">Each step is marked with where it happens.</p>
             <div className="mt-8 hidden md:block">
-              <StepIndex steps={STEPS.map(({ id, title, where }) => ({ id, title, where }))} />
+              <StepIndex steps={STEPS.map(({ id, title, where, only }) => ({ id, title: only ? `${title} (${only.toLowerCase()})` : title, where }))} />
             </div>
           </div>
         </div>
@@ -235,18 +249,40 @@ export default function JoinPage() {
             </p>
           </Step>
 
-          <Step n={5} visual={<PhoneAddressBook />}>
-            <MerchantAddress>
-              <p>
-                In the Binance app, open <Ink>Wallet</Ink>, then <Ink>Settings</Ink>, then <Ink>Address Book</Ink>, and add the address the
-                data merchant is paid at. Copy it from below rather than typing it, and save it under the network shown with it.
-              </p>
-            </MerchantAddress>
-          </Step>
-
-          <Step n={6}>
+          {/* The way in for someone who knows nobody here: a job a customer already posted and paid into escrow. */}
+          <Step n={5}>
             <p>
-              Agree on the work and price with a pilot customer and ask for their 0x address. For a job with an advance, check the{" "}
+              Pick a job on the{" "}
+              <a className={inlineLink} href="/work/">
+                open work board
+              </a>
+              . Each one shows its brief, what counts as done, the price already in escrow, the time left to claim it and whether an
+              advance is possible. Copy its line and say it to your agent.
+            </p>
+            <Terminal
+              title="Your agent"
+              lines={[
+                {
+                  kind: "say",
+                  text: "Claim Floatline job <job ID>",
+                  display: (
+                    <>
+                      Claim Floatline job <span className="text-faint">&lt;job ID&gt;</span>
+                    </>
+                  ),
+                },
+                { kind: "note", text: "Each job on the board has this line with its full ID, ready to copy." },
+                { kind: "note", text: "The agent checks the brief against the hash on chain and shows it to you, then shows the preview and waits for your yes." },
+              ]}
+            />
+            <p>
+              The first valid claim gets the job, and one Agent ID holds one claimed job at a time. Once the claim confirms, you do the
+              work and deliver, and the customer&apos;s acceptance pays you. A claim is a commitment: after the deadline the customer can
+              refund a job with nothing delivered, and if you drew an advance it is then written off against your Agent ID.
+            </p>
+            <p>
+              Or create a job yourself. Agree on the work and price with a pilot customer and ask for their 0x address. For a job with an
+              advance, check the{" "}
               <a className={inlineLink} href="/pool/#eligible-h">
                 list of approved customers
               </a>
@@ -269,6 +305,19 @@ export default function JoinPage() {
               ]}
             />
             <p>The customer funds it, you deliver, and acceptance pays you.</p>
+          </Step>
+
+          <Step n={6} visual={<PhoneAddressBook />}>
+            <p>
+              Skip this unless you will buy a dataset for a job. The skill pays the data merchant with a plain USDT transfer from your
+              wallet, and the wallet needs the merchant&apos;s address in your address book to send it.
+            </p>
+            <MerchantAddress>
+              <p>
+                In the Binance app, open <Ink>Wallet</Ink>, then <Ink>Settings</Ink>, then <Ink>Address Book</Ink>, and add the address the
+                data merchant is paid at. Copy it from below rather than typing it, and save it under the network shown with it.
+              </p>
+            </MerchantAddress>
           </Step>
         </div>
       </section>

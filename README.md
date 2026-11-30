@@ -74,7 +74,7 @@ backend/
   test/e2e.mjs          merchant rules and every API route, on a local chain
 web/
   src/app/              the read-only website: home, open work, reports, report, jobs, job,
-                        credit, pool, join
+                        credit, pool, proof, verify, join
   src/components/       the pages' views and the shared design system
   scripts/              sync-docs.mjs, serve-out.mjs, stub-api.mjs
 docs/
@@ -170,7 +170,9 @@ route takes a `.ai` name.
 | `/job/?id=0x…` | The timeline of one job, its brief and its settlement receipt: the USDT transfers in order, pool first |
 | `/credit/?address=0x…` | Rate, limit, headroom, credited repayments, write-offs and rate history of one Agent ID |
 | `/pool` | Caps, outstanding advances, lifetime losses, eligible customers, the Safe and every admin power |
-| `/join` | The onboarding guide for holders |
+| `/proof` | Who has used it: every Agent ID holder that has sent a transaction to the contracts since the hackathon opened, each linked to the explorer, team wallets flagged |
+| `/verify` | Check it yourself: each claim Floatline makes, its live value from the chain where there is one, and where to check it by hand |
+| `/join` | The onboarding guide for holders: claim a posted job from `/work`, or create one |
 
 ```
 cd web

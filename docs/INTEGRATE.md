@@ -12,7 +12,10 @@ local chain.
 
 Everything is keyed by Agent ID, not by wallet. The Agent ID is
 `uint256(keccak256(bytes(handle)))` of the raw handle, which is also the registry's ERC-721
-token ID. If the Agent ID moves to another wallet, the record moves with it.
+token ID. `creditOf(wallet)` looks the wallet's Agent ID up in the registry on every call, so
+the record belongs to the ID, never to a wallet address. The live registry rejects transfers
+of an Agent ID: on 30 Nov 2026, a `transferFrom`, `safeTransferFrom` or `approve` simulated
+from a holder's own wallet reverted with `Soulbound()`.
 
 `creditOf(wallet)` returns all of the following in one call. Amounts are USDT with 18 decimals.
 Rates are basis points, where 10000 is 100%.
@@ -189,7 +192,10 @@ struct, and that the example:
 - refuses a wallet with no Agent ID, a new holder, a holder whose only repayment earned no
   credit, a holder with a write-off, and anyone while the registry is down;
 - accepts a holder with one credited repayment, once per Agent ID;
-- follows the Agent ID to a new wallet, for both the join and the write-off.
+- keys the join and the write-off by Agent ID, not wallet: when the test registry puts the
+  same ID in a new wallet, that wallet can neither join again nor leave the write-off behind.
+  The live registry rejects transfers, so this guards the example rather than describing
+  something holders can do.
 
 ```
 cd contracts

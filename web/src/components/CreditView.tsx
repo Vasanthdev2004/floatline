@@ -372,9 +372,10 @@ const SAME_PRICE = 3n * 10n ** 18n;
  * terms now, and its terms after one more credited job. Worked out from FloatPool's rule (rate ×
  * price, capped by the limit left after lifetime losses and by the pool's cap on one advance),
  * assuming nothing else is out on advance and a budget equal to the price. The jobs that moved the
- * terms are linked, so the gain can be traced to the work that earned it.
+ * terms are linked, so each change can be traced to the job behind it. Titled "Terms now", not
+ * "earned": the panel shows credit terms, and nothing here is income.
  */
-function TermsEarned({ c, pool, who }: { c: Credit; pool: FloatPool | null; who: string }) {
+function TermsNow({ c, pool, who }: { c: Credit; pool: FloatPool | null; who: string }) {
   if (!pool || typeof c.rateBps !== "number" || !c.limit) return null;
   const r = pool.perId;
   const credited = c.creditedRepayments ?? 0;
@@ -410,11 +411,11 @@ function TermsEarned({ c, pool, who }: { c: Credit; pool: FloatPool | null; who:
   const moves = (c.rateHistory ?? []).filter((s) => s.jobId && (isCredit(s) || isWriteOff(s)));
 
   return (
-    <section aria-labelledby="earned-h" className="enter mt-10 md:mt-12" style={delay(30)}>
+    <section aria-labelledby="terms-now-h" className="enter mt-10 md:mt-12" style={delay(30)}>
       <Panel>
         <div className="border-b border-line px-6 py-5 md:px-8">
-          <h2 id="earned-h" className="t-h3 text-ink">
-            Terms earned
+          <h2 id="terms-now-h" className="t-h3 text-ink">
+            Terms now
           </h2>
           <p className="t-small mt-1 text-muted">
             What the same {amountFromWei(SAME_PRICE).usdt} USDT job would draw, worked out from FloatPool&apos;s rule with nothing else out on advance.
@@ -449,7 +450,7 @@ function TermsEarned({ c, pool, who }: { c: Credit; pool: FloatPool | null; who:
             <p className="text-ink">
               {diff > 0n ? (
                 <>
-                  {who} draws {amountFromWei(diff).usdt} USDT more on this job than a new Agent ID would, earned on {credited} credited{" "}
+                  {who} draws {amountFromWei(diff).usdt} USDT more on this job than a new Agent ID would, after {credited} credited{" "}
                   {plural(credited, "job", "jobs")}.
                 </>
               ) : diff < 0n ? (
@@ -459,7 +460,7 @@ function TermsEarned({ c, pool, who }: { c: Credit; pool: FloatPool | null; who:
               ) : credited > 0 ? (
                 <>The rate has risen, but on a job this size the pool&apos;s cap on one advance still sets the amount.</>
               ) : (
-                <>Nothing earned yet: these are the starting terms.</>
+                <>No credited jobs yet: these are the starting terms.</>
               )}
             </p>
             <p>
@@ -637,7 +638,7 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
         </Panel>
       </div>
 
-      <TermsEarned c={c} pool={pool} who={who} />
+      <TermsNow c={c} pool={pool} who={who} />
 
       {/* Rate history: the chart, and every change beside it, newest first, linked to its job. */}
       <section aria-labelledby="history-h" className="enter mt-10 md:mt-12" style={delay(60)}>

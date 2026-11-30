@@ -154,7 +154,7 @@ export function PhoneDevMode() {
   );
 }
 
-/** Step 5: the new address book entry, with the merchant address and network the API gives. */
+/** Step 6 (only to buy datasets): the new address book entry, with the merchant address and network the API gives. */
 export function PhoneAddressBook() {
   const got = useApi<Catalog>("/catalog");
   const ok = got?.state === "ok" && got.data.payTo ? got.data : null;

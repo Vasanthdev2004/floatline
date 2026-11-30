@@ -47,7 +47,7 @@ Screen: `/credit/?address=<the agent's address>`.
 > The advance rate and limit belong to the Agent ID. They go up only when a customer accepts a
 > job that had an advance of at least 1 USDT, once per customer. A write-off brings them down.
 
-Point at the Terms earned panel: what a new Agent ID would draw, what this one draws now, and
+Point at the Terms now panel: what a new Agent ID would draw, what this one draws now, and
 what one more credited job would give. Then at the rate history.
 
 ## 2:10 to 2:40 — Who has used it

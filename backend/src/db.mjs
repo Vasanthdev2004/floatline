@@ -1,8 +1,15 @@
 // SQLite storage, using Node's built-in driver (no native module to compile).
 //
-// Everything here is a cache of public chain data plus the merchant's list of redeemed
-// payments. Deleting the file loses nothing but the redemption list; the indexer rebuilds
-// the rest from the deployment block.
+// Most of this is a cache of public chain data. The indexer rebuilds events, jobs and txs
+// from the deployment block, but only through a node that keeps logs back that far
+// (logsRpcUrls); on BSC it stops rather than skip a range it cannot verify. Holder lookups
+// are read again from the registry when they are next needed.
+//
+// Two tables are not on chain, and deleting the file loses them:
+// - redemptions: which payments already released a dataset. Without it a payment could be
+//   redeemed again.
+// - documents: the published terms and delivered files. The chain keeps only their hashes, so
+//   each file has to be published again by someone who still has it.
 
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';

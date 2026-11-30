@@ -175,7 +175,7 @@ export function VerifyView() {
         <Check
           n={5}
           title="Credit follows the Agent ID"
-          claim="Advance rate and limit are earned only when a customer accepts a job with an advance of at least 1 USDT, once per customer. A write-off lowers both. The record stays with the Agent ID if the wallet changes."
+          claim="Advance rate and limit go up only when a customer accepts a job with an advance of at least 1 USDT, once per customer. A write-off lowers the rate, and the lost amount never returns to the limit. The record is kept against the Agent ID, not the wallet address."
           state={p ? "live" : "waiting"}
           links={
             <>

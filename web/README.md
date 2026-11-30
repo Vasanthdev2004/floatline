@@ -52,6 +52,8 @@ Set at build time; see [.env.example](.env.example).
 | `/job/?id=0x…` | The timeline of one job, its brief and its settlement receipt |
 | `/credit/?address=0x…` | Rate, limit, headroom, repayments, write-offs and rate history of one Agent ID |
 | `/pool/` | Caps, outstanding advances, lifetime losses, eligible customers, the Safe, every admin power and the dispute policy |
+| `/proof/` | Who has used it: every Agent ID holder that has sent a transaction to the contracts since the hackathon opened, team wallets flagged |
+| `/verify/` | Check it yourself: each claim, its live value from the chain where there is one, and where to check it by hand |
 | `/join/` | The onboarding guide for holders |
 | `/privacy/`, `/terms/` | What the site reads and keeps, and the terms |
 
@@ -71,7 +73,7 @@ from the repository root into `content/` before every dev and build run, so a ho
 
 ```
 src/app/(site)/        the home page
-src/app/(app)/         jobs, job, credit, pool, join, privacy, terms
+src/app/(app)/         work, reports, report, jobs, job, credit, pool, proof, verify, join, privacy, terms
 src/components/site/   home page sections
 src/components/ds/     shared parts: buttons, money, addresses, status, states, theme
 src/components/        one view per data page
