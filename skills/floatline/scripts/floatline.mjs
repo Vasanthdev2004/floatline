@@ -50,6 +50,8 @@ const VAULT_ABI = parseAbi([
   'function requestAdvance(bytes32 jobId, uint256 amount, bytes32 noteHash) returns (uint8 askNo)',
   'function declineAdvance(bytes32 jobId, uint8 askNo, uint256 suggested, bytes32 noteHash)',
   'function releaseAdvance(bytes32 jobId, uint8 askNo, uint256 amount, bytes32 noteHash)',
+  // the operator takes back its own open ask (A16); it still counts toward MAX_ASKS
+  'function withdrawAsk(bytes32 jobId, uint8 askNo)',
   `function releasable(bytes32 jobId) view returns (${QUOTE_TUPLE})`,
   'function advances(bytes32 jobId) view returns (uint128 openAsk, uint128 released, uint8 asks)',
   // credit, kept per Agent ID
@@ -101,6 +103,10 @@ const VAULT_ABI = parseAbi([
   'function posted(bytes32 jobId) view returns (bool)',
   'function activeClaims(uint256 agentId) view returns (uint256)',
   'function MAX_ACTIVE_CLAIMS() view returns (uint256)',
+  // the idle-claim refund (A15): when a posted job was claimed, and how long its operator has to
+  // start work before the customer may take the full price back
+  'function claimedAt(bytes32 jobId) view returns (uint64)',
+  'function CLAIM_START_GRACE() view returns (uint256)',
   `function getJob(bytes32 jobId) view returns (${JOB_TUPLE})`,
   'function deriveJobId(address operator, bytes32 jobSalt) view returns (bytes32)',
   'function agentIdOf(address account) view returns (uint256)',
@@ -133,6 +139,7 @@ const VAULT_ABI = parseAbi([
   'event DisputeResolved(bytes32 indexed jobId, bool refunded)',
   'event AdvanceRequested(bytes32 indexed jobId, uint256 indexed operatorId, uint8 askNo, uint256 amount, uint256 cap, uint16 rateBps, bytes32 noteHash)',
   'event AdvanceDeclined(bytes32 indexed jobId, uint256 indexed customerId, uint8 askNo, uint256 asked, uint256 suggested, bytes32 noteHash)',
+  'event AdvanceWithdrawn(bytes32 indexed jobId, uint256 indexed operatorId, uint8 askNo, uint256 amount)',
   'event AdvanceReleased(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, uint8 askNo, uint256 amount, uint256 cap, uint16 rateBps, bytes32 noteHash)',
   'event AdvanceSettled(bytes32 indexed jobId, uint256 indexed operatorId, uint256 amount)',
   'event AdvanceWrittenOff(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, uint256 amount, bool penalty)',
@@ -214,7 +221,7 @@ const ERROR_HINTS = {
   RegistryUnavailable: 'The Agent ID registry did not answer. Try again later; nothing was changed.',
   IdentityMismatch: 'A party no longer holds the Agent ID that was recorded when the job was created.',
   SameAgentId: 'Operator and customer are the same Agent ID. A job needs two different holders.',
-  NotAuthorized: 'This wallet is not allowed to make this call on this job: wrong party (only the operator asks; only the customer releases or declines), or too early.',
+  NotAuthorized: 'This wallet is not allowed to make this call on this job: wrong party (only the operator asks or withdraws its ask; only the customer releases or declines), or too early (the customer refunds after the deadline, or an idle claimed posted job 1 hour after the claim).',
   EnforcedPause: 'JobVault is paused (the team\'s emergency stop): no new jobs, funding, claims, asks or releases right now. Declines and every exit still work.',
   CapNotSet: 'The contract is not configured yet.',
   JobTooSmall: 'The job price is below the 2.00 USDT minimum.',
@@ -237,8 +244,8 @@ const ERROR_HINTS = {
   NotDisputed: 'This delivery is not disputed.',
   AllowanceNotExact: ([allowance, price] = []) =>
     `JobVault's allowance from this wallet (${usdtArg(allowance)}) is not exactly the price (${usdtArg(price)}). Funding and posting need exactly the price approved: if it is more, set it back to 0 first (calldata revoke), then approve exactly the price.`,
-  NoOpenAsk: 'No ask is open on this job: it was already answered (declined or released), or the operator has not asked. A job has one release.',
-  StaleAsk: 'That ask number is not the current ask: the operator asked again since, which replaced it. Review the current ask with the user (negotiation --job J) before answering.',
+  NoOpenAsk: 'No ask is open on this job: it was already answered (declined or released) or withdrawn by the operator, or the operator has not asked. A job has one release.',
+  StaleAsk: 'That ask number is not the current ask: the operator asked again since, which replaced it. Review the current ask with the user (negotiation --job J) before answering or withdrawing it.',
   AboveAsk: 'The release is more than the operator asked for. A release can be the whole ask or part of it, never more.',
   AskLimit: 'All 3 asks on this job are used. The job still runs to settlement without an early release.',
   DuplicateAdvance: 'Part of the price was already released on this job. A job has one release, so no further ask is possible.',
@@ -368,13 +375,13 @@ const pct = (bps) => `${(Number(bps) / 100).toFixed(2)}%`;
 const iso = (sec) => (Number(sec) === 0 ? null : new Date(Number(sec) * 1000).toISOString());
 const secondsUntil = (sec) => Number(sec) - Math.floor(Date.now() / 1000);
 
-/// "2d 4h", "5h 20m" or "35m": a length of time as the user reads it.
+/// "2d 4h", "5h 20m", "35m" or, under a minute, "40s": a length of time as the user reads it.
 function span(sec) {
   const s = Math.max(0, Math.round(Number(sec)));
   const d = Math.floor(s / 86400);
   const h = Math.floor((s % 86400) / 3600);
   const m = Math.floor((s % 3600) / 60);
-  return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`;
+  return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : s < 60 ? `${s}s` : `${m}m`;
 }
 
 /// Below this much time left before the deadline, an ask or a release carries a warning:
@@ -652,7 +659,7 @@ async function rulesOf(cfg) {
   const c = client(cfg);
   const vault = contractAddress(cfg, 'jobVault');
   const r = (functionName) => c.readContract({ address: vault, abi: VAULT_ABI, functionName });
-  const [minAdvance, creditLine, maxAsks, minReleaseBps, maxCreditsGranted, pairCreditCap, base, growth, penalty, floor, cap, starter, step, maxLimit] = await Promise.all([
+  const [minAdvance, creditLine, maxAsks, minReleaseBps, maxCreditsGranted, pairCreditCap, base, growth, penalty, floor, cap, starter, step, maxLimit, claimGrace, review] = await Promise.all([
     r('MIN_ADVANCE'),
     r('MIN_CREDIT_PRINCIPAL'),
     r('MAX_ASKS'),
@@ -667,6 +674,8 @@ async function rulesOf(cfg) {
     r('STARTER_LIMIT'),
     r('LIMIT_STEP'),
     r('MAX_ID_LIMIT'),
+    r('CLAIM_START_GRACE'),
+    r('REVIEW_PERIOD'),
   ]);
   _rules = {
     minAdvance,
@@ -677,6 +686,10 @@ async function rulesOf(cfg) {
     pairCreditCap: Number(pairCreditCap),
     rate: { base: Number(base), growth: Number(growth), penalty: Number(penalty), floor: Number(floor), cap: Number(cap) },
     limit: { starter, step, max: maxLimit },
+    // seconds: the idle-claim refund opens this long after a claim (A15); the review period
+    // runs this long from delivery
+    claimGrace: Number(claimGrace),
+    review: Number(review),
   };
   return _rules;
 }
@@ -1084,7 +1097,8 @@ function reviewIncomplete(fn, jobId, raw, openAsk) {
 
 /// The early-release state of a job for display: A8's status, with an open ask that can no
 /// longer be answered by a release (delivered, or past the deadline) shown as Lapsed.
-function advanceStatus(status, deadlinePassed, q) {
+/// `closed` says how the last ask was closed when none is open and nothing was released.
+function advanceStatus(status, deadlinePassed, q, closed = null) {
   const released = q.released > 0n;
   if (released && status === 'Refunded') return 'WrittenOff';
   if (released && status === 'Accepted') return 'Settled';
@@ -1093,10 +1107,173 @@ function advanceStatus(status, deadlinePassed, q) {
   if (ended && q.asks > 0) return 'NoRelease';
   if (q.openAsk > 0n && (deadlinePassed || !ASKING.has(status))) return 'Lapsed';
   if (q.openAsk > 0n) return 'Asked';
-  // An ask stays open until it is answered or replaced, so asks without an open ask or a
-  // release on a live job means the last move was a decline.
-  if (q.asks > 0) return 'Declined';
+  // An ask stays open until it is answered, withdrawn or replaced, so asks without an open ask
+  // or a release on a live job means the last move was a decline or a withdrawal (A16). Its
+  // event says which; when it could not be read, the status says both.
+  if (q.asks > 0) {
+    if (closed?.move === 'withdrawn') return 'Withdrawn';
+    if (closed?.move === 'declined') return 'Declined';
+    return 'DeclinedOrWithdrawn';
+  }
   return 'None';
+}
+
+/// Does the last ask need its closing event to be told apart: a live job, asks made, none open
+/// and nothing released.
+const needsCloseLookup = (status, q) => LIVE.has(status) && q.asks > 0 && q.openAsk === 0n && q.released === 0n;
+
+/// How ask `askNo` was closed, from its AdvanceDeclined (customer) or AdvanceWithdrawn
+/// (operator) event, as a move to show. Each closes the ask, so there is at most one of them.
+function closedView(ev, rules) {
+  const x = ev.args;
+  const askNo = Number(x.askNo);
+  if (ev.eventName === 'AdvanceWithdrawn') {
+    const amount = said(x.amount, [rules.creditLine]);
+    return { askNo, move: 'withdrawn', by: 'operator', amount, tx: ev.transactionHash, text: `Ask #${askNo} for ${amount.show} USDT was withdrawn by the operator. No money moved, and it still counts toward the ${rules.maxAsks} asks.` };
+  }
+  const amount = said(x.asked, [rules.creditLine]);
+  const suggested = x.suggested > 0n ? said(x.suggested, [x.asked, rules.creditLine]) : null;
+  return {
+    askNo,
+    move: 'declined',
+    by: 'customer',
+    amount,
+    suggested,
+    tx: ev.transactionHash,
+    text: `Ask #${askNo} for ${amount.show} USDT was declined by the customer${suggested ? `, suggesting ${suggested.show} USDT (not binding)` : ''}. No money moved.`,
+  };
+}
+
+const isClose = (e, askNo) => (e.eventName === 'AdvanceDeclined' || e.eventName === 'AdvanceWithdrawn') && Number(e.args.askNo) === askNo;
+
+/// The closed-ask view from events already read, or, when they lack it, the fallback that
+/// says the ask was declined or withdrawn without guessing which.
+function closedFrom(events, askNo, rules, error = null) {
+  const ev = events.find((e) => isClose(e, askNo));
+  if (ev) return closedView(ev, rules);
+  return {
+    askNo,
+    move: null,
+    text: `Ask #${askNo} is no longer open: the customer declined it or the operator withdrew it. Its event could not be read here${error ? ` (${error})` : ''}; negotiation --job J shows which once the node has the log.`,
+  };
+}
+
+/// Reads how the last ask was closed, only when the job's state needs it. Never throws: a
+/// failed log lookup gives the fallback view.
+async function lastClosed(cfg, jobId, status, q, rules) {
+  if (!needsCloseLookup(status, q)) return null;
+  const askNo = Number(q.asks);
+  try {
+    const { events } = await jobEvents(cfg, jobId, (evs) => evs.some((e) => isClose(e, askNo)));
+    return closedFrom(events, askNo, rules);
+  } catch (err) {
+    return closedFrom([], askNo, rules, err?.shortMessage ?? err?.message ?? String(err));
+  }
+}
+
+/// How many of the job's asks are used, in words. A withdrawn or replaced ask still counts
+/// toward MAX_ASKS (A16). `withdrawn` is the count of withdrawn asks when the events were read.
+function asksUsedText(q, rules, withdrawn = null) {
+  const used = Number(q.asks);
+  const w = withdrawn ? `, ${withdrawn} of them withdrawn` : '';
+  const counts = used > 0 ? ' (a withdrawn or replaced ask still counts)' : '';
+  const left = q.released > 0n ? 'no further ask: a job has one release' : `${Math.max(0, rules.maxAsks - used)} left`;
+  return `${used} of ${rules.maxAsks} asks used${w}${counts}; ${left}.`;
+}
+
+/// The latest block's timestamp: the clock JobVault checks deadlines and the claim grace by.
+async function chainNow(cfg) {
+  return (await client(cfg).getBlock({ blockTag: 'latest' })).timestamp;
+}
+
+/// Whether the job was posted, when it was claimed (0 for a created or unclaimed job) and the
+/// chain's time now: what the idle-claim refund (A15) is decided by.
+async function claimState(cfg, jobId) {
+  const c = client(cfg);
+  const vault = contractAddress(cfg, 'jobVault');
+  const [isPosted, claimedAt, now] = await Promise.all([
+    c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'posted', args: [jobId] }),
+    c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'claimedAt', args: [jobId] }),
+    chainNow(cfg),
+  ]);
+  return { isPosted, claimedAt: BigInt(claimedAt), now };
+}
+
+/// "1 hour", "3 days": a contract period as the user reads it.
+function periodWords(sec) {
+  const s = Number(sec);
+  if (s > 0 && s % 86400 === 0) return `${s / 86400} day${s === 86400 ? '' : 's'}`;
+  if (s > 0 && s % 3600 === 0) return `${s / 3600} hour${s === 3600 ? '' : 's'}`;
+  return span(s);
+}
+
+/// "3-day", "1-hour": a contract period before a noun ("the 3-day review").
+function periodAdjective(sec) {
+  const s = Number(sec);
+  if (s > 0 && s % 86400 === 0) return `${s / 86400}-day`;
+  if (s > 0 && s % 3600 === 0) return `${s / 3600}-hour`;
+  return span(s);
+}
+
+/// What a customer can still do on a funded job before its deadline once the idle-claim refund
+/// does not apply (or never applied): refund after the deadline if nothing was delivered, and
+/// dispute a delivery that fails the written criteria within the review period.
+/// `you` is true when the text is for the customer's own build (the refund it asked for).
+function customerRemedies({ deadline, now, price, released }, rules, you = false) {
+  const [R, back] = saidTogether(said(released, [rules.creditLine]), said(price - released));
+  const left = Number(deadline) - Number(now);
+  const days = periodAdjective(rules.review);
+  const gets = you ? 'refund then: you get back' : 'the customer can refund then and gets back';
+  const steps = [
+    `If nothing is delivered by the deadline (${iso(deadline)}${left > 0 ? `, ${span(left)} from now` : ''}), ${gets} ${
+      released > 0n
+        ? `the ${back.show} USDT still in escrow, and the ${R.show} USDT released early is written off against the operator's Agent ID; nobody reimburses ${you ? 'you' : 'the customer'}`
+        : `the full ${back.show} USDT`
+    }.`,
+    `If a delivery arrives that clearly fails the written criteria, ${you ? 'dispute it' : 'the customer can dispute it'} within the ${days} review that starts at delivery; a timely dispute holds the escrow until ${you ? 'you accept' : 'the customer accepts'}, the operator refunds, or the team's Safe rules.`,
+    'The operator can refund at any time.',
+  ];
+  return { steps, text: steps.join(' ') };
+}
+
+/// The customer's idle-claim refund (A15) on a claimed posted job, by the chain's clock: it
+/// opens CLAIM_START_GRACE after the claim while the job is still Funded (the operator never
+/// called startWork) and nothing was released. null when the job is not a claimed posted job
+/// in its asking window before the deadline (after the deadline the usual refund applies).
+/// `ended` says why it no longer applies, with what the customer can do instead.
+function idleClaimView({ jobId, isPosted, claimedAt, now, j, status, released, customer, you = false }, rules) {
+  if (!isPosted || claimedAt === 0n || !ASKING.has(status) || now >= j.deadline) return null;
+  const P = j.customerPayment;
+  const grace = periodWords(rules.claimGrace);
+  const base = { claimedAt: iso(claimedAt), grace, possibleAt: iso(claimedAt + BigInt(rules.claimGrace)) };
+  if (status === 'InProgress' || released > 0n) {
+    const why =
+      status === 'InProgress'
+        ? `The operator started work (startWork), so the idle-claim refund no longer applies: it covers only a claim left idle, still Funded with nothing released, for ${grace}.`
+        : `Part of the price (${said(released, [rules.creditLine]).show} USDT) was released early, so the idle-claim refund no longer applies: it covers only a claim with nothing released.`;
+    const remedies = customerRemedies({ deadline: j.deadline, now, price: P, released }, rules, you);
+    return { ...base, possible: false, ended: status === 'InProgress' ? 'work started' : 'released early', reason: why, remedies: remedies.steps, text: `${why} ${remedies.text}` };
+  }
+  const opensAt = claimedAt + BigInt(rules.claimGrace);
+  const full = money(P).usdt;
+  if (now >= opensAt) {
+    return {
+      ...base,
+      possible: true,
+      text:
+        `The operator claimed this posted job at ${iso(claimedAt)} and has not started work in the ${grace} since, and nothing was released early. ` +
+        `The customer may refund it now: the full ${full} USDT comes back, nothing is written off, and the job ends. Only if the user wants to; the operator can still start work until the refund confirms.`,
+      command: customer ? `${CLI_PREFIX} calldata refund --job ${jobId} --from ${customer}` : null,
+    };
+  }
+  const wait = Number(opensAt - now);
+  return {
+    ...base,
+    possible: false,
+    timeLeft: span(wait),
+    secondsLeft: wait,
+    text: `The operator claimed this posted job at ${iso(claimedAt)}. If it has not started work and nothing is released by ${iso(opensAt)} (${span(wait)} from now), the customer may refund the full ${full} USDT then. Until then only the operator can refund before the deadline.`,
+  };
 }
 
 /// On a Funded or InProgress job, the chain's clock decides the deadline: releasable reports
@@ -1107,9 +1284,11 @@ function withChainDeadline(view, q) {
   return view;
 }
 
-function advanceView(j, view, q, rules) {
+/// `closed` is how the last ask was closed (lastClosed / closedFrom), when none is open and
+/// nothing was released; `withdrawn` the number of withdrawn asks, when the events were read.
+function advanceView(j, view, q, rules, closed = null, withdrawn = null) {
   const P = j.customerPayment;
-  const status = advanceStatus(view.status, view.deadlinePassed, q);
+  const status = advanceStatus(view.status, view.deadlinePassed, q, closed);
   const inEscrow = view.status === 'Posted' || ['Funded', 'InProgress', 'Delivered'].includes(view.status) ? P - q.released : 0n;
   const filled = Number(q.askBlocker) !== 1 && Number(q.askBlocker) !== 2;
   const out = {
@@ -1117,6 +1296,7 @@ function advanceView(j, view, q, rules) {
     asks: Number(q.asks),
     maxAsks: rules.maxAsks,
     asksLeft: q.released > 0n ? 0 : Math.max(0, rules.maxAsks - Number(q.asks)),
+    asksUsedText: asksUsedText(q, rules, withdrawn),
     openAskNo: q.openAsk > 0n ? Number(q.asks) : null,
     openAsk: q.openAsk > 0n ? said(q.openAsk, [rules.creditLine]) : null,
     released: said(q.released, [rules.creditLine]),
@@ -1131,7 +1311,10 @@ function advanceView(j, view, q, rules) {
     // A decline needs only an open ask on a Funded or InProgress job: it works after the
     // deadline, while paused and whatever the cap.
     canDecline: q.openAsk > 0n && ASKING.has(view.status),
+    // A16: the operator can withdraw its open ask on the same terms as a decline.
+    canWithdraw: q.openAsk > 0n && ASKING.has(view.status),
   };
+  if (closed) out.lastClosed = closed;
   if (Number(q.releaseBlocker) === 0) {
     const lines = [q.minRelease, rules.creditLine, q.openAsk];
     out.releaseRange = { min: said(q.minRelease, lines), max: said(q.maxRelease, lines), all: out.canReleaseAll };
@@ -1167,6 +1350,26 @@ function answerChoices(a, command) {
     });
   }
   return choices;
+}
+
+/// The operator's withdrawal of its open ask (A16), in words. `view` carries deadlinePassed.
+function withdrawOfferText(a, view) {
+  const after = view.deadlinePassed ? ' The deadline has passed, so it can no longer be released anyway: withdrawing only clears it.' : '';
+  return (
+    `The operator can withdraw ask #${a.openAskNo} for ${a.openAsk.show} USDT. No money moves, the customer can then no longer release or decline it, and it still counts toward the ${a.maxAsks} asks. ` +
+    `A withdrawal works after the deadline and while JobVault is paused.${after}`
+  );
+}
+
+/// The operator's "withdraw ask #N" step, offered while its ask is open. Never pushed: only if
+/// the user decides to.
+function withdrawOffer(a, view, command) {
+  return {
+    action: 'withdrawAsk',
+    askNo: a.openAskNo,
+    text: `Withdraw ask #${a.openAskNo}, only if the user decides to. ${withdrawOfferText(a, view)}`,
+    command: command('withdrawAsk', ` --ask-no ${a.openAskNo}`),
+  };
 }
 
 /// The real exits of a Delivered job. Once delivered, the customer can no longer refund it, so
@@ -1258,6 +1461,16 @@ async function postDraft(cfg, opt) {
   const termsFile = opt['terms-file'] ? resolve(opt['terms-file']) : null;
   const flags = postFlags({ price: match.price, budget: match.budget, termsFile, termsHash, deadlineHours: hours, salt, from: customer });
   return { customer, price, budget, termsHash, hours, salt, reused, termsFile, match, limits, flags };
+}
+
+/// Advice for a customer posting a job (A15). The idle-claim refund frees a claim left idle, but
+/// an operator that claims and calls startWork at once keeps the escrow locked until the
+/// deadline even if it never delivers, so the deadline bounds that wait.
+function postDeadlineAdvice(hours, rules) {
+  return (
+    `Choose a short deadline, no longer than the work needs. Why: an operator that claims this job and starts work straight after claiming keeps the escrow locked until the deadline (here ${hours} hours after posting), even if it never delivers; only then can you refund. ` +
+    `If it claims and does not start work within ${periodWords(rules.claimGrace)}, you can take the full price back sooner (the idle-claim refund). If a delivery clearly fails the written criteria, dispute it within the ${periodAdjective(rules.review)} review after delivery.`
+  );
 }
 
 // ── the negotiation: ask (operator), decline and release (customer) ──
@@ -1439,6 +1652,84 @@ async function buildDeclineAdvance(cfg, opt) {
   return { to: contractAddress(cfg, 'jobVault'), abi: VAULT_ABI, args: [jobId, askNo, suggested, noteHash], summary, extra };
 }
 
+/// Whether, and when, the operator may ask again after closing the open ask, from releasable's
+/// askBlocker (a withdrawal leaves the ask count and every other input unchanged).
+function askAgainText(q, rules, view) {
+  const left = Math.max(0, rules.maxAsks - Number(q.asks));
+  switch (Number(q.askBlocker)) {
+    case 0:
+      return `You may ask again later (${left} ask(s) left) while the job is Funded or InProgress and before the deadline (${view.deadline}). A new ask is the user's own decision, never a way to pressure the customer.`;
+    case 3:
+      return 'The deadline has passed, so no new ask is possible on this job: withdrawing only clears this one.';
+    case 5:
+      return `That was the last of the ${rules.maxAsks} asks: no new ask is possible on this job.`;
+    case 6:
+      return `JobVault is paused, so a new ask is possible only once it is not (${left} ask(s) left).`;
+    default:
+      return `No new ask is possible now: ${askBlockerText(q, rules)}`;
+  }
+}
+
+/// The operator takes back its own open ask (A16). It moves no money; the ask still counts
+/// toward MAX_ASKS. Refused before anything is built when the caller is not the operator, the
+/// job cannot have an open ask, none is open, or the open ask is not the number the user named.
+async function buildWithdrawAsk(cfg, opt) {
+  const fn = 'withdrawAsk';
+  const jobId = bytes32(need(opt, 'job'), '--job');
+  if (opt['ask-no'] === undefined || opt['ask-no'] === true || opt.from === undefined || opt.from === true) {
+    throw new UserError(
+      'usage: calldata withdrawAsk --job J --ask-no N --from ME. --ask-no is the number of the open ask the operator is taking back (quote --job J or negotiation --job J shows it), and --from is the operator\'s address. The helper refuses if that is not the open ask.',
+    );
+  }
+  const askNo = askNoOf(opt, fn);
+  const from = addr(opt.from, '--from');
+  const [j, q, rules] = await Promise.all([getJob(cfg, jobId), readQuote(cfg, jobId), rulesOf(cfg)]);
+  const view = withChainDeadline(jobView(jobId, j), q);
+  const refuse = (error, hint, more = {}) => ({ refused: { ok: false, function: fn, jobId, error, hint, ...more } });
+  if (j.operator === ZERO || !sameAddr(from, j.operator)) {
+    const instead = sameAddr(from, j.customer) ? ' As the customer, answer the ask instead (negotiation --job J): release all, release part or decline.' : '';
+    return refuse('not_operator', `Only the job's operator${j.operator === ZERO ? '' : ` (${j.operator})`} can withdraw its ask; ${from} is not the operator. Nothing was built.${instead}`);
+  }
+  if (!ASKING.has(view.status)) {
+    return refuse('not_withdrawable', `The job is ${view.status}: an ask can be withdrawn only while the job is Funded or InProgress.${view.status === 'Delivered' ? ' An open ask lapsed at delivery.' : ''} Nothing was built.`);
+  }
+  if (q.openAsk === 0n) {
+    const why = q.asks === 0 ? 'no ask was made yet' : q.released > 0n ? `ask #${q.asks} was released` : `ask #${q.asks} was already declined or withdrawn`;
+    return refuse('no_open_ask', `No ask is open on this job (${why}). Nothing to withdraw, and nothing was built.`, { asks: Number(q.asks) });
+  }
+  if (Number(q.asks) !== askNo) {
+    return refuse(
+      'stale_ask',
+      `The open ask is #${q.asks} for ${usdtString(q.openAsk)} USDT, not #${askNo}. Nothing was built. Take a fresh look (quote --job J or negotiation --job J) and build this again with --ask-no ${q.asks} only if the user wants to withdraw that ask.`,
+      { currentAsk: { askNo: Number(q.asks), amount: money(q.openAsk) }, givenAskNo: askNo },
+    );
+  }
+  const used = Number(q.asks);
+  const left = Math.max(0, rules.maxAsks - used);
+  const amount = said(q.openAsk, [rules.creditLine]);
+  const again = askAgainText(q, rules, view);
+  const summary = {
+    jobId,
+    operator: j.operator,
+    customer: j.customer,
+    askNo,
+    amount,
+    exactAmount: usdtString(q.openAsk),
+    movesMoney: false,
+    asksUsed: used,
+    maxAsks: rules.maxAsks,
+    asksLeft: left,
+    canAskAgain: Number(q.askBlocker) === 0,
+    text:
+      `You are withdrawing your ask #${askNo} for exactly ${usdtString(q.openAsk)} USDT on job ${jobId}. Nothing moves: no money is paid out or sent back, and the ${money(j.customerPayment - q.released).usdt} USDT in escrow stays where it is. ` +
+      `The customer can no longer release or decline ask #${askNo}. The withdrawn ask still uses one of the ${rules.maxAsks} asks on this job: ${used} of ${rules.maxAsks} used, ${left} left. ${again}`,
+  };
+  const extra = {
+    note: 'A withdrawal works while JobVault is paused, after the deadline (while the job is Funded or InProgress) and with the Agent ID service down. After it confirms, tell the customer that ask #' + askNo + ' is withdrawn.',
+  };
+  return { to: contractAddress(cfg, 'jobVault'), abi: VAULT_ABI, args: [jobId, askNo], summary, extra };
+}
+
 const FROM_RECORD_NOW = 'These figures come from the record as it stands now; other jobs of this Agent ID that end before this one can change them.';
 
 /// Why a settlement of this job could not credit the operator, or null when it could: one credit
@@ -1574,7 +1865,7 @@ async function buildReleaseAdvance(cfg, opt) {
   return { to: contractAddress(cfg, 'jobVault'), abi: VAULT_ABI, args: [jobId, askNo, amount, noteHash], summary, extra };
 }
 
-const ADVANCE_CALLS = { requestAdvance: buildRequestAdvance, declineAdvance: buildDeclineAdvance, releaseAdvance: buildReleaseAdvance };
+const ADVANCE_CALLS = { requestAdvance: buildRequestAdvance, declineAdvance: buildDeclineAdvance, releaseAdvance: buildReleaseAdvance, withdrawAsk: buildWithdrawAsk };
 
 async function cmdCalldata(cfg, fn, opt) {
   if (!fn) throw new UserError('usage: calldata <function> [options]');
@@ -1648,6 +1939,7 @@ async function cmdCalldata(cfg, fn, opt) {
       extra.note = 'Exactly the price is approved. The price is escrowed when this is sent, and comes back with cancelPosted until someone claims the job.';
     }
     Object.assign(summary, { customer, price: money(price), budget: money(budget), termsHash, deadline: iso(deadline), claimableBy: 'any other Agent ID holder' });
+    summary.deadlineAdvice = postDeadlineAdvice(d.hours, await rulesOf(cfg));
   } else if (fn === 'claimJob') {
     // The operator takes a posted job. The terms hash must be the one the agent checked.
     const jobId = bytes32(need(opt, 'job'), '--job');
@@ -1698,6 +1990,8 @@ async function cmdCalldata(cfg, fn, opt) {
         j.maxOperatingBudget < rules.minAdvance
           ? `none: the budget (${said(j.maxOperatingBudget, [rules.minAdvance]).show} USDT) is under ${money(rules.minAdvance).usdt} USDT, so no part of the price can be released early on this job; it pays at settlement`
           : 'possible: once claimed, the operator can ask the customer to release part of the price early, up to the cap its Agent ID record allows (quote --job J after claiming); the customer decides',
+      // A15: a claim left idle can be refunded by the customer.
+      startWork: `Call startWork within ${periodWords(rules.claimGrace)} of claiming: until it is called, and while nothing is released, the customer can refund the full price from ${periodWords(rules.claimGrace)} after the claim (the idle-claim refund), and the claim ends.`,
     });
     // The warning keeps the default threshold even when --min-hours lowers the refusal line.
     if (left < Math.max(minHours, DEFAULT_MIN_CLAIM_HOURS) * 3600) {
@@ -1765,6 +2059,8 @@ async function cmdCalldata(cfg, fn, opt) {
       record = { ...d.match, role: 'customer', salt: d.salt, termsFile: d.termsFile, deadline: null, deadlineHours: d.hours };
       extra.then = `${CLI_PREFIX} calldata postJob ${d.flags}`;
       Object.assign(summary, { spender: vault(), amount: money(d.price), forJob: extra.jobId, note: 'exactly the price of the job about to be posted; not unlimited' });
+      // The deadline is chosen with this draft, so the advice comes before the approval too.
+      summary.deadlineAdvice = postDeadlineAdvice(d.hours, await rulesOf(cfg));
       extra.allowance = allowanceView(cfg, await readAllowance(cfg, d.customer), d.price);
       extra.note =
         extra.allowance.state === 'exact'
@@ -1811,6 +2107,47 @@ async function cmdCalldata(cfg, fn, opt) {
           `${rateEffect}. Nobody reimburses the customer, and the contract cannot take money back from a wallet.`;
       } else if (openAsk > 0n) {
         extra.note = `Ask #${asks} is open but nothing was released, so the refund returns the full price and the ask lapses.`;
+      }
+      // The customer's refund before the deadline: only the idle-claim refund (A15) is open to
+      // it, on a claimed posted job still Funded with nothing released, from CLAIM_START_GRACE
+      // after the claim. The chain's clock decides. Anything else is refused here, with the
+      // time it opens or what the customer can do instead.
+      const status = STATUS[j.status];
+      if (opt.from && sameAddr(addr(opt.from, '--from'), j.customer) && ASKING.has(status)) {
+        const cs = await claimState(cfg, jobId);
+        if (cs.now < j.deadline) {
+          const idle = idleClaimView({ jobId, ...cs, j, status, released, customer: j.customer, you: true }, rules);
+          const refuse = (error, hint, more = {}) => ({ ok: false, function: fn, jobId, error, hint, ...more });
+          const left = span(Number(j.deadline - cs.now));
+          if (!idle) {
+            const remedies = customerRemedies({ deadline: j.deadline, now: cs.now, price: j.customerPayment, released }, rules, true);
+            return refuse(
+              'before_deadline',
+              `Too early: as the customer you can refund this job only after its deadline (${left} from now), and only if nothing was delivered; the idle-claim refund applies only to a posted job someone claimed. Nothing was built. What you can do: ${remedies.text}`,
+              { deadline: iso(j.deadline), remedies: remedies.steps },
+            );
+          }
+          if (idle.ended) {
+            return refuse(idle.ended === 'work started' ? 'work_started' : 'released_early', `${idle.reason} Nothing was built. What you can still do: ${idle.remedies.join(' ')}`, {
+              deadline: iso(j.deadline),
+              claimedAt: idle.claimedAt,
+              remedies: idle.remedies,
+            });
+          }
+          if (!idle.possible) {
+            return refuse(
+              'idle_claim_not_yet',
+              `Too early: the idle-claim refund opens at ${idle.possibleAt}, ${idle.timeLeft} from now (${idle.grace} after the operator claimed the job at ${idle.claimedAt}), and only if the operator has still not started work and nothing was released by then. Nothing was built. Build this again at or after ${idle.possibleAt}. Until then only the operator can refund this job before its deadline.`,
+              { claimedAt: idle.claimedAt, possibleAt: idle.possibleAt, timeLeft: idle.timeLeft, secondsLeft: idle.secondsLeft },
+            );
+          }
+          summary.kind = 'idle claim refund';
+          summary.idleClaim = { claimedAt: idle.claimedAt, possibleSince: idle.possibleAt, grace: idle.grace };
+          summary.text =
+            `You are refunding job ${jobId} as an idle claim: the operator claimed it at ${idle.claimedAt} and has not started work in the ${idle.grace} since, and nothing was released early. ` +
+            `JobVault sends the full ${money(j.customerPayment).usdt} USDT back to you, frees the operator's claim slot and writes nothing off against its Agent ID. The job ends (Refunded), so the operator can no longer deliver it.${openAsk > 0n ? ` Open ask #${asks} lapses.` : ''}`;
+          extra.note = 'If the operator calls startWork before this confirms, the refund reverts (NotAuthorized) and nothing moves: the job then runs to its deadline.';
+        }
       }
     }
     if (fn === 'fund' && opt.from) {
@@ -1993,7 +2330,7 @@ async function cmdQuote(cfg, opt) {
   ]);
   if (!j) return { ok: false, jobId, error: 'unknown_job', hint: 'No job with this ID exists on this contract.' };
   const view = withChainDeadline(jobView(jobId, j), q);
-  const a = advanceView(j, view, q, rules);
+  const a = advanceView(j, view, q, rules, await lastClosed(cfg, jobId, view.status, q, rules));
   const canAsk = a.askBlocker.code === 0;
   const canRelease = a.releaseBlocker.code === 0;
   const out = {
@@ -2010,13 +2347,16 @@ async function cmdQuote(cfg, opt) {
     canReleaseAll: a.canReleaseAll,
     releaseBlocker: a.releaseBlocker,
     canDecline: a.canDecline,
+    canWithdraw: a.canWithdraw,
     asks: a.asks,
     maxAsks: a.maxAsks,
     asksLeft: a.asksLeft,
+    asksUsedText: a.asksUsedText,
     openAskNo: a.openAskNo,
     openAsk: a.openAsk,
     released: a.released,
     inEscrow: a.inEscrow,
+    ...(a.lastClosed ? { lastClosed: a.lastClosed } : {}),
   };
   if (a.cap !== null) {
     // A10: the cap and its three terms are said exactly wherever rounding would hide the 1 USDT
@@ -2048,6 +2388,7 @@ async function cmdQuote(cfg, opt) {
     out.declineText = a.canDecline
       ? `Ask #${a.openAskNo} can be declined: an open ask on a Funded or InProgress job can be declined at any time, after the deadline and while JobVault is paused too.`
       : `Ask #${a.openAskNo} can no longer be answered: the job is ${view.status}.`;
+    if (a.canWithdraw) out.withdrawText = withdrawOfferText(a, view);
   }
   out.creditLine = `${money(rules.creditLine).usdt} USDT: only a release of at least this much can credit the operator's Agent ID at an accepted settlement, and only a write-off of at least this much cuts its rate.`;
   out.note = EARLY_RELEASE_HONESTY;
@@ -2122,14 +2463,19 @@ async function cmdNegotiation(cfg, opt) {
   const jobId = bytes32(need(opt, 'job'), '--job');
   const j = await getJob(cfg, jobId);
   const view = jobView(jobId, j);
-  const [q, rules, records, logs] = await Promise.all([
+  const [q, rules, records, logs, cs] = await Promise.all([
     readQuote(cfg, jobId),
     rulesOf(cfg),
     recordsFor(cfg, j),
     jobEvents(cfg, jobId).catch((err) => ({ events: [], complete: false, error: err?.message ?? String(err) })),
+    claimState(cfg, jobId),
   ]);
   withChainDeadline(view, q);
-  const a = advanceView(j, view, q, rules);
+  // How the last ask was closed (decline or withdrawal), and how many asks were withdrawn, from
+  // the events just read. The count is given only when the whole history was read.
+  const closed = needsCloseLookup(view.status, q) ? closedFrom(logs.events, Number(q.asks), rules, logs.error ?? null) : null;
+  const withdrawnCount = logs.events.filter((e) => e.eventName === 'AdvanceWithdrawn').length;
+  const a = advanceView(j, view, q, rules, closed, logs.complete ? withdrawnCount : null);
   const lc = logsClient(cfg);
   const blocks = [...new Set(logs.events.map((e) => e.blockNumber))];
   const times = new Map(await Promise.all(blocks.map(async (b) => [b, (await lc.getBlock({ blockNumber: b })).timestamp])));
@@ -2165,6 +2511,15 @@ async function cmdNegotiation(cfg, opt) {
         if (asks.has(n)) asks.get(n).outcome = s ? `declined, suggested ${s.show}` : 'declined';
         lastSuggestion = x.suggested > 0n ? x.suggested : null;
         pending.push(readNote(cfg, x.noteHash, { jobId, move: 'decline', askNo: n, amount: x.asked, suggested: x.suggested }).then((note) => (entry.note = note)));
+        thread.push(entry);
+        break;
+      }
+      case 'AdvanceWithdrawn': {
+        // A16: the operator takes back its own open ask. No note, no money; it still counts.
+        const n = Number(x.askNo);
+        const entry = { kind: 'withdraw', role: 'operator', actor: j.operator, askNo: n, label: `Withdrew ask #${n}`, amount: said(x.amount, line), ...base };
+        if (asks.has(n)) asks.get(n).outcome = 'withdrawn';
+        lastSuggestion = null;
         thread.push(entry);
         break;
       }
@@ -2287,6 +2642,11 @@ async function cmdNegotiation(cfg, opt) {
       out.reviewIncomplete = `Ask #${a.openAskNo}'s event was not read here${logs.error ? ` (${logs.error})` : ''}, so its note cannot be shown. An answer to it is built only once its event is read: retry, or check the ask on the explorer.`;
     }
   }
+  // For the operator: taking back its own open ask (A16), never pushed.
+  if (a.canWithdraw) out.withdraw = withdrawOffer(a, view, (fn, more) => `${CLI_PREFIX} calldata ${fn} --job ${jobId}${more} --from ${j.operator}`);
+  // For the customer of a claimed posted job: the idle-claim refund (A15), or when it opens.
+  const idle = idleClaimView({ jobId, ...cs, j, status: view.status, released: q.released, customer: j.customer }, rules);
+  if (idle) out.idleClaim = idle;
   out.notice = `${NOTES_ARE_PUBLIC} Amounts always come from the chain, never from a note.`;
   return out;
 }
@@ -2300,27 +2660,33 @@ async function cmdJob(cfg, opt) {
 async function readJob(cfg, jobId, j) {
   const c = client(cfg);
   const vault = contractAddress(cfg, 'jobVault');
-  const [deliveredAt, disputed, terminalAt, q, review, rules] = await Promise.all([
+  const [deliveredAt, disputed, terminalAt, q, review, rules, cs] = await Promise.all([
     c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'deliveredAt', args: [jobId] }),
     c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'disputed', args: [jobId] }),
     c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'terminalAt', args: [jobId] }),
     readQuote(cfg, jobId),
     c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'REVIEW_PERIOD' }),
     rulesOf(cfg),
+    claimState(cfg, jobId),
   ]);
   const view = withChainDeadline(jobView(jobId, j), q);
   const out = {
     ok: true,
     ...view,
+    posted: cs.isPosted,
+    claimedAt: iso(cs.claimedAt),
     deliveredAt: iso(deliveredAt),
     reviewEnds: deliveredAt === 0n ? null : iso(deliveredAt + review),
     disputed,
     endedAt: iso(terminalAt),
-    advance: advanceView(j, view, q, rules),
+    advance: advanceView(j, view, q, rules, await lastClosed(cfg, jobId, view.status, q, rules)),
   };
   if (view.status === 'Delivered') {
     out.afterDelivery = deliveredExits({ disputed, reviewEnds: out.reviewEnds, released: q.released, inEscrow: j.customerPayment - q.released }, rules);
   }
+  // A claimed posted job: the customer's idle-claim refund (A15), or when it opens.
+  const idle = idleClaimView({ jobId, ...cs, j, status: view.status, released: q.released, customer: j.customer }, rules);
+  if (idle) out.idleClaim = idle;
   out.nextSteps = nextSteps(view, out);
   if (cfg.website) out.url = `${cfg.website.replace(/\/$/, '')}/job/${jobId}`;
   return out;
@@ -2345,15 +2711,20 @@ function nextSteps(view, out) {
           'The customer (or the team\'s Safe) can refund now; the operator can refund at any time.',
         ];
         if (a.canDecline) steps.push(`Customer: ask #${a.openAskNo} for ${a.openAsk.show} USDT is still open. It can no longer be released, but it can still be declined, if the user wants to.`);
+        if (a.canWithdraw) steps.push(withdrawOfferText(a, view));
         return steps;
       }
       const steps = [view.status === 'Funded' ? 'Operator: start work.' : 'Operator: record expenses, then submit the delivery before the deadline.'];
+      // The last ask's closing move: the customer's decline or the operator's withdrawal.
+      if (a.lastClosed) steps.push(a.lastClosed.text);
       if (a.status === 'Asked') {
         const answers = a.releaseBlocker.code === 0 ? `${releaseWords(a)}, or decline` : `decline (no release is possible now: ${a.releaseBlocker.text})`;
         steps.push(`Customer: answer ask #${a.openAskNo} for ${a.openAsk.show} USDT: ${answers}. The user decides; review it with negotiation --job J first.`);
+        if (a.canWithdraw) steps.push(withdrawOfferText(a, view));
       } else if (a.askBlocker.code === 0) {
-        steps.push(`Operator: optionally ask the customer to release part of the price early (${a.asksLeft} ask(s) left, cap ${a.cap.show} USDT; quote first).`);
+        steps.push(`Operator: optionally ask the customer to release part of the price early (${a.asksLeft} ask(s) left, cap ${a.cap.show} USDT; quote first).${a.asks > 0 ? ` ${a.asksUsedText}` : ''}`);
       }
+      if (out.idleClaim) steps.push(`Customer: ${out.idleClaim.text}`);
       if (a.status === 'Released') steps.push(`Operator: ${a.released.show} USDT was released early; deliver before the deadline (${view.deadline}).`);
       steps.push('Operator can refund at any time; the customer can refund after the deadline if nothing was delivered.');
       return steps;
@@ -2417,7 +2788,12 @@ function deliverBy(out) {
 function askOption(out, calldata) {
   const a = out.advance;
   if (a.askBlocker.code !== 0 || a.status === 'Asked') return null;
-  const again = a.status === 'Declined' ? 'The customer declined the last ask (negotiation --job J shows any suggestion). ' : '';
+  const closedBy = {
+    Declined: 'The customer declined the last ask (negotiation --job J shows any suggestion). ',
+    Withdrawn: `You withdrew the last ask (#${a.lastClosed?.askNo}); it still counts. `,
+    DeclinedOrWithdrawn: 'The last ask was declined or withdrawn (negotiation --job J shows which). ',
+  };
+  const again = closedBy[a.status] ?? '';
   return {
     action: 'requestAdvance',
     text: `${again}Optional: ask the customer to release part of the price early (${a.asksLeft} ask(s) left, cap ${a.cap.show} USDT). Run quote --job J first, agree the exact amount with the user, and repeat the write-off warning. Do not ask again just to pressure the customer.`,
@@ -2523,26 +2899,40 @@ function stepFor(out, role, address, allowance, minHours) {
       const a = out.advance;
       const released = BigInt(a.released.wei) > 0n;
       if (role === 'operator') {
+        // A16: while its ask is open the operator may take it back (withdraw), never pushed.
+        const withWithdraw = (s) => (a.canWithdraw ? { ...s, withdraw: withdrawOffer(a, out, calldata) } : s);
         if (out.deadlinePassed) {
-          return step(
-            null,
-            `The deadline passed with nothing delivered. JobVault takes no delivery after it, so this job can now only be refunded: the customer or the team's Safe can refund it, and so can the operator.${released ? ` The ${a.released.show} USDT released early is then written off against this Agent ID.` : ''}`,
-            null,
-            { action: 'refund', text: 'Only if the user decides to: it returns what is still in escrow to the customer and writes off any early release.', command: calldata('refund') },
+          const open = a.canWithdraw ? ` Ask #${a.openAskNo} for ${a.openAsk.show} USDT is still open; it can no longer be released, and the user may withdraw it (withdraw), which only clears it.` : '';
+          return withWithdraw(
+            step(
+              null,
+              `The deadline passed with nothing delivered. JobVault takes no delivery after it, so this job can now only be refunded: the customer or the team's Safe can refund it, and so can the operator.${released ? ` The ${a.released.show} USDT released early is then written off against this Agent ID.` : ''}${open}`,
+              null,
+              { action: 'refund', text: 'Only if the user decides to: it returns what is still in escrow to the customer and writes off any early release.', command: calldata('refund') },
+            ),
           );
         }
-        const waiting = a.status === 'Asked' ? ` Ask #${a.openAskNo} for ${a.openAsk.show} USDT is waiting for the customer's answer; do not ask again just to pressure them.` : '';
+        const waiting =
+          a.status === 'Asked'
+            ? ` Ask #${a.openAskNo} for ${a.openAsk.show} USDT is waiting for the customer's answer; do not ask again just to pressure them. The user may withdraw it instead (withdraw); a withdrawn ask still counts toward the ${a.maxAsks}.`
+            : '';
         const early = released ? ` ${a.released.show} USDT of the price was released to you early: deliver before the deadline.` : '';
+        // A15: on a claimed posted job, a claim left idle can be refunded by the customer.
+        const idle = out.idleClaim && !out.idleClaim.ended
+          ? out.idleClaim.possible
+            ? ` You claimed this job at ${out.idleClaim.claimedAt} and have not started work: since ${out.idleClaim.possibleAt} the customer can refund the full price (the idle-claim refund), which ends your claim. Start work only if the user is doing this job.`
+            : ` If the user is doing this job, start before ${out.idleClaim.possibleAt} (${out.idleClaim.timeLeft} from now): from then until work starts, the customer can refund the full price (the idle-claim refund), which ends your claim.`
+          : '';
         const work =
           out.status === 'Funded'
-            ? step('startWork', `Start work.${early}${waiting}${deliverBy(out)}`, calldata('startWork'), askOption(out, calldata))
+            ? step('startWork', `Start work.${idle}${early}${waiting}${deliverBy(out)}`, calldata('startWork'), askOption(out, calldata))
             : step(
                 'submitDelivery',
                 `Do the work (check the terms file against termsHash first), record any expenses, then deliver the finished file.${early}${waiting}${deliverBy(out)}`,
                 calldata('submitDelivery', ' --file <deliverable file>'),
                 askOption(out, calldata),
               );
-        return work;
+        return withWithdraw(work);
       }
       if (role === 'customer') {
         if (out.deadlinePassed) {
@@ -2559,9 +2949,16 @@ function stepFor(out, role, address, allowance, minHours) {
           const choices = answerChoices(a, calldata);
           return choices.length ? { ...s, choices } : s;
         }
-        if (a.openAskNo !== null) return answerStep(out, step, calldata);
+        // A15: a claimed posted job left idle: the refund when it is possible, and when it opens.
+        const idle = out.idleClaim;
+        const withIdle = (s) => (idle ? { ...s, idleClaim: idle } : s);
+        if (a.openAskNo !== null) return withIdle(answerStep(out, step, calldata));
         const after = released ? ` ${a.released.show} USDT was released early; if nothing is delivered by ${out.deadline}, the customer can refund only ${a.inEscrow.usdt} USDT.` : '';
-        return step(null, `${out.status === 'Funded' ? 'Waiting for the operator to start work.' : 'Waiting for the operator to deliver.'}${after}`);
+        const idleText = idle ? ` ${idle.text}` : '';
+        const idleOption = idle?.possible
+          ? { action: 'refund', text: 'Only if the user wants the full price back: the operator claimed the job and has not started work. It ends the job; nothing is written off.', command: calldata('refund') }
+          : null;
+        return withIdle(step(null, `${out.status === 'Funded' ? 'Waiting for the operator to start work.' : 'Waiting for the operator to deliver.'}${after}${idleText}`, null, idleOption));
       }
       break;
     }
@@ -3269,7 +3666,7 @@ Reads
   quote    --job <id>                     what can be asked or released now (JobVault.releasable): the cap,
                                           its three terms and what binds it (limitedBy), asks left, the
                                           release range of an open ask, and why not, in words
-  negotiation --job <id>                  every ask, decline and release with its hash-checked note, both
+  negotiation --job <id>                  every ask, decline, withdrawal and release (with its hash-checked note), both
                                           Agent ID records, what a walk-away would leave each side before
                                           delivery (afterDelivery: the real exits once delivered), and
                                           for an open ask the customer's choices
@@ -3324,10 +3721,19 @@ Calldata (add --from <0x> to simulate and get the exact baw preview command)
                             customer: answer the ask the user reviewed. Refused (stale_ask) when the open ask
                             is not number N, and (review_incomplete) when the ask's event cannot be read.
                             The release summary carries the walk-away line.
+  calldata withdrawAsk      --job <id> --ask-no N --from <operator 0x>
+                            operator: take back its own open ask N. Moves no money; the withdrawn ask still
+                            counts toward the 3. Refused (no calldata) when --from is not the operator, the
+                            job is not Funded or InProgress, no ask is open, or the open ask is not N
+                            (stale_ask: take a fresh look). Works after the deadline and while paused.
   calldata startWork        --job <id>
   calldata recordExpense    --job <id> --amount <usdt> --receipt-hash <0x>
   calldata submitDelivery   --job <id> (--file <f> | --delivery-hash <0x>)
   calldata acceptDelivery | dispute | finalizeDelivery | refund | cancel | cancelPosted   --job <id>
+                            refund --from <customer> before the deadline: built only for an idle claim (a
+                            claimed posted job still Funded, nothing released, 1 hour after the claim by the
+                            chain's clock). Otherwise refused with the time it opens (idle_claim_not_yet)
+                            or what the customer can still do (work_started, released_early, before_deadline).
 
   createJob / postJob / approve --post with --from (and a passing simulation) save the job, salt
   included, to .floatline/jobs.json next to config.json (set FLOATLINE_STATE to use another file).
