@@ -26,14 +26,21 @@ const LINKS: { key: NavKey; href: string; label: string }[] = [
   { key: "pool", href: "/pool/", label: "Pool" },
 ];
 
+// The mark on a 24 grid: the float drawn in the same 4x4 ordered dither as the tide, lit from the top
+// left, and the line dipping where the float rests on it. Shown at 24px, one cell is one screen pixel
+// (two on a 2x screen), so the dither stays crisp. The app icons use a finer 48-grid drawing of it and
+// the favicon a solid one, since dither pixels turn to noise at 16px.
+const MARK_FLOAT = "M9 4h6v1h-6zM8 5h8v1h-8zM7 6h10v1h-10zM7 7h9v1h-9zM6 8h12v1h-12zM6 9h8v1h-8zM15 9h1v1h-1zM17 9h1v1h-1zM6 10h9v1h-9zM16 10h1v1h-1zM7 11h5v1h-5zM13 11h1v1h-1zM15 11h1v1h-1zM7 12h6v1h-6zM14 12h1v1h-1zM16 12h1v1h-1zM8 13h2v1h-2zM11 13h1v1h-1zM13 13h1v1h-1zM10 14h1v1h-1zM12 14h1v1h-1z";
+const MARK_LINE = "M3 17h4.6c1.6 0 2.4 2 4.4 2s2.8-2 4.4-2H21";
+
 /** The mark: a float resting on a line. On hover the float bobs once. */
 export function Logo({ className }: { className?: string }) {
   return (
     // eslint-disable-next-line @next/next/no-html-link-for-pages
     <a href="/" className={cn("logo inline-flex items-center gap-2 text-[15px] font-medium tracking-[-0.01em] text-ink pointer-coarse:min-h-11", className)} aria-label="Floatline home">
-      <svg aria-hidden viewBox="0 0 20 20" className="size-5 shrink-0 overflow-visible">
-        <circle cx="10" cy="9" r="4" className="logo-dot fill-accent" />
-        <path d="M2.5 15.25h15" strokeWidth="1.5" strokeLinecap="round" className="stroke-ink" />
+      <svg aria-hidden viewBox="0 0 24 24" className="size-6 shrink-0 overflow-visible">
+        <path d={MARK_FLOAT} shapeRendering="crispEdges" className="logo-dot fill-accent" />
+        <path d={MARK_LINE} fill="none" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="stroke-ink" />
       </svg>
       Floatline
     </a>

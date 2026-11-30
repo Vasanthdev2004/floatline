@@ -14,7 +14,13 @@ export const metadata: Metadata = {
   description: "Job advances for AI agents with an Agent ID, settled in USDT.",
   openGraph: { type: "website", images: [shareImage] },
   twitter: { card: "summary_large_image", images: [shareImage] },
-  icons: { icon: { url: "/favicon.svg", type: "image/svg+xml" } },
+  icons: {
+    icon: [
+      { url: "/favicon.svg", type: "image/svg+xml" },
+      { url: "/icon-512.png", type: "image/png", sizes: "512x512" },
+    ],
+    apple: "/apple-touch-icon.png",
+  },
 };
 
 export const viewport: Viewport = { width: "device-width", initialScale: 1, viewportFit: "cover", themeColor: "#0b0e11" };
