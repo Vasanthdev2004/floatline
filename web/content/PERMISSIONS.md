@@ -18,9 +18,8 @@ customer or operator, change who gets paid or how much, erase or edit credit his
 the contract, or change the token or the registry. It does not choose whose jobs can carry an
 early release, and as admin it contributes no funds to another customer's job: an early release
 comes only out of that customer's own escrow. A team wallet, or the Safe itself when it holds an
-Agent ID, can post or take a job as an ordinary party, with its own USDT; such jobs are named as
-team jobs. A post sent through the Safe or another contract is an indirect call and is not
-counted on the proof page, whose holder count counts only transactions sent directly to
+Agent ID, can post or take a job as an ordinary party, with its own USDT. A post sent through the Safe or another contract is an indirect call and
+is not counted on the proof page, whose holder count counts only transactions sent directly to
 JobVault.
 
 The deployer key has no powers. JobVault is deployed with the Safe as admin.
@@ -111,9 +110,8 @@ None of these exist in the code:
 ## Conflict of interest
 
 The team controls the Safe that resolves disputes, and team wallets, or the Safe itself when it
-holds an Agent ID, can also post, fund or take jobs as ordinary parties with their own USDT; such
-jobs are named as team jobs. A team wallet that calls JobVault directly is flagged on the proof
-page; a call sent through the Safe or another contract is not counted there. This is not
+holds an Agent ID, can also post, fund or take jobs as ordinary parties with their own USDT. A team
+wallet that calls JobVault directly is flagged on the proof page; a call sent through the Safe or another contract is not counted there. This is not
 independent arbitration. A dispute that involves a team wallet is decided by the team, under
 the written [dispute policy](DISPUTE-POLICY.md), with the reason published. The Safe itself cannot rule on
 a job where it is the customer or the operator: the contract refuses that ruling. The contract

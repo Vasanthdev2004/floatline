@@ -1546,7 +1546,7 @@ function SafeSection({ c, live }: { c: Consts; live: Rules | null }) {
       <Head
         id="safe-h"
         title="What the Safe can and cannot do"
-        lead="The team's Safe is JobVault's admin. These are all of its powers, each with the limit the contract puts on it. It does not choose whose jobs can carry an early payment, and as admin it contributes no funds to another customer's job: an early release comes only out of that customer's own escrow. A team wallet, or the Safe itself when it holds an Agent ID, can post or take a job as an ordinary party with its own USDT; such jobs are named as team jobs. A post sent through the Safe is an indirect call, so the proof page does not count it."
+        lead="The team's Safe is JobVault's admin. These are all of its powers, each with the limit the contract puts on it. It does not choose whose jobs can carry an early payment, and as admin it contributes no funds to another customer's job: an early release comes only out of that customer's own escrow. A team wallet, or the Safe itself when it holds an Agent ID, can post or take a job as an ordinary party with its own USDT. A post sent through the Safe is an indirect call, so the proof page does not count it."
         note={
           live ? (
             <span className="inline-flex flex-wrap items-center justify-end gap-x-2">
