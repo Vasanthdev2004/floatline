@@ -1245,8 +1245,9 @@ function PartyFact({ p, empty = "Not given" }: { p?: Who | null; empty?: string 
   );
 }
 
-function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | null }) {
+function Facts({ c, now, reviewEnd, startBps }: { c: Ctx; now: number; reviewEnd: Date | null; startBps: number | null }) {
   const { job, ev } = c;
+  const adv = "principal" in job.advance ? job.advance : null;
   const expenses = job.timeline.filter((e) => e.event === "ExpenseRecorded");
   const delivered = ev("DeliverySubmitted");
   const ended = job.status === "Accepted" ? "Settlement tx" : job.status === "Refunded" ? "Refund tx" : job.status === "Cancelled" ? "Cancel tx" : "Ended tx";
@@ -1276,6 +1277,23 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
             </span>
             <span className="t-small block text-faint">{expenses.length === 1 ? "1 receipt" : `${expenses.length} receipts`}</span>
           </Fact>
+          {adv && startBps !== null ? (
+            <Fact wide label="Advance terms">
+              <p className="t-body text-ink">Drawn at {pct(adv.rateBps)} of the price</p>
+              <p className="t-small text-faint">
+                {adv.rateBps > startBps
+                  ? `${(adv.rateBps - startBps) / 100} points above the ${pct(startBps)} a new Agent ID starts on, earned on this operator's earlier credited jobs.`
+                  : adv.rateBps < startBps
+                    ? `${(startBps - adv.rateBps) / 100} points below the ${pct(startBps)} starting rate, after an earlier write-off.`
+                    : `The ${pct(startBps)} starting rate: nothing earned before this job.`}{" "}
+                {job.operator ? (
+                  <a className={inline} href={`/credit/?address=${job.operator.address}`}>
+                    The operator&apos;s credit
+                  </a>
+                ) : null}
+              </p>
+            </Fact>
+          ) : null}
           <Fact wide label="Deadline">
             <p className="t-body text-ink">{when(job.deadline)}</p>
             {counting || reviewing ? <p className="t-small text-faint">{counting || reviewing}</p> : null}
@@ -1463,9 +1481,11 @@ export function JobView() {
   const got = useApi<JobDetail>(valid ? `/api/jobs/${id}` : null, every);
   const want = got && got.state === "ok" && OPEN.has(got.data.status) ? 15000 : undefined;
   if (want !== every) setEvery(want);
-  // the review period is a JobVault setting; it is only needed while a delivery is in review
+  // the review period is a JobVault setting, needed while a delivery is in review; the starting
+  // rate is a FloatPool setting, needed to say whether an advance drew on earned terms
   const inReview = !!got && got.state === "ok" && got.data.status === "Delivered" && !got.data.disputed;
-  const poolGot = useApi<Pool>(inReview ? "/api/pool" : null);
+  const hasAdvance = !!got && got.state === "ok" && "principal" in got.data.advance;
+  const poolGot = useApi<Pool>(inReview || hasAdvance ? "/api/pool" : null);
 
   if (id === null || (valid && (!got || got.state === "loading"))) return <Loading id={id} />;
 
@@ -1509,6 +1529,7 @@ export function JobView() {
   const c: Ctx = { job, op: job.operator ? nameOf(job.operator) : "whoever claims it", cust: nameOf(job.customer), ev, ruled: !!ev("DisputeResolved") };
 
   const secs = poolGot && poolGot.state === "ok" ? poolGot.data.jobVault.reviewPeriodSeconds : null;
+  const startBps = poolGot && poolGot.state === "ok" ? poolGot.data.floatPool.perId.startingRateBps : null;
   const end = secs && job.deliveredAt ? new Date(Date.parse(job.deliveredAt) + secs * 1000) : null;
   const reviewEnd = end && !Number.isNaN(end.getTime()) ? end : null;
   const notice = noticeOf(c, reviewEnd, now);
@@ -1564,7 +1585,7 @@ export function JobView() {
           {job.status === "Cancelled" ? null : <Receipt c={c} />}
         </div>
         <div className="order-last lg:sticky lg:top-24 lg:order-none lg:col-span-4 lg:col-start-9 lg:row-span-2 lg:row-start-1 lg:self-start">
-          <Facts c={c} now={now} reviewEnd={reviewEnd} />
+          <Facts c={c} now={now} reviewEnd={reviewEnd} startBps={startBps} />
         </div>
         <div className="lg:col-span-8 lg:row-start-2">
           <Timeline c={c} />

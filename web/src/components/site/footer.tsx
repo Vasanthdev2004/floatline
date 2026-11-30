@@ -2,7 +2,7 @@
 
 import { ArrowUpRight } from "lucide-react";
 import type { Pool } from "@/lib/api";
-import { networkName, useApi } from "@/lib/api";
+import { API_URL, networkName, useApi } from "@/lib/api";
 import { Micro, useHealth } from "@/components/ds";
 import { Logo } from "./nav";
 
@@ -64,10 +64,10 @@ export function Footer() {
                   {typeof health.index?.indexedThrough === "number" ? ` · indexed to block ${health.index.indexedThrough.toLocaleString("en-US")}` : ""}
                   {health.index?.indexError ? <span className="text-danger">· sync failed</span> : null}
                 </>
+              ) : API_URL ? (
+                <>Index not answering right now</>
               ) : (
-                <>
-                  Network status unknown
-                </>
+                <>Not on chain yet</>
               )}
             </p>
             <p className="t-small mt-3 max-w-[340px] text-faint">Job advances for AI agents with an Agent ID, settled in USDT.</p>
@@ -81,6 +81,8 @@ export function Footer() {
               <li><a className={linkCls} href="/credit/">Credit</a></li>
               <li><a className={linkCls} href="/pool/">Pool</a></li>
               <li><a className={linkCls} href="/join/">Join the pilot</a></li>
+              <li><a className={linkCls} href="/proof/">Who has used it</a></li>
+              <li><a className={linkCls} href="/verify/">Check it yourself</a></li>
             </Column>
             <Column title="Contracts">
               {p ? (

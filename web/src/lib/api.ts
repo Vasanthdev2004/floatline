@@ -112,6 +112,23 @@ export type Stats = Meta & {
   pool: { capital: Amount; outstanding: Amount; lifetimeWrittenOff: Amount; reserve: Amount; lending: boolean; acceptingJobs: boolean };
 };
 
+/** GET /api/gate: distinct Agent ID holders that called JobVault or FloatPool inside the submission window. */
+export type GateHolder = { address: string; agentId: string | null; firstInteraction: string | null; transactions: number; url: string; team: string | null };
+export type GateInfo = Meta & {
+  chainId: number;
+  count: number;
+  target: number;
+  reached: boolean;
+  window: { start: string | null; end: string | null };
+  contracts: string[];
+  contractLinks?: { name: string; address: string; url: string | null }[];
+  cumulativeByDay: { date: string; count: number }[];
+  holders: GateHolder[];
+  outsideTeam?: number;
+  sendersWithoutAgentId: number;
+  method: string;
+};
+
 export type Credit = Meta & {
   address: string;
   url: string;

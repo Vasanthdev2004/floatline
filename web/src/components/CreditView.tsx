@@ -364,6 +364,129 @@ function QuoteBox({ c, pool }: { c: Credit; pool: FloatPool | null }) {
   );
 }
 
+// The same job at every stage, so the stages compare: 3 USDT, the quote box's default.
+const SAME_PRICE = 3n * 10n ** 18n;
+
+/**
+ * What the same job would draw at three points: the terms a new Agent ID starts on, this ID's
+ * terms now, and its terms after one more credited job. Worked out from FloatPool's rule (rate ×
+ * price, capped by the limit left after lifetime losses and by the pool's cap on one advance),
+ * assuming nothing else is out on advance and a budget equal to the price. The jobs that moved the
+ * terms are linked, so the gain can be traced to the work that earned it.
+ */
+function TermsEarned({ c, pool, who }: { c: Credit; pool: FloatPool | null; who: string }) {
+  if (!pool || typeof c.rateBps !== "number" || !c.limit) return null;
+  const r = pool.perId;
+  const credited = c.creditedRepayments ?? 0;
+  const offs = c.writeOffs ?? 0;
+  const lost = wei(c.lostPrincipal);
+  const maxAdvance = wei(pool.caps.maxAdvance);
+  const maxLimit = wei(r.maxLimit);
+  const rateAfter = (n: number) => {
+    const base = r.startingRateBps + r.stepBps * n;
+    const penalty = r.penaltyBps * offs;
+    return Math.min(r.capBps, Math.max(r.floorBps, penalty >= base ? 0 : base - penalty));
+  };
+  const limitAfter = (n: number) => {
+    const l = wei(r.starterLimit) + wei(r.limitStep) * BigInt(n);
+    return l > maxLimit ? maxLimit : l;
+  };
+  const draw = (rateBps: number, limit: bigint, losses: bigint) => {
+    const room = limit > losses ? limit - losses : 0n;
+    let p = (SAME_PRICE * BigInt(rateBps)) / 10_000n;
+    if (p > room) p = room;
+    if (p > maxAdvance) p = maxAdvance;
+    return p < wei(r.minAdvance) ? 0n : p;
+  };
+  const stages = [
+    { key: "start", label: "A new Agent ID", rateBps: r.startingRateBps, limit: wei(r.starterLimit), p: draw(r.startingRateBps, wei(r.starterLimit), 0n) },
+    { key: "now", label: `${who} now`, rateBps: c.rateBps, limit: wei(c.limit), p: draw(c.rateBps, wei(c.limit), lost) },
+    { key: "next", label: "One more credit", rateBps: rateAfter(credited + 1), limit: limitAfter(credited + 1), p: draw(rateAfter(credited + 1), limitAfter(credited + 1), lost) },
+  ];
+  const [start, now, next] = stages;
+  const top = stages.reduce((m, s) => (s.p > m ? s.p : m), 1n);
+  const diff = now.p - start.p;
+  const atTop = next.p === now.p && next.rateBps === now.rateBps && next.limit === now.limit;
+  const moves = (c.rateHistory ?? []).filter((s) => s.jobId && (isCredit(s) || isWriteOff(s)));
+
+  return (
+    <section aria-labelledby="earned-h" className="enter mt-10 md:mt-12" style={delay(30)}>
+      <Panel>
+        <div className="border-b border-line px-6 py-5 md:px-8">
+          <h2 id="earned-h" className="t-h3 text-ink">
+            Terms earned
+          </h2>
+          <p className="t-small mt-1 text-muted">
+            What the same {amountFromWei(SAME_PRICE).usdt} USDT job would draw, worked out from FloatPool&apos;s rule with nothing else out on advance.
+          </p>
+        </div>
+        <div className="grid gap-8 p-6 md:grid-cols-12 md:p-8">
+          <div className="grid grid-cols-3 items-end gap-3 sm:gap-6 md:col-span-7">
+            {stages.map((s) => (
+              <figure key={s.key} className="min-w-0">
+                <div className="flex h-[132px] items-end" aria-hidden>
+                  <div
+                    className={cn(
+                      "w-full rounded-t-[6px] transition-[height] duration-500",
+                      s.key === "now" ? "bg-accent" : s.key === "start" ? "bg-raised-2" : "border border-dashed border-line-strong bg-transparent",
+                    )}
+                    style={{ height: `${Math.max(4, Number((s.p * 1000n) / top) / 10)}%` }}
+                  />
+                </div>
+                <figcaption className="mt-3 border-t border-line pt-3">
+                  <span className="t-micro block truncate text-faint" title={s.label}>
+                    {s.label}
+                  </span>
+                  <Money a={amountFromWei(s.p)} size="md" tone={s.key === "now" ? "accent" : s.key === "start" ? "muted" : "ink"} className="mt-1.5 block" />
+                  <span className="mt-1 block text-[12px] leading-4 text-faint">
+                    {pct(s.rateBps)} rate · {amountFromWei(s.limit).usdt} limit
+                  </span>
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+          <div className="t-small space-y-3 text-muted md:col-span-5">
+            <p className="text-ink">
+              {diff > 0n ? (
+                <>
+                  {who} draws {amountFromWei(diff).usdt} USDT more on this job than a new Agent ID would, earned on {credited} credited{" "}
+                  {plural(credited, "job", "jobs")}.
+                </>
+              ) : diff < 0n ? (
+                <>
+                  {who} draws {amountFromWei(-diff).usdt} USDT less on this job than a new Agent ID would, after {offs} {plural(offs, "write-off", "write-offs")}.
+                </>
+              ) : credited > 0 ? (
+                <>The rate has risen, but on a job this size the pool&apos;s cap on one advance still sets the amount.</>
+              ) : (
+                <>Nothing earned yet: these are the starting terms.</>
+              )}
+            </p>
+            <p>
+              {atTop
+                ? "One more credited job would not change it: the rule's top rate, top limit or the pool's cap already applies."
+                : `One more credited job${r.pairCreditCap === 1 ? ", for a customer it has not been credited with yet," : ""} would take it to ${amountFromWei(next.p).usdt} USDT.`}{" "}
+              A job is credited when its customer accepts it and the advance was at least {r.minCreditPrincipal.usdt} USDT.
+            </p>
+            {moves.length ? (
+              <ul className="space-y-1.5 border-t border-line pt-3">
+                {moves.slice(-4).reverse().map((s, i) => (
+                  <li key={`${s.jobId}-${i}`} className="flex items-baseline justify-between gap-3">
+                    <a className={linkClass} href={`/job/?id=${s.jobId}`}>
+                      {isCredit(s) ? "Credited" : "Written off"} on job {short(s.jobId!)}
+                    </a>
+                    <span className="tnum shrink-0 text-faint">{pct(s.rateBps)}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        </div>
+      </Panel>
+    </section>
+  );
+}
+
 /** The status chip: facts about write-offs, never a judgement. */
 function standing(c: Credit): [string, StatusTone] {
   const offs = c.writeOffs ?? 0;
@@ -513,6 +636,8 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
           </div>
         </Panel>
       </div>
+
+      <TermsEarned c={c} pool={pool} who={who} />
 
       {/* Rate history: the chart, and every change beside it, newest first, linked to its job. */}
       <section aria-labelledby="history-h" className="enter mt-10 md:mt-12" style={delay(60)}>

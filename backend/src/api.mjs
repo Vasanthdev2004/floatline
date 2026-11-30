@@ -448,6 +448,20 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     );
     const checked = await mapLimit(rows, 8, async (r) => ({ ...r, ...(await holder(r.sender)) }));
     const holders = checked.filter((r) => r.isHolder);
+    // Who is on the team, from the chain where it can say so: depositors the Safe allowed and
+    // customers it approved for advances (the team supplies them during the pilot). Wallets named
+    // in TEAM_ADDRESSES are added. Flagged, never dropped: the count is the same either way.
+    const team = new Map(cfg.teamAddresses.map((a) => [lower(a), 'team member']));
+    const fold = (name, key, label) => {
+      const on = new Map();
+      for (const e of db.all('SELECT args FROM events WHERE name = ? ORDER BY block, log_index', name)) {
+        const a = JSON.parse(e.args);
+        on.set(lower(a[key]), a.allowed ?? a.eligible);
+      }
+      for (const [addr, yes] of on) if (yes && !team.has(addr)) team.set(addr, label);
+    };
+    fold('DepositorAllowed', 'depositor', 'pool depositor');
+    fold('AdvanceEligibleCustomerSet', 'account', 'approved customer');
     const byDay = new Map();
     holders.forEach((r, i) => byDay.set(new Date(r.first_ts * 1000).toISOString().slice(0, 10), i + 1));
     return {
@@ -457,6 +471,10 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       reached: holders.length >= cfg.gateTarget,
       window: { start: iso(cfg.windowStart), end: iso(cfg.windowEnd) },
       contracts: [cfg.jobVault, cfg.floatPool],
+      contractLinks: [
+        { name: 'JobVault', address: cfg.jobVault, url: explorerAddr(cfg.jobVault) },
+        { name: 'FloatPool', address: cfg.floatPool, url: explorerAddr(cfg.floatPool) },
+      ],
       cumulativeByDay: [...byDay.entries()].map(([date, count]) => ({ date, count })),
       holders: holders.map((r) => ({
         address: getAddress(r.sender),
@@ -464,7 +482,9 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         firstInteraction: iso(r.first_ts),
         transactions: r.n,
         url: explorerAddr(getAddress(r.sender)),
+        team: team.get(lower(r.sender)) ?? null,
       })),
+      outsideTeam: holders.filter((r) => !team.has(lower(r.sender))).length,
       sendersWithoutAgentId: checked.length - holders.length,
       method: 'Distinct senders of successful transactions sent directly to JobVault or FloatPool inside the window, that hold an Agent ID in the registry now.',
       ...indexer.state(),

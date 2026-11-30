@@ -51,6 +51,9 @@ export function loadConfig(overrides = {}) {
     windowStart: Math.floor(Date.parse(env.WINDOW_START || '2026-11-18T08:00:00Z') / 1000),
     windowEnd: Math.floor(Date.parse(env.WINDOW_END || '2026-12-09T08:00:00Z') / 1000),
     gateTarget: Number(env.GATE_TARGET ?? 30),
+    // Wallets of team members, comma separated. They are still counted, and flagged as team on
+    // the proof page, next to the depositors and approved customers the chain already shows.
+    teamAddresses: (env.TEAM_ADDRESSES || '').split(',').map((s) => address(s.trim())).filter(Boolean),
     // Refuse to index a range the node cannot prove it has logs for (see chain.mjs). On by
     // default on BSC mainnet, where USDT is the canary; off on local test chains.
     logCanary: env.LOG_CANARY !== undefined ? env.LOG_CANARY === 'true' : Number(file.chainId) === 56,
