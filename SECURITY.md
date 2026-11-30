@@ -14,8 +14,8 @@ described in [PERMISSIONS.md](PERMISSIONS.md#off-chain-services) and are not cov
 ## Not audited
 
 No third party has audited this contract. It is tested: unit, fuzz, invariant, deploy-runbook
-and BSC fork tests. What was run and what it printed is in [PROVEN.md](PROVEN.md), which is
-being re-measured for the single-contract JobVault. Tests can miss bugs.
+and BSC fork tests. What was run and what it printed is in [PROVEN.md](PROVEN.md). Tests can miss
+bugs.
 
 ## Trust assumptions
 
@@ -102,13 +102,11 @@ being re-measured for the single-contract JobVault. Tests can miss bugs.
 
 ## Static analysis
 
-Slither 0.11.6 was re-run on `src/` for the single-contract JobVault, on the source of commit
-`c0a92b6`, with the same command as before:
+Slither 0.11.6 was run on `src/` for the single-contract JobVault with
 `slither . --filter-paths "lib/|test/|script/|examples/" --fail-none`. It analyzed 12 contracts
 with 102 detectors and reported 17 results, none of them High impact. The contract was not
 changed in response: each result is explained below. [PROVEN.md](PROVEN.md#static-analysis)
-still holds the record of the earlier run, on the two-contract version, until its numbers are
-re-measured. If the contract changes before deployment, this table is re-run with it.
+records the run. If the contract changes before deployment, this table is re-run with it.
 
 | Detector | Count | Why it stands |
 | --- | --- | --- |

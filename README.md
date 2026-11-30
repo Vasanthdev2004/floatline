@@ -9,8 +9,7 @@ Runs on BNB Chain (BSC mainnet, chain 56). Settlement token: BSC USDT. One contr
 `JobVault`.
 
 > **Status:** nothing is deployed yet, so `skills/floatline/config.json` has no contract
-> address. The test record in [PROVEN.md](PROVEN.md) is being re-measured for the
-> single-contract JobVault.
+> address. The test record in [PROVEN.md](PROVEN.md) is for the single-contract JobVault.
 
 ## How it works
 
@@ -238,7 +237,7 @@ To see it with data, run `npm run demo` in `backend/` first. See [web/README.md]
 ## Evidence
 
 - [PROVEN.md](PROVEN.md): what was run, with exit codes, test counts, coverage and Slither
-  results, failures included. Being re-measured for the single-contract JobVault.
+  results, failures included.
 - [SECURITY.md](SECURITY.md): scope, trust assumptions, known limits and how to report a
   problem. The contract is not audited.
 - [docs/INTEGRATE.md](docs/INTEGRATE.md): how another app reads an Agent ID's credit, in
