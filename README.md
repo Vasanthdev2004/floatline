@@ -244,12 +244,31 @@ npm run build     # static export in web/out
 
 To see it with data, run `npm run demo` in `backend/` first. See [web/README.md](web/README.md).
 
+## How it was checked
+
+**Not audited by a third party.** The contract was tested and reviewed before launch:
+
+- 209 tests (unit, fuzz, invariant and deploy-script) pass, 0 fail; 4 more run against BSC mainnet state
+  (the real Agent ID registry and USDT) and pass.
+- 100% of JobVault's lines are covered by tests (419 of 419).
+- Invariant tests: 1,000 random runs of 200 calls each, on two setups, with every money
+  invariant holding after every call.
+- Fuzz tests at 20,000 runs each.
+- Slither static analysis: 17 results, none High, each explained in SECURITY.md.
+- A full deploy rehearsal on a fork of BSC mainnet: 68 of 68 checks pass, with nothing sent to
+  the real chain.
+- Several rounds of code review by AI reviewers from two model families that did not write the
+  code. Each confirmed problem was fixed, or is listed as a known limit in SECURITY.md.
+
+Each number comes from a command recorded in [PROVEN.md](PROVEN.md), with what it printed.
+Tests and reviews can miss bugs; take part only with amounts you can afford to lose.
+
 ## Evidence
 
 - [PROVEN.md](PROVEN.md): what was run, with exit codes, test counts, coverage and Slither
   results, failures included.
 - [SECURITY.md](SECURITY.md): scope, trust assumptions, known limits and how to report a
-  problem. The contract is not audited.
+  problem. The contract is not audited by a third party.
 - [docs/INTEGRATE.md](docs/INTEGRATE.md): how another app reads an Agent ID's credit, in
   Solidity and in TypeScript.
 

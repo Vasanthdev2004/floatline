@@ -319,7 +319,7 @@ export function VerifyView() {
         <Check
           n={6}
           title="What was tested, with the failures"
-          claim="PROVEN.md lists each command that was run with its exit code and what it printed, recorded on 30 November 2026. SECURITY.md lists trust assumptions and known limits. The contract is not audited."
+          claim="Not audited by a third party. The contract was tested and reviewed before launch. PROVEN.md lists each command that was run with its exit code and what it printed; SECURITY.md lists trust assumptions and known limits. Tests and reviews can miss bugs."
           state="file"
           links={
             <>
@@ -335,6 +335,10 @@ export function VerifyView() {
           <dl className="mt-5 grid grid-cols-2 gap-4">
             <Fig label="BSC fork tests">4 passed against the real registry and USDT</Fig>
             <Fig label="Slither">17 results, none High</Fig>
+            <Fig label="Invariant tests">1,000 random runs of 200 calls on each of two setups, 0 failures</Fig>
+            <Fig label="Fuzz tests">20,000 runs each</Fig>
+            <Fig label="Deploy rehearsal">68 of 68 checks on a fork of BSC mainnet</Fig>
+            <Fig label="Code review">Several rounds by AI reviewers that did not write the code</Fig>
           </dl>
         </Check>
       </div>
