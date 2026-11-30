@@ -11,8 +11,9 @@ Until then, the examples below run against a local chain.
 ## Where the record comes from
 
 A customer escrows a job's price in JobVault. The operator can ask the customer to release part
-of that price early; the customer releases all of the ask, part of it, or none, in its own
-transaction. The contract caps every ask and every release by the operator's record:
+of that price early, and can withdraw its own open ask before it is answered; the customer
+releases all of the ask, part of it, or none, in its own transaction. The contract caps every
+ask and every release by the operator's record:
 
 ```
 cap = min(price × rateBps / 10000, headroom, the job's budget)
@@ -20,7 +21,9 @@ cap = min(price × rateBps / 10000, headroom, the job's budget)
 
 When a job with an early release settles, the release is covered by the settled job. When a
 job with an early release is refunded, the released amount stays with the operator and is
-written off on both records; the customer is not reimbursed. Some ABI names below say
+written off on both records; the customer is not reimbursed. A job refunded with nothing
+released writes nothing off: for example a posted job whose customer refunded it because the
+operator had not called `startWork` an hour after claiming it. Some ABI names below say
 "repayment" and "write-off". They are kept from an earlier version so the ABI did not change:
 here a repayment is an early release covered by a settled job, and nothing is lent.
 
@@ -61,7 +64,8 @@ Other views on the same contract:
 | `pairCredited(operatorId, customerId)` | 1 if this customer has already credited this operator, else 0. On JobVault, not in the interface. |
 | `advanceRate(id)`, `idLimit(id)`, `idHeadroom(id)` | `rateBps`, `grossLimit`, `headroom` for an ID you already know. |
 | `agentIdOf(wallet)` | The wallet's Agent ID, or 0. |
-| `releasable(jobId)` | For one job: the cap right now and its three terms, the range a release of the open ask may take, and why an ask or a release is not possible, if it is not. Never reverts. On JobVault, not in the interface. |
+| `releasable(jobId)` | For one job: the cap right now and its three terms, the range a release of the open ask may take, and why an ask or a release is not possible, if it is not (after a decline or a withdrawal, `releaseBlocker` is 8, no open ask, unless an earlier code applies). Never reverts. On JobVault, not in the interface. |
+| `claimedAt(jobId)` | When a posted job was claimed; 0 for an unclaimed or directly created job. From `claimedAt + CLAIM_START_GRACE` (1 hour) the customer can refund a claimed job the operator has not started, if nothing was released. On JobVault, not in the interface. |
 
 ## Before you rely on it
 
@@ -81,10 +85,11 @@ Other views on the same contract:
   losses never go above its limit, at most 10 USDT. Two Agent IDs controlled by one person can
   still produce a credit within those limits. Each `CreditRepaymentRecorded` event names the
   operator's and the customer's Agent IDs, so you can see who granted each credit.
-- **The team's Safe has a role.** It decides disputes. A dispute ruled as a refund writes off
-  any early release, and a ruling to settle never gives credit. The Safe cannot release, ask or
-  decline for anyone, and it cannot edit or erase any credit record. Its powers are listed in
-  [PERMISSIONS.md](../PERMISSIONS.md).
+- **The team's Safe has a role.** It decides disputes, except on a job where it is itself the
+  customer or the operator, which the contract refuses. A dispute ruled as a refund writes off
+  any early release, and a ruling to settle never gives credit. The Safe cannot release, ask,
+  decline or withdraw an ask for anyone, and it cannot edit or erase any credit record. Its
+  powers are listed in [PERMISSIONS.md](../PERMISSIONS.md).
 - **Identity comes from the registry.** Floatline trusts the Agent ID registry's
   one-ID-per-account rule. If the registry cannot answer, `creditOf` reads as "no Agent ID"
   rather than reverting, so a gate built on it fails closed. If a handle lapses and someone

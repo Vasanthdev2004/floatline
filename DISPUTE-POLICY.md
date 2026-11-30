@@ -15,7 +15,15 @@ If the customer does nothing for 3 days, the operator can finalize the job and i
 same way. A settlement the customer did not accept gives the operator no credit.
 
 If nothing was delivered by the deadline, there is nothing to dispute. Delivery closes at the
-deadline, and from then on the customer can refund the job itself, without the Safe.
+deadline, and from then on the customer can refund the job itself, without the Safe. On a
+posted job, the customer does not have to wait that long if the operator never started: an
+hour after the claim, if the operator has not called `startWork` and nothing was released, the
+customer can refund the full price, without the Safe and with nothing written off.
+
+A dispute is the remedy for a delivery that fails the terms, and it has to be opened within the
+3-day review period. Left silent, a delivery can be finalized by the operator after 3 days.
+Customers who post a job should choose a short deadline: an operator that starts work at once
+keeps the escrow until it delivers, refunds or the deadline passes.
 
 ## When a customer can dispute
 
@@ -51,6 +59,14 @@ operator's one active claim, until one of three things happens: the customer acc
 delivery, the operator refunds the job, or the Safe rules. The operator cannot finalize a
 disputed job, and the customer cannot refund a delivered one.
 
+## When the Safe is a party
+
+The Safe recuses itself by code. If the Safe is itself the customer or the operator of a job,
+JobVault refuses its ruling on that job (`resolveDispute` reverts `NotAuthorized`). Such a
+dispute ends only when the customer accepts the delivery, the operator refunds the job, or a
+later admin that is not a party to the job rules. There is still no deadline for any of these,
+so until one happens the escrow stays in the contract.
+
 ## Outcomes
 
 There are two, and the contract allows no others. Both act on what is still in escrow, which is
@@ -74,6 +90,8 @@ dispute and settles the job. The operator can still refund the job voluntarily.
 - Decide for a team wallet because it is a team wallet. If the terms were met, the job settles.
 - Resolve a job nobody disputed. The contract does not let the Safe end a delivered job unless
   the customer disputed it first.
+- Rule on a job where the Safe is itself the customer or the operator. The contract refuses
+  it.
 
 ## If you disagree with a decision
 

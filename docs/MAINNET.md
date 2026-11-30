@@ -82,8 +82,9 @@ from their own wallet.
 5. **Stop at the first failed check.** Do not sign the next Safe transaction and do not announce
    anything. The brake is pausing: from the Safe, `JobVault.setPaused(true)` stops new jobs
    (`createJob`, `fund`, `postJob`, `claimJob`), new asks and releases. Everything else stays
-   open while paused: starting work, delivering, accepting, finalizing, disputing, refunding,
-   cancelling and declining an ask.
+   open while paused: starting work, delivering, accepting, finalizing, disputing, refunding
+   (the customer's refund of an idle claim included), cancelling, declining an ask and the
+   operator withdrawing its ask.
 6. **Never re-run the deploy command to retry it.** Add `--resume` instead. Without it, forge
    deploys a second JobVault.
 7. **No secrets in files.** No private key, keyed RPC URL or API key goes into the repository,
@@ -133,6 +134,8 @@ a public node that has already dropped the fork block's state: export the keyed 
   the machine that holds the deployer key.
 - Threshold: 2 of 3. A 1-of-2 Safe works, but then either key alone can pause, change the job cap
   and rule on disputes; if that is the setup, say so plainly in `PERMISSIONS.md`.
+- Do not post, fund or take jobs from the Safe itself. JobVault refuses a ruling from an admin
+  that is the job's customer or operator, so a dispute on such a job could not be ruled.
 
 Then, in the shell:
 
@@ -469,7 +472,10 @@ most it can ask for early on this job is min(50% of 3.00, 1.80, the budget) = 1.
 decline suggesting 1.00, a new ask at 1.00, a release of 1.00, then delivery and acceptance. A
 credit is granted at most once per operator and customer pair, ever, and each customer Agent ID
 can grant at most three, so the smoke job uses this pair's one credit and one of the customer's
-three.
+three. From an hour after the claim (`# 2` below) until the release (`# 6`), the operator has
+not started and nothing is released, so the customer could refund the job in full (the
+idle-claim refund). Nothing happens unless the customer sends that refund, which it must not do
+here; run `# 2` to `# 6` without a long break anyway.
 
 **Command.** In `skills/floatline/`, with the single-contract skill. Every `calldata` line is one
 transaction and follows SKILL.md's "Sending any transaction" pattern exactly: preview, the wallet

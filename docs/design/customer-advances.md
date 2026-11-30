@@ -1241,8 +1241,10 @@ an indirect call does not.
 
 **A8. Display status precedence** (first match wins): `WrittenOff` (released > 0, job Refunded),
 `Settled` (released > 0, job Accepted), `Released` (released > 0), `NoRelease` (job ended,
-asks > 0), `Lapsed` (openAsk > 0 and the job was delivered, ended, or passed its deadline; past the deadline it can still be declined while the job
-is Funded or InProgress), `Asked` (openAsk > 0), `Declined` (the last move was a decline), `None`.
+asks > 0), `Lapsed` (openAsk > 0 and the job was delivered, ended, or passed its deadline; past the deadline it can still be declined or
+withdrawn while the job is Funded or InProgress), `Asked` (openAsk > 0), then, with no ask
+open, `Declined` or `Withdrawn`, whichever of the customer's decline (`AdvanceDeclined`) and
+the operator's withdrawal (`AdvanceWithdrawn`, A16) was the last move, `None`.
 
 ### Skill
 
@@ -1275,7 +1277,8 @@ deadline for an unclaimed post; the full price goes back to the customer). "The 
 
 **A13.** Disputes have no adjudication deadline: a disputed job keeps its escrow and the
 operator's active claim until the customer accepts, the operator concedes a refund, or the Safe
-rules. DISPUTE-POLICY.md and SECURITY.md say so.
+rules (never a Safe that is the job's customer or operator, A17). DISPUTE-POLICY.md and
+SECURITY.md say so.
 
 **A14.** The honesty text says "Floatline charges no protocol fee; each user pays BSC network
 gas" instead of "no fees". A job has at most 6 successful negotiation transactions (3 asks, 3

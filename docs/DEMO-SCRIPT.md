@@ -96,6 +96,9 @@ End on the page.
   gets a return or yield.
 - That an accepted job proves independent work. It is evidence of an on-chain action between
   two Agent IDs.
+- That nobody can sit on a posted job. The customer can refund a claim left idle for an hour
+  (no start, nothing released), but an operator that starts at once keeps the escrow until it
+  delivers, refunds or the deadline passes.
 - "No fees". Say "Floatline charges no protocol fee; each user pays BSC network gas".
 - That Floatline is the first of anything.
 - Any number the screen does not show.

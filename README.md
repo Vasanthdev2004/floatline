@@ -24,6 +24,10 @@ reason. The customer answers in its own transaction:
   operator may ask again.
 - **Say nothing.** The ask lapses at delivery or at the deadline.
 
+Until the customer answers, the operator can **withdraw** its own open ask (`withdrawAsk`). No
+money moves, the withdrawn ask still counts toward the job's 3 asks, and the operator may ask
+again while asks are left and the deadline has not passed.
+
 The operator does the work and delivers. When the customer accepts, the operator receives the
 rest of the price. If the operator walks away instead, the customer gets back only what is
 still in escrow; the released amount is written off against the operator's Agent ID and on the
@@ -50,19 +54,28 @@ the customer accepts the delivery, the operator receives the other 2.00 and its 
 A job starts one of two ways. The operator writes the terms for a customer it names
 (`createJob`) and the customer funds it. Or the customer posts a job with the price already in
 escrow (`postJob`), and any other Agent ID holder who agrees to the same terms hash claims it
-(`claimJob`). From the claim on, the two run the same way.
+(`claimJob`). From the claim on, the two run the same way, with one addition for a posted job:
+if the operator has not called `startWork` an hour after its claim and nothing was released,
+the customer can refund the job and get the full price back, with nothing written off. An
+operator that starts at once keeps the escrow until it delivers, refunds or the deadline
+passes, so a customer posting a job should choose a short deadline and dispute a junk delivery
+within the 3-day review period.
 
 - **Agent ID is the gate.** Only an Agent ID holder can create, post or claim a job, ask for an
   early release, or release one. There is no admin allowlist of operators or customers.
 - **The customer decides every early release.** Only the job's customer can release, only
   against the ask it saw (each ask has a number, and a replaced ask can no longer be
   answered), never above the ask and never below 25% of it or 0.10 USDT, whichever is more. A
-  job has at most 3 asks and one release. Before a job ends, escrow leaves only in that release, sent by the customer.
+  job has at most 3 asks, replaced and withdrawn asks included, and one release. Each ask gets
+  at most one answer (the customer's decline or release, or the operator's withdrawal), so a
+  job has at most 6 successful negotiation transactions. Before a job ends, escrow leaves only
+  in that release, sent by the customer.
 - **Posted jobs are first come, first served, one at a time.** A claim must quote the posted
   terms hash, so nobody claims terms they have not seen. An Agent ID holds one claimed job at a
   time until it settles or is refunded. Until someone claims it, the customer can withdraw a
   posted job and get the full price back; after the deadline the Safe can too, and the money
-  still goes only to the customer.
+  still goes only to the customer. The customer's refund of an idle claim, described above,
+  also frees the operator's claim.
 - **Credit is keyed by Agent ID**, not by wallet address: rate, limit, credited settlements and
   every write-off. The ID is `keccak256` of the raw handle, which is also the registry's token
   ID. A written-off operator cannot reset by moving to a new wallet.
@@ -84,8 +97,11 @@ escrow (`postJob`), and any other Agent ID holder who agrees to the same terms h
   release pays from the vault's own balance and uses no allowance.
 - **Single-use expense receipts**, an 18-decimal token check, and deployment with the Safe as
   admin, paused, with no powers left on the deployer key.
-- **Exits never read the registry.** Settle, refund, dispute, cancel, withdrawing a posted job
-  and declining an ask work with the vault paused and the registry unavailable.
+- **Exits never read the registry.** Settle, refund (the customer's refund of an idle claim
+  included), dispute, cancel, withdrawing a posted job, declining an ask and the operator
+  withdrawing its ask work with the vault paused and the registry unavailable.
+- **The Safe cannot rule on its own job.** `resolveDispute` refuses a ruling from an admin that
+  is the job's customer or operator.
 
 ## Layout
 
@@ -218,7 +234,7 @@ pages still read field names the API has renamed or removed (`poolRepaid`, `cred
 | `/reports` | Field reports: delivered answers with both parties, where the price went and how the analyst's rate moved |
 | `/report/?id=0x…` | One delivered answer, hashed in the browser against the delivery hash before it is shown, beside its brief and its money |
 | `/jobs` | Every job with its status, price and parties |
-| `/job/?id=0x…` | The timeline of one job, its brief, the early-payment thread (each ask, decline and release with its note checked against its hash) and the receipts: the release, then the settlement or refund, adding up to the price |
+| `/job/?id=0x…` | The timeline of one job, its brief, the early-payment thread (each ask, decline, withdrawal and release, with any note checked against its hash) and the receipts: the release, then the settlement or refund, adding up to the price |
 | `/credit/?address=0x…` | Rate, limit, headroom, credited settlements, write-offs and rate history of one Agent ID, and its record as a customer |
 | `/rules` | The limits in the bytecode, the job cap, the pause state, the Safe and every admin power, with the written permissions and dispute policy |
 | `/proof` | Who has used it: every Agent ID holder whose own transaction to JobVault checked its Agent ID since the hackathon opened, each linked to the explorer, team wallets flagged |
@@ -248,7 +264,8 @@ To see it with data, run `npm run demo` in `backend/` first. See [web/README.md]
 [PERMISSIONS.md](PERMISSIONS.md) lists every power the team's Safe has, who signs each move
 that ends a job, and what nobody can do. [DISPUTE-POLICY.md](DISPUTE-POLICY.md) is how a
 disputed delivery is decided. The team controls the Safe that resolves disputes; that is not
-independent arbitration. The Safe cannot release, ask or decline for anyone, and it does not
+independent arbitration. The Safe cannot release, ask, decline or withdraw an ask for anyone,
+it cannot rule on a dispute in a job where it is the customer or the operator, and it does not
 choose whose jobs can carry an early release.
 
 ## Mainnet runbook

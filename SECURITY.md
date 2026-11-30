@@ -24,12 +24,12 @@ bugs.
   rule of one Agent ID per account to tie credit to one party. If the registry gave two parties
   the same handle, or one party many handles, Floatline would not notice. The registry is read
   only when new risk is taken on: creating, funding, posting or claiming a job, asking for an
-  early release and releasing one. Settlement, refunds, disputes, cancellations and declines
-  never read it, so a registry outage cannot lock funds. A registry that reverts is handled as
-  unavailable. A registry that answered with malformed data (for example an empty reply where a
-  number is expected) would make the credit views revert instead of returning zero; exits still
-  work because they never call it. The registry is a fixed, known contract, so this is noted, not
-  guarded.
+  early release and releasing one. Settlement, refunds, disputes, cancellations, declines and
+  withdrawn asks never read it, so a registry outage cannot lock funds. A registry that reverts
+  is handled as unavailable. A registry that answered with malformed data (for example an empty
+  reply where a number is expected) would make the credit views revert instead of returning
+  zero; exits still work because they never call it. The registry is a fixed, known contract,
+  so this is noted, not guarded.
 - **USDT** (`0x55d398326f99059fF775485246999027B3197955` on BSC, 18 decimals). JobVault checks
   18 decimals at deployment. It assumes a plain ERC-20 that moves the exact amount asked. A
   token that charged a fee on transfer, or that stopped transfers to or from the contract, would
@@ -44,12 +44,15 @@ bugs.
     choice is limited to settling what is still in escrow to the operator, with no credit, or
     refunding it to the customer, which writes off any early release. This is not independent
     arbitration, and the contract sets no deadline for a ruling.
+  - The Safe cannot rule on a dispute in a job where it is itself the customer or the operator:
+    `resolveDispute` reverts `NotAuthorized` for a job party. Such a dispute ends only when the
+    customer accepts, the operator refunds, or a later admin that is not a party rules.
   - The Safe can pause new jobs, new asks and new releases, and set the per-job cap between 2
     and 20 USDT. After a job's deadline it can refund an undelivered job to its customer (which
     writes off any early release) and withdraw an unclaimed posted job to its customer. It cannot
-    release, ask or decline for anyone, send escrow anywhere but to that job's own customer or
-    operator, change payouts, edit credit records, upgrade the contract, or change the token or
-    the registry.
+    release, ask, decline or withdraw an ask for anyone, refund an idle claim (only the customer
+    can), send escrow anywhere but to that job's own customer or operator, change payouts, edit
+    credit records, upgrade the contract, or change the token or the registry.
   - The Safe never receives tokens, unless the Safe is itself a party to the job.
 
 ## Known limits
@@ -69,6 +72,28 @@ bugs.
   release, whatever the reason the work failed. A release made just before the deadline and
   followed by a timeout refund is the customer's own choice; the skill warns a customer who
   releases with under 12 hours left.
+- **An idle claim can be refunded by its customer.** When a posted job has been claimed, the
+  operator has not called `startWork` (the job is still Funded), nothing has been released, and
+  at least `CLAIM_START_GRACE` (1 hour) has passed since the claim (`claimedAt(jobId)`), the
+  customer can refund it before the deadline. Only the customer can; inside the hour it gets
+  `NotAuthorized`. The full price goes back to the customer, the operator's one active claim is
+  freed, and nothing is written off, because nothing was released. It emits the usual
+  `JobRefunded`, works while paused and never reads the registry. A job created directly by its
+  operator has no claim, so this does not apply to it.
+- **An operator that starts at once keeps the escrow until the deadline.** The idle-claim
+  refund stops applying once the operator calls `startWork` or anything is released. An
+  operator that claims a posted job and calls `startWork` straight away holds the escrow, and
+  its one active claim, until it delivers, refunds or the deadline passes. The customer's
+  remedies: choose a short deadline when posting; dispute a junk delivery within the 3-day
+  review period (left silent, the operator can finalize it after 3 days and receive what is
+  still in escrow, with no credit); and refund the job itself after the deadline if nothing was
+  delivered.
+- **Withdrawn asks.** Only the job's operator can withdraw its open ask (`withdrawAsk`), and
+  only the current one (`StaleAsk` otherwise), while the job is Funded or InProgress. A
+  withdrawal moves no money and still counts toward the 3 asks per job; the operator may ask
+  again while asks are left and the deadline has not passed. It has no pause, deadline or
+  registry check, so it also works paused and past the deadline, where it only clears an ask
+  that can no longer be released.
 - **Credit is evidence of an on-chain action between two Agent IDs, not proof of independent
   work.** The limits the contract enforces are these: one credit per operator-customer pair,
   ever; at most 3 credits granted by one customer ID, ever; a credit needs the customer's own
@@ -93,17 +118,23 @@ bugs.
   can never gain credit again, because a credit needs a release of at least 1 USDT.
 - **Disputes have no adjudication deadline.** A disputed job keeps its escrow, and a claimed
   posted job keeps counting as the operator's one active claim, until the customer accepts, the
-  operator concedes a refund, or the Safe rules. If none of the three acts, the money stays in
-  the contract.
+  operator concedes a refund, or the Safe rules (a Safe that is the job's customer or operator
+  cannot rule; then only a later admin that is not a party can). The idle-claim refund does not
+  reach a disputed job, which was started and delivered. If none of them acts, the money stays
+  in the contract.
 - USDT sent straight to the contract, outside funding or posting a job, belongs to no job, and
   no function moves it out.
 - Bytecode limits: a job price between 2 and 20 USDT (the Safe sets the cap within that range;
   the launch value is 5), a release of at most 85% of the price, an Agent ID limit of at most
-  10 USDT, 3 asks and one release per job, and a deadline between 1 hour and 7 days after the
-  job is created.
-- Validators can move `block.timestamp` by a few seconds. Deadlines, the 3-day review period
-  and the 2-day admin timelock are long enough that this does not matter, except that a
-  transaction sent in the last seconds before a deadline may land after it.
+  10 USDT, 3 asks per job (replaced and withdrawn asks included) and one release per job, a
+  claim grace of 1 hour before an idle claim can be refunded, and a deadline between 1 hour and
+  7 days after the job is created. Each ask gets at most one answer (a decline, the release or
+  the operator's withdrawal), so a job has at most 6 successful negotiation transactions: 3
+  asks and 3 answers.
+- Validators can move `block.timestamp` by a few seconds. Deadlines, the 1-hour claim grace,
+  the 3-day review period and the 2-day admin timelock are long enough that this does not
+  matter, except that a transaction sent in the last seconds before a deadline may land after
+  it.
 - Nothing is deployed yet. The address and the Safe's signers will be published in
   [PERMISSIONS.md](PERMISSIONS.md) at deployment.
 
