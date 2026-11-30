@@ -1,15 +1,20 @@
-// End-to-end test of the helper CLI against a local anvil chain running the real contracts.
+// End-to-end test of the helper CLI against a local anvil chain running the real contract.
 //
 // Every write in the job flow is built by `floatline.mjs calldata ...` and then sent as a plain
 // transaction, which is what `baw contract-call execute` does on mainnet. This proves the
-// calldata, the job ID derivation, the receipt hash and the read commands against the actual
-// bytecode. It does not exercise `baw` itself.
+// calldata, the job ID derivation, the receipt hash, the negotiation (ask, decline, release) and
+// the read commands against the actual bytecode. It does not exercise `baw` itself.
+//
+// Notes are read through a small stand-in for the Floatline API's GET /api/documents/<hash>
+// (a child process serving files from a folder), so the hash check on notes is tested. Note
+// publishing (POST /api/documents) needs the real backend, which this test does not run: only
+// the helper's own refusal of an edited note is tested here.
 //
 // Needs: `forge build` run in ../../contracts, and anvil on PATH (or ANVIL=/path/to/anvil).
 //   node test/e2e.mjs
 
 import { spawn, execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdtempSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, existsSync, mkdirSync, copyFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,51 +71,73 @@ async function deploy(name, args, from) {
 
 const write = async (c, functionName, args, from) => mined(await wallet.writeContract({ address: c.address, abi: c.abi, functionName, args, account: from }));
 
+/// A stand-in for GET /api/documents/<hash>: serves the file named <hash> from `folder`, 404
+/// otherwise. It runs in its own process because every CLI call below blocks this one.
+function startDocServer(folder) {
+  const script = join(folder, '..', 'doc-server.cjs');
+  writeFileSync(
+    script,
+    `const http = require('http'); const fs = require('fs'); const path = require('path');
+const dir = process.argv[2];
+const srv = http.createServer((req, res) => {
+  const m = req.url.match(/^\\/api\\/documents\\/(0x[0-9a-f]{64})$/);
+  if (req.method === 'GET' && m && fs.existsSync(path.join(dir, m[1]))) {
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    return res.end(fs.readFileSync(path.join(dir, m[1])));
+  }
+  res.writeHead(404, { 'content-type': 'application/json' });
+  res.end('{"ok":false,"error":"not_found"}');
+});
+srv.listen(0, '127.0.0.1', () => console.log(srv.address().port));`,
+  );
+  const child = spawn(process.execPath, [script, folder], { stdio: ['ignore', 'pipe', 'inherit'] });
+  return new Promise((ok, fail) => {
+    child.stdout.once('data', (d) => ok({ child, url: `http://127.0.0.1:${String(d).trim()}` }));
+    child.once('error', fail);
+  });
+}
+
 let step = 0;
 const ok = (msg) => console.log(`  ok ${++step}  ${msg}`);
 
 async function main() {
   const anvil = spawn(findAnvil(), ['--port', String(PORT), '--silent'], { stdio: 'ignore' });
+  let docServer = null;
   try {
     await waitForRpc();
     const [admin, operator, customer, nobody, merchant, claimer] = await wallet.getAddresses();
 
-    // ── deploy and configure, in the mainnet runbook order ──
+    // ── deploy and configure, in the mainnet runbook order: one contract, two Safe steps ──
     const usdt = await deploy('MockUSDT', [], admin);
     const registry = await deploy('MockRegistry', [], admin);
     const vault = await deploy('JobVault', [usdt.address, registry.address, admin], admin);
-    const pool = await deploy('FloatPool', [usdt.address, registry.address, admin], admin);
     await write(registry, 'setHandle', [operator, 'alice'], admin);
     await write(registry, 'setHandle', [customer, 'carol'], admin);
-    await write(vault, 'wireFloatPool', [pool.address], admin);
-    await write(pool, 'wireJobVault', [vault.address], admin);
-    await write(pool, 'setCaps', [u('100'), u('2')], admin);
     await write(vault, 'setMaxJobPayment', [u('5')], admin);
-    await write(pool, 'grantAdvanceEligibleCustomer', [customer], admin);
-    await write(pool, 'setPaused', [false], admin);
-    await write(usdt, 'mint', [admin, u('100')], admin);
-    await write(usdt, 'approve', [pool.address, u('100')], admin);
-    await write(pool, 'deposit', [u('100'), admin], admin);
     await write(vault, 'setPaused', [false], admin);
-    await write(usdt, 'mint', [customer, u('10')], admin);
+    await write(usdt, 'mint', [customer, u('30')], admin);
 
     const dir = mkdtempSync(join(tmpdir(), 'floatline-e2e-'));
+    const docs = join(dir, 'docs');
+    mkdirSync(docs);
+    docServer = await startDocServer(docs);
+    const baseConfig = {
+      chainId: 31337,
+      rpcUrls: [RPC],
+      explorer: '',
+      jobVault: vault.address,
+      usdt: usdt.address,
+      registry: registry.address,
+      deploymentBlock: 0,
+      logChunkSize: 5000,
+      merchant: { address: merchant, baseUrl: '' },
+    };
     const configPath = join(dir, 'config.json');
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        chainId: 31337,
-        rpcUrls: [RPC],
-        explorer: '',
-        jobVault: vault.address,
-        floatPool: pool.address,
-        usdt: usdt.address,
-        registry: registry.address,
-        deploymentBlock: 0,
-        logChunkSize: 5000,
-        merchant: { address: merchant, baseUrl: '' },
-      }),
-    );
+    writeFileSync(configPath, JSON.stringify(baseConfig));
+    // The same deployment with apiUrl set, used only where a note's text is read.
+    const apiConfigPath = join(dir, 'api', 'config.json');
+    mkdirSync(dirname(apiConfigPath));
+    writeFileSync(apiConfigPath, JSON.stringify({ ...baseConfig, apiUrl: docServer.url }));
 
     // Every call is a fresh process, so each `resume` below is what an agent sees after a restart.
     const cliWith = (env, ...args) => {
@@ -128,15 +155,27 @@ async function main() {
     // Default state file: .floatline/jobs.json next to config.json.
     const statePath = join(dir, '.floatline', 'jobs.json');
     const savedJobs = () => JSON.parse(readFileSync(statePath, 'utf8')).jobs;
+    const cliApi = (...args) => cliWith({ FLOATLINE_CONFIG: apiConfigPath, FLOATLINE_STATE: statePath }, ...args);
+    // "Publish" a note to the stand-in API: the file is served under its own hash.
+    const serveNote = (file) => copyFileSync(file, join(docs, keccak256(readFileSync(file))));
     // What `baw contract-call execute` does: send exactly the calldata the CLI produced.
     const send = async (cd, from) => mined(await wallet.sendTransaction({ to: cd.to, data: cd.data, value: 0n, account: from }));
+    const erc20 = parseAbi(['function allowance(address,address) view returns (uint256)', 'function balanceOf(address) view returns (uint256)', 'function transfer(address,uint256) returns (bool)']);
+    const balance = (who) => pub.readContract({ address: usdt.address, abi: erc20, functionName: 'balanceOf', args: [who] });
 
     // ── reads before anything happens ──
     const status = cli('status');
     assert.equal(status.acceptingNewJobs, true);
-    assert.equal(status.floatPool.capital, '100.00');
-    assert.equal(status.floatPool.maxAdvance, '2.00');
-    ok('status reads caps and pool numbers');
+    assert.equal(status.asksAndReleasesOpen, true);
+    assert.equal(status.jobVault.maxJobPrice, '5.00');
+    assert.equal(status.jobVault.releasedEarlyOnLiveJobs, '0.00');
+    assert.equal(status.floatPool, undefined);
+    assert.equal(status.rules.smallestAsk, '0.10');
+    assert.equal(status.rules.asksPerJob, 3);
+    assert.equal(status.rules.creditAndPenaltyLine, '1.00');
+    assert.equal(status.rules.creditsOneCustomerCanGrant, 3);
+    assert.ok(status.note.includes('no protocol fee; each user pays BSC network gas'));
+    ok('status reads JobVault alone: the job price range, escrow and the early-release rules');
 
     let credit = cli('credit', '--address', operator);
     assert.equal(credit.hasAgentId, true);
@@ -144,8 +183,10 @@ async function main() {
     assert.equal(credit.agentId, keccak256(toBytes('alice')));
     assert.equal(credit.advanceRate, '50.00%');
     assert.equal(credit.limit.usdt, '1.80');
+    assert.equal(credit.asCustomer.creditsGranted, 0);
+    assert.equal(credit.advanceEligibleAsCustomer, undefined);
     assert.equal(cli('credit', '--address', nobody).hasAgentId, false);
-    ok('credit: new Agent ID starts at 50% and 1.80; non-holder is reported as such');
+    ok('credit: new Agent ID starts at 50% and 1.80, with its customer side; non-holder is reported as such');
 
     // ── terms and createJob ──
     const termsPath = join(dir, 'terms.json');
@@ -214,6 +255,7 @@ async function main() {
     assert.equal(job.status, 'Created');
     assert.equal(job.price.usdt, '3.00');
     assert.equal(job.termsHash, terms.termsHash);
+    assert.equal(job.advance.status, 'None');
     ok('createJob: predicted job ID matches the contract, terms hash recorded');
 
     resumed = cli('resume', '--job', jobId);
@@ -236,43 +278,233 @@ async function main() {
     const approve = cli('calldata', 'approve', '--job', jobId, '--from', customer);
     assert.equal(approve.to, usdt.address);
     await send(approve, customer);
-    const erc20 = parseAbi(['function allowance(address,address) view returns (uint256)', 'function balanceOf(address) view returns (uint256)', 'function transfer(address,uint256) returns (bool)']);
     assert.equal(await pub.readContract({ address: usdt.address, abi: erc20, functionName: 'allowance', args: [customer, vault.address] }), u('3'));
     assert.equal(cli('resume', '--job', jobId, '--address', customer).nextStep.action, 'fund');
-    await send(cli('calldata', 'fund', '--job', jobId, '--from', customer), customer);
+    const fund = cli('calldata', 'fund', '--job', jobId, '--from', customer);
+    assert.equal(fund.allowance.state, 'exact');
+    await send(fund, customer);
     assert.equal(cli('job', '--job', jobId).status, 'Funded');
-    ok('approve is for exactly the job price; resume then says fund; fund escrows it');
+    assert.equal(await pub.readContract({ address: usdt.address, abi: erc20, functionName: 'allowance', args: [customer, vault.address] }), 0n);
+    ok('approve is for exactly the job price; resume then says fund; fund escrows it and leaves no allowance');
 
     resumed = cli('resume', '--job', jobId);
     assert.equal(resumed.status, 'Funded');
     assert.equal(resumed.role, 'operator');
     assert.equal(resumed.nextStep.action, 'startWork');
     assert.equal(resumed.nextStep.option.action, 'requestAdvance');
+    assert.ok(resumed.nextStep.option.text.includes('3 ask(s) left'));
+    assert.ok(resumed.nextStep.option.command.includes('--amount'));
     resumed = cli('resume', '--job', jobId, '--address', customer);
     assert.equal(resumed.role, 'customer');
     assert.equal(resumed.nextStep.action, null);
     assert.equal(cli('resume', '--job', jobId, '--address', nobody).role, 'none');
-    ok('resume at Funded: the operator starts work (advance optional, before that); the customer waits');
+    ok('resume at Funded: the operator starts work, and asking is an option (3 left); the customer waits');
 
-    // ── quote and advance ──
-    const quote = cli('quote', '--job', jobId);
-    assert.equal(quote.available, true);
-    assert.equal(quote.lending, true);
-    assert.equal(quote.mustDrawBefore, 'startWork');
-    assert.ok(quote.timing.includes('startWork'));
-    assert.equal(quote.principal.usdt, '1.50');
-    assert.equal(quote.fee.usdt, '0.03');
-    assert.equal(quote.operatorNetAtAcceptance.usdt, '1.47');
-    const wrongCaller = cli('calldata', 'requestAdvance', '--job', jobId, '--from', customer);
-    assert.equal(wrongCaller.simulation.error, 'NotTreasury');
-    await send(cli('calldata', 'requestAdvance', '--job', jobId, '--from', operator), operator);
-    assert.equal(await pub.readContract({ address: usdt.address, abi: erc20, functionName: 'balanceOf', args: [operator] }), u('1.5'));
-    assert.equal(cli('job', '--job', jobId).advance.status, 'Issued');
-    ok('quote 1.50 + 0.03 fee; advance lands in the operator wallet');
+    // ── quote: releasable, in words ──
+    let quote = cli('quote', '--job', jobId);
+    assert.equal(quote.ok, true);
+    assert.equal(quote.canAsk, true);
+    assert.equal(quote.cap.usdt, '1.50');
+    assert.equal(quote.byRate.usdt, '1.50');
+    assert.equal(quote.headroom.usdt, '1.80');
+    assert.equal(quote.budget.usdt, '3.00');
+    assert.equal(quote.limitedBy, 'rate');
+    assert.ok(quote.limitedByText.includes('rate (50.00% of the 3.00 USDT price)'));
+    assert.equal(quote.asksLeft, 3);
+    assert.equal(quote.canRelease, false);
+    assert.deepEqual(quote.releaseBlocker, { code: 8, text: 'No ask is open.' });
+    assert.equal(quote.releaseRange, null);
+    assert.equal(quote.askRange.max.usdt, '1.50');
+    assert.ok(quote.note.includes('not collateral'));
+    ok('quote reads releasable: cap 1.50 bound by the rate, 3 asks left, and why no release is possible, in words');
 
-    assert.equal(cli('resume', '--job', jobId).nextStep.option, undefined); // the advance is drawn
+    // ── ask #1, with a note ──
+    const noAmount = cli('calldata', 'requestAdvance', '--job', jobId, '--from', operator);
+    assert.equal(noAmount.ok, false);
+    assert.ok(noAmount.error.startsWith('usage: calldata requestAdvance'));
+    const overCap = cli('calldata', 'requestAdvance', '--job', jobId, '--amount', '1.51', '--from', operator);
+    assert.equal(overCap.ok, false);
+    assert.equal(overCap.error, 'over_cap');
+    assert.equal(overCap.data, undefined);
+    assert.ok(overCap.hint.includes('1.50 USDT, bound by'));
+    const wrongCaller = cli('calldata', 'requestAdvance', '--job', jobId, '--amount', '1.5', '--from', customer);
+    assert.equal(wrongCaller.simulation.error, 'NotAuthorized');
+    assert.ok(wrongCaller.simulation.hint.includes('only the operator asks'));
+    ok('requestAdvance: no --amount is a usage error, above the cap is refused before any calldata, the wrong caller simulates to NotAuthorized');
+
+    const askText = 'I am buying the 0.25 USDT dataset up front; this covers it and my first day.';
+    const askNote1 = join(dir, 'note-ask-1.json');
+    const n1 = cli('note', '--job', jobId, '--move', 'ask', '--ask-no', '1', '--amount', '1.5', '--text', askText, '--out', askNote1);
+    assert.equal(n1.ok, true);
+    const n1Bytes = readFileSync(askNote1);
+    assert.equal(n1Bytes.toString('utf8'), JSON.stringify({ floatlineNote: 1, jobId, move: 'ask', askNo: 1, amountUSDT: '1.50', text: askText }));
+    assert.equal(n1.noteHash, keccak256(n1Bytes));
+    assert.ok(n1.notice.startsWith('Notes are public'));
+    assert.ok(n1.use.includes(`calldata requestAdvance --job ${jobId} --amount 1.50 --note-file`));
+    assert.equal(cli('note', '--job', jobId, '--move', 'ask', '--ask-no', '2', '--amount', '1.5', '--text', 'x', '--out', join(dir, 'n-bad.json')).ok, false);
+    assert.ok(cli('note', '--job', jobId, '--move', 'ask', '--ask-no', '1', '--amount', '1.5', '--text', 'x'.repeat(601), '--out', join(dir, 'n-long.json')).error.includes('600'));
+    assert.ok(cli('note', '--job', jobId, '--move', 'release', '--ask-no', '1', '--amount', '1', '--text', 'x', '--out', join(dir, 'n-early.json')).error.includes('No ask is open'));
+    ok('note writes the canonical file and its hash and says notes are public; a wrong ask number, a long text or a move not possible is refused');
+
+    const mismatched = cli('calldata', 'requestAdvance', '--job', jobId, '--amount', '1.4', '--note-file', askNote1, '--from', operator);
+    assert.equal(mismatched.ok, false);
+    assert.ok(mismatched.error.includes('does not match this move (amountUSDT)'));
+    const edited = join(dir, 'note-ask-1-edited.json');
+    writeFileSync(edited, `${n1Bytes.toString('utf8')}\n`);
+    assert.ok(cli('calldata', 'requestAdvance', '--job', jobId, '--amount', '1.5', '--note-file', edited, '--from', operator).error.includes('canonical'));
+    assert.ok(cli('publish', '--file', edited).error.includes('canonical'));
+    ok('a note that says another amount, or an edited note, is refused before calldata; publish refuses the edited note too');
+
+    const ask1 = cli('calldata', 'requestAdvance', '--job', jobId, '--amount', '1.5', '--note-file', askNote1, '--from', operator);
+    assert.equal(ask1.simulation.ok, true);
+    assert.equal(ask1.to, vault.address);
+    assert.equal(ask1.summary.askNo, 1);
+    assert.equal(ask1.summary.amount.show, '1.50');
+    assert.equal(ask1.summary.cap.show, '1.50');
+    assert.equal(ask1.summary.minRelease.show, '0.375'); // A10: not rounded to 0.38
+    assert.equal(ask1.summary.minRelease.usdt, '0.38');
+    assert.equal(ask1.summary.noteHash, n1.noteHash);
+    assert.ok(ask1.summary.text.includes('Asking moves no money, and the customer decides'));
+    assert.equal(ask1.warning, undefined);
+    await send(ask1, operator);
+    serveNote(askNote1);
+    ok('requestAdvance #1 for 1.50 with its note hash; the smallest release of it shows exactly 0.375, not 0.38');
+
+    resumed = cli('resume', '--job', jobId, '--address', customer);
+    assert.equal(resumed.nextStep.action, 'answerAsk');
+    assert.ok(resumed.nextStep.command.includes(`negotiation --job ${jobId}`));
+    assert.ok(resumed.nextStep.text.includes('never pick one for them'));
+    assert.deepEqual(resumed.nextStep.choices.map((c) => c.choice), ['release all', 'release part', 'decline']);
+    assert.ok(resumed.nextStep.choices[0].command.includes('--ask-no 1 --full'));
+    assert.ok(resumed.nextStep.choices[2].command.includes('declineAdvance') && resumed.nextStep.choices[2].command.includes('--ask-no 1'));
+    assert.equal(resumed.nextStep.choices[1].range.min.show, '0.375');
+    resumed = cli('resume', '--job', jobId);
+    assert.equal(resumed.nextStep.action, 'startWork');
+    assert.ok(resumed.nextStep.text.includes('waiting for the customer\'s answer; do not ask again'));
+    assert.equal(resumed.nextStep.option, undefined);
+    ok('resume after the ask: the customer gets three choices tied to ask #1 and no pick; the operator is not offered a re-ask');
+
+    let neg = cliApi('negotiation', '--job', jobId);
+    assert.equal(neg.ok, true);
+    assert.equal(neg.logsComplete, true);
+    assert.equal(neg.negotiation.status, 'Asked');
+    assert.equal(neg.negotiation.openAskNo, 1);
+    let asksInThread = neg.thread.filter((t) => t.kind === 'ask');
+    assert.equal(asksInThread.length, 1);
+    assert.equal(asksInThread[0].note.status, 'shown');
+    assert.equal(asksInThread[0].note.text, askText);
+    assert.equal(asksInThread[0].capAtAsk.usdt, '1.50');
+    assert.ok(neg.records.operator.text.startsWith('Record: rate 50.00%, limit 1.80, credited 0 from 0 customer(s), write-offs 0'));
+    assert.equal(neg.records.customer.creditsGranted, 0);
+    assert.equal(neg.ifWalkAway.customerRecovers.usdt, '3.00');
+    assert.equal(neg.choices.length, 3);
+    assert.ok(neg.choicesNote.includes('Never pick one for them'));
+    assert.ok(neg.thread.some((t) => t.kind === 'system' && t.text.startsWith('Funded')));
+    assert.equal(cli('negotiation', '--job', jobId).thread.find((t) => t.kind === 'ask').note.status, 'not fetched'); // no apiUrl
+    ok('negotiation: the ask with its hash-checked note, both records, the walk-away line and the customer\'s three choices');
+
+    // ── decline #1 with a suggestion ──
+    assert.ok(cli('calldata', 'declineAdvance', '--job', jobId, '--suggest', '1', '--from', customer).error.includes('--ask-no'));
+    assert.equal(cli('calldata', 'declineAdvance', '--job', jobId, '--ask-no', '2', '--from', customer).error, 'stale_ask');
+    assert.equal(cli('calldata', 'declineAdvance', '--job', jobId, '--ask-no', '1', '--suggest', '1.5', '--from', customer).error, 'suggestion_not_lower');
+    assert.equal(cli('calldata', 'declineAdvance', '--job', jobId, '--ask-no', '1', '--suggest', '0.05', '--from', customer).error, 'suggestion_too_small');
+    const declineText = 'I would release 1.00 now and the rest at delivery.';
+    const declineNote = join(dir, 'note-decline-1.json');
+    const nd = cli('note', '--job', jobId, '--move', 'decline', '--ask-no', '1', '--suggest', '1', '--text', declineText, '--out', declineNote);
+    assert.equal(nd.note.amountUSDT, '1.50');
+    assert.equal(nd.note.suggestedUSDT, '1.00');
+    const decline = cliApi('calldata', 'declineAdvance', '--job', jobId, '--ask-no', '1', '--suggest', '1', '--note-file', declineNote, '--from', customer);
+    assert.equal(decline.simulation.ok, true);
+    assert.equal(decline.summary.answering.askNo, 1);
+    assert.equal(decline.summary.answering.exactAmount, '1.50');
+    assert.equal(decline.summary.answering.note.hash, n1.noteHash);
+    assert.equal(decline.summary.answering.note.status, 'shown');
+    assert.ok(decline.summary.text.includes(`Ask #1 for exactly 1.50 USDT, note ${n1.noteHash} (hash-checked): "${askText}"`));
+    assert.equal(decline.summary.suggested.show, '1.00');
+    assert.ok(decline.summary.text.includes('It is not binding'));
+    assert.equal(decline.summary.noteHash, nd.noteHash);
+    await send(decline, customer);
+    serveNote(declineNote);
+    assert.equal(await balance(operator), 0n);
+    ok('declineAdvance needs --ask-no; a wrong number, a suggestion not lower or too small are refused; the summary repeats ask #1, its note hash and hash-checked text');
+
+    resumed = cli('resume', '--job', jobId);
+    assert.equal(resumed.nextStep.option.action, 'requestAdvance');
+    assert.ok(resumed.nextStep.option.text.startsWith('The customer declined the last ask'));
+    assert.ok(resumed.nextStep.option.text.includes('2 ask(s) left'));
+    assert.equal(cli('resume', '--job', jobId, '--address', customer).nextStep.action, null);
+    assert.equal(cli('quote', '--job', jobId).advanceStatus, 'Declined');
+    ok('resume after the decline: the operator may ask again (2 left); the customer waits');
+
+    // ── ask #2 at the suggestion ──
+    const ask2 = cli('calldata', 'requestAdvance', '--job', jobId, '--amount', '1', '--from', operator);
+    assert.equal(ask2.summary.askNo, 2);
+    assert.equal(ask2.summary.amount.show, '1.00');
+    assert.equal(ask2.summary.noteHash, null);
+    await send(ask2, operator);
+    neg = cliApi('negotiation', '--job', jobId);
+    asksInThread = neg.thread.filter((t) => t.kind === 'ask');
+    assert.equal(asksInThread[0].outcome, 'declined, suggested 1.00');
+    assert.equal(asksInThread[1].label, 'Ask #2 (accepted the suggestion)');
+    assert.equal(neg.thread.find((t) => t.kind === 'decline').note.text, declineText);
+    resumed = cli('resume', '--job', jobId, '--address', customer);
+    assert.equal(resumed.nextStep.action, 'answerAsk');
+    assert.ok(resumed.nextStep.choices[0].command.includes('--ask-no 2 --full'));
+    ok('ask #2 at the suggested 1.00 is labelled "accepted the suggestion"; resume ties the customer\'s choices to ask #2');
+
+    // ── a release built for the ask the user reviewed earlier is refused (A9) ──
+    const stale = cli('calldata', 'releaseAdvance', '--job', jobId, '--ask-no', '1', '--full', '--from', customer);
+    assert.equal(stale.ok, false);
+    assert.equal(stale.error, 'stale_ask');
+    assert.equal(stale.data, undefined);
+    assert.equal(stale.currentAsk.askNo, 2);
+    assert.ok(stale.hint.includes('Review ask #2 with the user from the start'));
+    assert.ok(cli('calldata', 'releaseAdvance', '--job', jobId, '--full', '--from', customer).error.includes('--ask-no'));
+    assert.ok(cli('calldata', 'releaseAdvance', '--job', jobId, '--ask-no', '2', '--from', customer).error.startsWith('usage'));
+    assert.ok(cli('calldata', 'releaseAdvance', '--job', jobId, '--ask-no', '2', '--full', '--amount', '1', '--from', customer).error.startsWith('usage'));
+    ok('a release for stale ask #1 is refused before any calldata, with a fresh-review hint; --ask-no and exactly one of --full / --amount are required');
+
+    // ── release ask #2 in full ──
+    const release = cliApi('calldata', 'releaseAdvance', '--job', jobId, '--ask-no', '2', '--full', '--from', customer);
+    assert.equal(release.simulation.ok, true);
+    assert.equal(release.summary.amount.show, '1.00');
+    const relText = release.summary.text;
+    assert.ok(relText.startsWith(`You are releasing 1.00 of your escrowed 3.00 USDT to ${operator} (alice.ai).`));
+    assert.ok(relText.includes('Record: rate 50.00%, limit 1.80, credited 0 from 0 customer(s), write-offs 0 (0 of 1 USDT or more), lost 0.00'));
+    assert.ok(relText.includes('The contract would allow at most 1.50 USDT (bound by the operator Agent ID\'s rate'));
+    assert.ok(relText.endsWith('If they do not deliver, you can get back only 2.00 USDT; 1.00 USDT is written off against their Agent ID; nobody reimburses you.'));
+    assert.equal(release.summary.walkAway.customerRecovers.usdt, '2.00');
+    assert.equal(release.summary.walkAway.keptByOperator.usdt, '1.00');
+    assert.ok(release.summary.yourRecord.startsWith('Record as a customer: 0 write-off(s)'));
+    assert.equal(release.summary.answering.askNo, 2);
+    assert.equal(release.summary.answering.note.status, 'none');
+    assert.ok(release.summary.creditLine.includes('at least 1 USDT: if you accept the delivery yourself'));
+    assert.ok(release.summary.kind.startsWith('release all'));
+    assert.equal(release.warning, undefined);
+    const released = await send(release, customer);
+    assert.equal(await balance(operator), u('1'));
+    const releaseTx = cli('tx', '--hash', released.transactionHash);
+    assert.deepEqual(releaseTx.usdtTransfersInOrder.map((t) => [t.from, t.to, t.amount]), [['JobVault', operator, '1.00']]);
+    const relEvent = releaseTx.events.find((e) => e.event === 'AdvanceReleased');
+    assert.equal(relEvent.args.cap, u('1.5').toString()); // the cap measured before the money moved
+    ok('releaseAdvance --ask-no 2 --full: the walk-away summary (amount, record, cap and what binds it, what is lost); 1.00 lands with the operator');
+
+    resumed = cli('resume', '--job', jobId);
+    assert.equal(resumed.nextStep.action, 'startWork');
+    assert.ok(resumed.nextStep.text.includes('1.00 USDT of the price was released to you early: deliver before the deadline'));
+    assert.equal(resumed.nextStep.option, undefined);
+    resumed = cli('resume', '--job', jobId, '--address', customer);
+    assert.equal(resumed.nextStep.action, null);
+    assert.ok(resumed.nextStep.text.includes('the customer can refund only 2.00 USDT'));
+    quote = cli('quote', '--job', jobId);
+    assert.equal(quote.askBlocker.code, 4);
+    assert.equal(quote.releaseBlocker.code, 4);
+    assert.equal(quote.advanceStatus, 'Released');
+    assert.equal(quote.inEscrow.usdt, '2.00');
+    assert.equal(cli('calldata', 'requestAdvance', '--job', jobId, '--amount', '0.2', '--from', operator).error, 'ask_blocked');
+    ok('resume after the release: the operator is told to deliver before the deadline and offered no ask; quote says one release per job');
+
     await send(cli('calldata', 'startWork', '--job', jobId, '--from', operator), operator);
-
     resumed = cli('resume', '--job', jobId);
     assert.equal(resumed.status, 'InProgress');
     assert.equal(resumed.nextStep.action, 'submitDelivery');
@@ -321,39 +553,125 @@ async function main() {
     const settle = await send(cli('calldata', 'acceptDelivery', '--job', jobId, '--from', customer), customer);
     const tx = cli('tx', '--hash', settle.transactionHash);
     assert.equal(tx.state, 'confirmed');
-    assert.deepEqual(
-      tx.usdtTransfersInOrder.map((t) => [t.from, t.to, t.amount]),
-      [
-        ['JobVault', 'FloatPool', '1.53'],
-        ['JobVault', operator, '1.47'],
-      ],
-    );
-    assert.ok(tx.events.some((e) => e.event === 'CreditRepaymentRecorded' && e.args.credited === true));
+    assert.deepEqual(tx.usdtTransfersInOrder.map((t) => [t.from, t.to, t.amount]), [['JobVault', operator, '2.00']]);
+    const creditIdx = tx.events.findIndex((e) => e.event === 'CreditRepaymentRecorded');
+    assert.equal(tx.events[creditIdx].args.credited, true);
+    assert.equal(tx.events[creditIdx - 1].event, 'AdvanceSettled');
+    assert.equal(tx.events[creditIdx + 1].event, 'RateChanged');
+    assert.equal(tx.events[creditIdx + 1].logIndex, tx.events[creditIdx].logIndex + 1);
     assert.ok(tx.events.some((e) => e.event === 'SettlementRecorded' && e.args.explicitCustomerAcceptance === true));
-    ok('acceptDelivery: USDT moves vault -> pool 1.53 first, then vault -> operator 1.47');
+    assert.equal(tx.events.find((e) => e.event === 'JobSettled').args.releasedEarly, u('1').toString());
+    ok('acceptDelivery after a 1.00 release: the vault pays the operator the remaining 2.00, credited, RateChanged right after');
 
     credit = cli('credit', '--address', operator);
     assert.equal(credit.advanceRate, '55.00%');
     assert.equal(credit.limit.usdt, '2.30');
     assert.equal(credit.creditedRepayments, 1);
+    assert.equal(credit.repayments, 1);
     assert.equal(credit.settledJobs, 1);
-    ok('credit after one accepted job: 55% and 2.30');
+    assert.equal(cli('credit', '--address', customer).asCustomer.creditsGranted, 1);
+    neg = cli('negotiation', '--job', jobId);
+    assert.equal(neg.negotiation.status, 'Settled');
+    assert.equal(neg.ifWalkAway, null);
+    assert.ok(neg.thread.some((t) => t.text === 'Settled: 2.00 USDT to the operator at settlement, after 1.00 released early'));
+    assert.ok(neg.thread.some((t) => t.text === 'The operator\'s Agent ID was credited for this job'));
+    assert.equal(cli('resume', '--job', jobId).nextStep.text, 'This job is finished (Accepted). Nothing to do.');
+    ok('credit after one accepted job with a 1.00 release: 55% and 2.30; the customer granted 1 credit; the thread shows the settlement');
 
-    // ── a second job, refunded with an open advance ──
+    // ── a second job: exact amounts at the 1 USDT line, a cash counter, then a walk-away ──
     const create2 = cli('calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '3', '--terms-file', termsPath, '--from', operator);
     await send(create2, operator);
-    await send(cli('calldata', 'approve', '--job', create2.jobId), customer);
-    await send(cli('calldata', 'fund', '--job', create2.jobId), customer);
-    assert.equal(cli('calldata', 'refund', '--job', create2.jobId).warning, undefined);
-    await send(cli('calldata', 'requestAdvance', '--job', create2.jobId), operator);
-    const refund = cli('calldata', 'refund', '--job', create2.jobId, '--from', operator);
-    assert.ok(refund.warning.includes('written') || refund.warning.includes('writes the advance off'));
-    await send(refund, operator);
+    const job2 = create2.jobId;
+    await send(cli('calldata', 'approve', '--job', job2), customer);
+    await send(cli('calldata', 'fund', '--job', job2), customer);
+    assert.equal(cli('calldata', 'refund', '--job', job2).warning, undefined);
+    assert.equal(cli('quote', '--job', job2).cap.usdt, '1.65'); // 55% of 3.00
+
+    const a999 = cli('calldata', 'requestAdvance', '--job', job2, '--amount', '0.999', '--from', operator);
+    assert.equal(a999.summary.amount.usdt, '1.00'); // what 2-decimal rounding alone would say
+    assert.equal(a999.summary.amount.show, '0.999');
+    assert.ok(a999.summary.text.includes('release 0.999 USDT'));
+    assert.ok(a999.summary.creditLine.startsWith('0.999 USDT is below 1 USDT'));
+    const a100 = cli('calldata', 'requestAdvance', '--job', job2, '--amount', '1', '--from', operator);
+    assert.equal(a100.summary.amount.show, '1.00');
+    assert.ok(!a100.summary.creditLine.includes('below 1 USDT'));
+    ok('A10 on an ask: 0.999 is shown as 0.999, never 1.00, and said to be below the 1 USDT line; 1 shows as 1.00');
+
+    const askNote2 = join(dir, 'note-job2-ask-1.json');
+    const n2 = cli('note', '--job', job2, '--move', 'ask', '--ask-no', '1', '--amount', '1.5', '--text', 'Same work as last time.', '--out', askNote2);
+    await send(cli('calldata', 'requestAdvance', '--job', job2, '--amount', '1.5', '--note-file', askNote2, '--from', operator), operator);
+    // Not published yet, then a file served under the hash that is not the note: neither is shown.
+    let shownNote = cliApi('negotiation', '--job', job2).thread.find((t) => t.kind === 'ask').note;
+    assert.equal(shownNote.status, 'not published');
+    assert.equal(shownNote.text, undefined);
+    writeFileSync(join(docs, n2.noteHash), readFileSync(askNote2, 'utf8').replace('Same work', 'Pay me now, it is safe'));
+    shownNote = cliApi('negotiation', '--job', job2).thread.find((t) => t.kind === 'ask').note;
+    assert.equal(shownNote.status, 'does not match, hidden');
+    assert.equal(shownNote.text, undefined);
+    const tamperedRelease = cliApi('calldata', 'releaseAdvance', '--job', job2, '--ask-no', '1', '--amount', '0.6', '--from', customer);
+    assert.equal(tamperedRelease.summary.answering.note.status, 'does not match, hidden');
+    assert.ok(!JSON.stringify(tamperedRelease).includes('Pay me now'));
+    ok('a note not yet published, or a served file that does not hash to the on-chain value, is never shown as the note');
+
+    quote = cli('quote', '--job', job2);
+    assert.equal(quote.releaseRange.min.show, '0.375');
+    assert.equal(quote.releaseRange.max.show, '1.50');
+    assert.ok(quote.releaseRange.text.includes('from 0.375 to 1.50 USDT'));
+    const tooSmall = cli('calldata', 'releaseAdvance', '--job', job2, '--ask-no', '1', '--amount', '0.37', '--from', customer);
+    assert.equal(tooSmall.error, 'below_minimum_release');
+    assert.ok(tooSmall.hint.includes('exactly 0.375 USDT'));
+    assert.equal(cli('calldata', 'releaseAdvance', '--job', job2, '--ask-no', '1', '--amount', '1.6', '--from', customer).error, 'above_ask');
+
+    const r999 = cli('calldata', 'releaseAdvance', '--job', job2, '--ask-no', '1', '--amount', '0.999', '--from', customer);
+    assert.equal(r999.simulation.ok, true);
+    assert.equal(r999.summary.amount.show, '0.999');
+    assert.equal(r999.summary.walkAway.customerRecovers.show, '2.001');
+    assert.ok(r999.summary.text.startsWith('You are releasing 0.999 of your escrowed 3.00 USDT'));
+    assert.ok(r999.summary.text.endsWith('you can get back only 2.001 USDT; 0.999 USDT is written off against their Agent ID; nobody reimburses you.'));
+    assert.ok(r999.summary.creditLine.startsWith('0.999 USDT is below 1 USDT'));
+    const r100 = cli('calldata', 'releaseAdvance', '--job', job2, '--ask-no', '1', '--amount', '1', '--from', customer);
+    assert.equal(r100.summary.amount.show, '1.00');
+    assert.ok(r100.summary.text.includes('you can get back only 2.00 USDT; 1.00 USDT is written off'));
+    ok('A10 on a release: 0.999 and its 2.001 remainder are shown exactly; the minimum shows as exactly 0.375; 1 shows as 1.00');
+
+    const part = cli('calldata', 'releaseAdvance', '--job', job2, '--ask-no', '1', '--amount', '0.6', '--from', customer);
+    assert.ok(part.summary.kind.includes('a counter paid in cash'));
+    assert.ok(part.summary.answeringText.includes('You release 0.60 of the 1.50 asked'));
+    assert.ok(part.summary.text.includes('Record: rate 55.00%, limit 2.30, credited 1 from 1 customer(s)'));
+    const opBefore = await balance(operator);
+    await send(part, customer);
+    assert.equal((await balance(operator)) - opBefore, u('0.6'));
+    neg = cli('negotiation', '--job', job2);
+    assert.equal(neg.thread.find((t) => t.kind === 'release').label, 'Released part');
+    assert.equal(neg.thread.find((t) => t.kind === 'ask').outcome, 'released part');
+    assert.ok(neg.ifWalkAway.line.includes('the customer can get back 2.40 USDT; the 0.60 USDT already released stays with the operator'));
+    ok('a cash counter: ask 1.50, the customer releases 0.60 in one transaction; the thread says "Released part"');
+
+    // The operator walks away (concedes a refund): the customer gets the 2.40 left, 0.60 is written off.
+    const refund2 = cli('calldata', 'refund', '--job', job2, '--from', operator);
+    assert.ok(refund2.warning.startsWith('0.60 USDT of the 3.00 USDT price was released to the operator early.'));
+    assert.ok(refund2.warning.includes('only what is still in escrow (2.40 USDT)'));
+    assert.ok(refund2.warning.includes('below 1 USDT, so the rate does not drop'));
+    assert.ok(refund2.warning.includes('Nobody reimburses the customer'));
+    assert.equal(refund2.summary.customerGetsBack.usdt, '2.40');
+    const custBefore = await balance(customer);
+    const refundTx = cli('tx', '--hash', (await send(refund2, operator)).transactionHash);
+    assert.equal((await balance(customer)) - custBefore, u('2.4'));
+    assert.equal(refundTx.events.find((e) => e.event === 'AdvanceWrittenOff').args.penalty, false);
     credit = cli('credit', '--address', operator);
-    assert.equal(credit.advanceRate, '40.00%'); // 55 - 15
+    assert.equal(credit.advanceRate, '55.00%');
     assert.equal(credit.writeOffs, 1);
-    assert.equal(credit.lostPrincipal.usdt, '1.65');
-    ok('refund with an open advance carries a warning; the write-off shows on the Agent ID');
+    assert.equal(credit.penalties, 0);
+    assert.equal(credit.lostPrincipal.usdt, '0.60');
+    assert.equal(credit.headroom.usdt, '1.70');
+    const custCredit = cli('credit', '--address', customer);
+    assert.equal(custCredit.asCustomer.writeOffs, 1);
+    assert.equal(custCredit.asCustomer.writtenOff.usdt, '0.60');
+    neg = cli('negotiation', '--job', job2);
+    assert.equal(neg.negotiation.status, 'WrittenOff');
+    assert.ok(neg.thread.some((t) => t.text === 'Written off: 0.60 USDT against the operator\'s Agent ID'));
+    assert.ok(neg.thread.some((t) => t.text === 'Refunded: 2.40 USDT back to the customer'));
+    ok('a walk-away refund after a 0.60 release: the customer gets 2.40, 0.60 is written off on both records, no rate cut below 1 USDT');
 
     // ── listings ──
     const mine = cli('jobs', '--mine', operator);
@@ -364,8 +682,11 @@ async function main() {
     ok('jobs: lists by party and by open status');
 
     assert.equal(cli('job', '--job', `0x${'11'.repeat(32)}`).ok, false);
-    assert.equal(cli('quote', '--job', jobId).available, false);
-    ok('unknown job and unavailable quote are reported, not thrown');
+    assert.equal(cli('quote', '--job', `0x${'11'.repeat(32)}`).error, 'unknown_job');
+    quote = cli('quote', '--job', jobId);
+    assert.equal(quote.canAsk, false);
+    assert.equal(quote.askBlocker.code, 2);
+    ok('an unknown job is reported, not thrown; a settled job quotes no ask, with the reason');
 
     // ── posted jobs: the customer posts and escrows, another holder claims ──
     await write(registry, 'setHandle', [claimer, 'erin'], admin);
@@ -386,7 +707,8 @@ async function main() {
     assert.equal(unlimited.ok, false);
     assert.ok(unlimited.error.includes('unlimited'));
     assert.equal(existsSync(statePath) && savedJobs().some((e) => e.kind === 'posted'), false); // nothing refused was saved
-    ok('approve: a bare amount, an amount that is not the price, and an unlimited amount are all refused');
+    assert.ok(cli('calldata', 'revoke', '--spender', 'pool').error.includes('only be vault'));
+    ok('approve: a bare amount, an amount that is not the price, and an unlimited amount are all refused; there is no pool to approve');
 
     const approvePost = cli('calldata', 'approve', '--post', ...postArgs);
     assert.equal(approvePost.ok, true);
@@ -410,6 +732,7 @@ async function main() {
     assert.equal(waiting.status, 'Posted');
     assert.equal(waiting.operator, null);
     assert.equal(waiting.operatorAgentId, null);
+    assert.equal(waiting.advance.inEscrow.usdt, '3.00');
     assert.ok(waiting.nextSteps[0].includes('claim'));
     const queue = cli('jobs', '--posted');
     assert.equal(queue.total, 1);
@@ -447,6 +770,7 @@ async function main() {
     const claim = cli('calldata', 'claimJob', '--job', postedId, '--terms-file', postedTerms, '--from', claimer);
     assert.equal(claim.simulation.ok, true);
     assert.ok(claim.summary.advance.startsWith('possible'));
+    assert.ok(claim.summary.advance.includes('the customer decides'));
     assert.ok(claim.summary.timeToDeliver.hoursLeft > 47 && claim.summary.timeToDeliver.hoursLeft <= 48);
     assert.equal(claim.summary.timeToDeliver.minHours, 12);
     assert.equal(claim.warning, undefined);
@@ -455,21 +779,28 @@ async function main() {
     assert.equal(claimedJob.status, 'Funded');
     assert.equal(getAddress(claimedJob.operator), getAddress(claimer));
     assert.equal(cli('calldata', 'claimJob', '--job', postedId, '--terms-file', postedTerms, '--from', operator).ok, false);
-    ok('claimJob: wrong terms, no Agent ID and own job refused; the claim binds the operator and funds the job');
+    ok('claimJob: wrong terms, no Agent ID and own job refused; no eligibility read; the claim binds the operator and funds the job');
 
     resumed = cli('resume', '--job', postedId, '--address', claimer);
     assert.equal(resumed.status, 'Funded');
     assert.equal(resumed.role, 'operator');
     assert.equal(resumed.nextStep.action, 'startWork');
+    assert.equal(resumed.nextStep.option.action, 'requestAdvance');
     assert.deepEqual(resumed.disagreements, []); // a claimed posted job is still the saved posted job
     resumed = cli('resume', '--job', postedId);
     assert.equal(resumed.role, 'customer');
     assert.equal(resumed.nextStep.action, null);
-    ok('posted job after the claim: resume gives the claimer startWork and the customer nothing to send');
+    ok('posted job after the claim: resume gives the claimer startWork (ask optional) and the customer nothing to send');
 
     // erin is new: 50% of 3.00 is 1.50, the 1.00 budget binds.
-    assert.equal(cli('quote', '--job', postedId).principal.usdt, '1.00');
-    await send(cli('calldata', 'requestAdvance', '--job', postedId), claimer);
+    quote = cli('quote', '--job', postedId);
+    assert.equal(quote.cap.usdt, '1.00');
+    assert.equal(quote.limitedBy, 'budget');
+    await send(cli('calldata', 'requestAdvance', '--job', postedId, '--amount', '1', '--from', claimer), claimer);
+    const postedRelease = cli('calldata', 'releaseAdvance', '--job', postedId, '--ask-no', '1', '--full', '--from', customer);
+    assert.ok(postedRelease.summary.text.includes(`to ${claimer} (erin.ai)`));
+    assert.ok(postedRelease.summary.text.includes('(bound by the job\'s budget (1.00 USDT))'));
+    await send(postedRelease, customer);
 
     // One live claim per Agent ID; the customer withdraws a second posted job nobody took.
     await send(cli('calldata', 'approve', '--post', '--from', customer, '--price', '2', '--terms-file', postedTerms), customer);
@@ -477,10 +808,9 @@ async function main() {
     await send(second, customer);
     const limited = cli('calldata', 'claimJob', '--job', second.jobId, '--terms-file', postedTerms, '--from', claimer);
     assert.equal(limited.simulation.error, 'ClaimLimit');
-    const before = await pub.readContract({ address: usdt.address, abi: usdt.abi, functionName: 'balanceOf', args: [customer] });
+    const before = await balance(customer);
     await send(cli('calldata', 'cancelPosted', '--job', second.jobId), customer);
-    const after = await pub.readContract({ address: usdt.address, abi: usdt.abi, functionName: 'balanceOf', args: [customer] });
-    assert.equal(after - before, u('2'));
+    assert.equal((await balance(customer)) - before, u('2'));
     assert.equal(cli('job', '--job', second.jobId).status, 'Cancelled');
 
     await send(cli('calldata', 'startWork', '--job', postedId), claimer);
@@ -489,10 +819,11 @@ async function main() {
     await send(cli('calldata', 'submitDelivery', '--job', postedId, '--file', work), claimer);
     const accept = await send(cli('calldata', 'acceptDelivery', '--job', postedId), customer);
     const settled = cli('tx', '--hash', accept.transactionHash);
-    assert.deepEqual(settled.usdtTransfersInOrder.map((t) => [t.from, t.to, t.amount]), [['JobVault', 'FloatPool', '1.02'], ['JobVault', claimer, '1.98']]);
+    assert.deepEqual(settled.usdtTransfersInOrder.map((t) => [t.from, t.to, t.amount]), [['JobVault', claimer, '2.00']]);
     const mineClaimed = cli('jobs', '--mine', claimer);
     assert.deepEqual(mineClaimed.jobs.map((j) => j.status), ['Accepted']);
-    ok('posted job: one live claim per Agent ID, withdrawal refunds the customer, settlement pays the pool 1.02 first');
+    assert.equal(cli('credit', '--address', customer).asCustomer.creditsGranted, 2);
+    ok('posted job: release bound by the budget, one live claim per Agent ID, withdrawal refunds the customer, settlement pays the rest');
 
     // ── resume after a restart: a job saved but never sent, the list, chain only, disagreements ──
     const unsent = cli('calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '2.5', '--budget', '0.5', '--terms-file', termsPath, '--deadline-hours', '12', '--from', operator);
@@ -605,9 +936,11 @@ async function main() {
     const postOver = cliWith(postedState, 'calldata', 'postJob', '--from', customer, '--price', '2', '--terms-file', postedTerms);
     assert.equal(postOver.allowance.state, 'more than needed');
     assert.ok(postOver.warning.includes('more than this job\'s price'));
+    assert.equal(postOver.simulation.error, 'AllowanceNotExact'); // JobVault itself refuses an oversized allowance
+    assert.ok(postOver.simulation.hint.includes('not exactly the price'));
     await send(cli('calldata', 'approve', '--amount', '0', '--from', customer), customer);
     assert.equal(cliWith(postedState, 'resume', '--job', unsentPost.jobId).nextStep.action, 'approve');
-    ok('an allowance above the price is "more than needed", not exact: resume and postJob say revoke first');
+    ok('an allowance above the price is "more than needed", not exact: resume and postJob say revoke first, and JobVault refuses it');
 
     // ── a created job: approve --job is exactly its price, and only while it can be funded ──
     await write(usdt, 'mint', [customer, u('10')], admin);
@@ -630,6 +963,9 @@ async function main() {
     resumed = cliWith(extraState, 'resume', '--job', job3, '--address', customer);
     assert.equal(resumed.allowance.state, 'more than needed');
     assert.equal(resumed.nextStep.action, 'revoke');
+    const fundOver = cli('calldata', 'fund', '--job', job3, '--from', customer);
+    assert.equal(fundOver.allowance.state, 'more than needed');
+    assert.equal(fundOver.simulation.error, 'AllowanceNotExact');
     await send(cli('calldata', 'revoke', '--from', customer), customer);
     resumed = cliWith(extraState, 'resume', '--job', job3, '--address', customer);
     assert.equal(resumed.allowance.state, 'short');
@@ -640,32 +976,35 @@ async function main() {
     assert.equal(resumed.nextStep.action, 'fund');
     assert.equal(resumed.nextStep.revoke, undefined);
     await send(cli('calldata', 'fund', '--job', job3, '--from', customer), customer);
-    ok('resume on a created job: more than the price is revoked first, then the exact price, then fund');
+    ok('resume on a created job: more than the price is revoked first (fund would fail), then the exact price, then fund');
 
-    // ── quote while paused: quoteAdvance alone ignores the pause, the helper does not ──
-    let q = cli('quote', '--job', job3);
-    assert.equal(q.available, true);
-    await write(pool, 'setPaused', [true], admin);
-    const [rawPrincipal] = await pub.readContract({ address: pool.address, abi: pool.abi, functionName: 'quoteAdvance', args: [job3] });
-    assert.ok(rawPrincipal > 0n); // the contract view still quotes
-    q = cli('quote', '--job', job3);
-    assert.equal(q.available, false);
-    assert.equal(q.lending, false);
-    assert.equal(q.error, 'EnforcedPause');
-    assert.ok(q.hint.includes('paused'));
-    assert.ok(q.timing.includes('startWork'));
-    assert.equal(q.principal, undefined);
-    assert.equal(cli('calldata', 'requestAdvance', '--job', job3, '--from', operator).simulation.error, 'EnforcedPause');
-    await write(pool, 'setPaused', [false], admin);
+    // ── while paused: no ask or release is built; a decline still goes through ──
+    await send(cli('calldata', 'requestAdvance', '--job', job3, '--amount', '1', '--from', operator), operator);
     await write(vault, 'setPaused', [true], admin);
-    q = cli('quote', '--job', job3);
-    assert.equal(q.available, false);
-    assert.equal(q.acceptingNewJobs, false);
-    assert.equal(q.error, 'VaultPaused');
+    quote = cli('quote', '--job', job3);
+    assert.equal(quote.acceptingNewJobs, false);
+    assert.equal(quote.askBlocker.code, 6);
+    assert.equal(quote.releaseBlocker.code, 6);
+    assert.ok(quote.releaseBlocker.text.includes('paused') && quote.releaseBlocker.text.includes('Declining still works'));
+    const pausedAsk = cli('calldata', 'requestAdvance', '--job', job3, '--amount', '0.5', '--from', operator);
+    assert.equal(pausedAsk.error, 'ask_blocked');
+    assert.ok(pausedAsk.hint.includes('paused'));
+    const pausedRelease = cli('calldata', 'releaseAdvance', '--job', job3, '--ask-no', '1', '--full', '--from', customer);
+    assert.equal(pausedRelease.error, 'release_blocked');
+    assert.equal(pausedRelease.releaseBlocker.code, 6);
+    resumed = cliWith(extraState, 'resume', '--job', job3, '--address', customer);
+    assert.equal(resumed.nextStep.action, null);
+    assert.equal(resumed.nextStep.option.action, 'declineAdvance');
     assert.ok(cli('calldata', 'approve', '--post', '--from', customer, '--price', '2', '--terms-file', postedTerms).error.includes('paused'));
+    const pausedDecline = cli('calldata', 'declineAdvance', '--job', job3, '--ask-no', '1', '--from', customer);
+    assert.equal(pausedDecline.simulation.ok, true);
+    assert.ok(pausedDecline.note.includes('works while JobVault is paused'));
+    await send(pausedDecline, customer);
     await write(vault, 'setPaused', [false], admin);
-    assert.equal(cli('quote', '--job', job3).available, true);
-    ok('quote reports no advance while FloatPool or JobVault is paused, with the reason, and says to draw before startWork');
+    quote = cli('quote', '--job', job3);
+    assert.equal(quote.canAsk, true);
+    assert.equal(quote.asksLeft, 2);
+    ok('paused: quote names both blockers in words, no ask or release is built, resume offers only the decline, and the decline goes through');
 
     // ── a late claim: claiming does not move the deadline ──
     const shortArgs = ['--from', customer, '--price', '2', '--terms-file', postedTerms, '--deadline-hours', '2'];
@@ -717,10 +1056,56 @@ async function main() {
     assert.equal(listed.jobs.find((r) => r.jobId === create4.jobId).nextStep.action, 'fund');
     assert.ok(listed.jobs.every((r) => r.nextStep.revoke === undefined));
     ok('resume list: an exact approval for one job is not offered for revoke on the same wallet\'s other jobs');
+    await send(cli('calldata', 'revoke', '--from', customer), customer);
 
+    // ── last, because it moves the chain's clock: a release under 12 hours before the deadline,
+    //    then the operator walks away and the customer refunds after the deadline ──
+    const walkState = { FLOATLINE_STATE: join(dir, 'walk-state', 'jobs.json') };
+    const createW = cliWith(walkState, 'calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '3', '--terms-file', termsPath, '--deadline-hours', '2', '--from', operator);
+    await send(createW, operator);
+    const jobW = createW.jobId;
+    await send(cli('calldata', 'approve', '--job', jobW, '--from', customer), customer);
+    await send(cli('calldata', 'fund', '--job', jobW, '--from', customer), customer);
+    const askW = cli('calldata', 'requestAdvance', '--job', jobW, '--amount', '1.2', '--from', operator);
+    assert.ok(askW.warning.startsWith('Only 1h'));
+    assert.ok(askW.warning.includes('left before the deadline'));
+    await send(askW, operator);
+    const releaseW = cli('calldata', 'releaseAdvance', '--job', jobW, '--ask-no', '1', '--full', '--from', customer);
+    assert.ok(releaseW.warning.includes('Releasing does not move it'));
+    assert.ok(releaseW.warning.includes('you can refund only 1.80 USDT, and 1.20 USDT is written off'));
+    await send(releaseW, customer);
+    await send(cli('calldata', 'startWork', '--job', jobW, '--from', operator), operator);
+    resumed = cliWith(walkState, 'resume', '--job', jobW);
+    assert.ok(resumed.nextStep.text.includes('1.20 USDT of the price was released to you early: deliver before the deadline'));
+    ok('a release with under 12 hours to the deadline: both the ask and the release carry the deadline warning');
+
+    await pub.request({ method: 'evm_increaseTime', params: [3 * 3600] });
+    await pub.request({ method: 'evm_mine', params: [] });
+    const lateDelivery = cli('calldata', 'submitDelivery', '--job', jobW, '--file', deliverable, '--from', operator);
+    assert.equal(lateDelivery.simulation.error, 'JobDeadlinePassed');
+    assert.ok(lateDelivery.simulation.hint.includes('can now only be refunded'));
+    const refundW = cli('calldata', 'refund', '--job', jobW, '--from', customer);
+    assert.equal(refundW.simulation.ok, true);
+    assert.ok(refundW.warning.includes('only what is still in escrow (1.80 USDT)'));
+    assert.ok(refundW.warning.includes('its rate drops 15 points'));
+    const custBeforeW = await balance(customer);
+    const refundWTx = cli('tx', '--hash', (await send(refundW, customer)).transactionHash);
+    assert.equal((await balance(customer)) - custBeforeW, u('1.8'));
+    assert.equal(refundWTx.events.find((e) => e.event === 'AdvanceWrittenOff').args.penalty, true);
+    credit = cli('credit', '--address', operator);
+    assert.equal(credit.advanceRate, '40.00%'); // 55 - 15
+    assert.equal(credit.writeOffs, 2);
+    assert.equal(credit.penalties, 1);
+    assert.equal(credit.lostPrincipal.usdt, '1.80');
+    assert.equal(cli('credit', '--address', customer).asCustomer.writtenOff.usdt, '1.80');
+    assert.equal(cliWith(walkState, 'resume', '--job', jobW).nextStep.text, 'This job is finished (Refunded). Nothing to do.');
+    ok('after the deadline no delivery is taken; the customer refunds 1.80, and the 1.20 release is written off with a 15-point rate cut');
+
+    console.log('\n  note publishing (POST /api/documents) is not covered: this test does not run the Floatline backend');
     console.log(`\nall ${step} checks passed`);
   } finally {
     anvil.kill();
+    docServer?.child.kill();
   }
 }
 
