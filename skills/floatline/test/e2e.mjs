@@ -804,7 +804,7 @@ async function main() {
     assert.equal(claimStep.role, 'none');
     assert.equal(claimStep.nextStep.action, 'claimJob');
     assert.ok(claimStep.nextStep.timeToDeliver.hoursLeft > 47);
-    assert.ok(claimStep.nextStep.text.includes('left to deliver before the customer can refund'));
+    assert.ok(claimStep.nextStep.text.includes('left to deliver') && !claimStep.nextStep.text.includes('before the customer can refund'), 'resume describes the delivery window independently of refunds');
     ok('posted job: saved with its salt; resume says the customer waits (may withdraw) and another holder may claim');
 
     // Claiming is refused unless the terms the agent checked match the posted job.
@@ -1073,7 +1073,8 @@ async function main() {
     const late = cli('calldata', 'claimJob', '--job', shortPost.jobId, '--terms-file', postedTerms, '--from', claimer);
     assert.equal(late.ok, false);
     assert.equal(late.error, 'deadline_too_close');
-    assert.ok(late.timeToDeliver.hoursLeft < 2 && late.timeToDeliver.hoursLeft > 1.9);
+    const shortSecondsLeft = Date.parse(shortPost.summary.deadline) / 1000 - Number((await pub.getBlock()).timestamp);
+    assert.equal(late.timeToDeliver.hoursLeft, Math.floor(shortSecondsLeft / 36) / 100);
     assert.equal(late.timeToDeliver.minHours, 12);
     assert.ok(late.hint.includes('--accept-short-deadline'));
     resumed = cliWith(extraState, 'resume', '--job', shortPost.jobId, '--address', claimer);
@@ -1081,16 +1082,16 @@ async function main() {
     assert.equal(resumed.nextStep.option.action, 'claimJob');
     assert.ok(resumed.nextStep.option.command.includes('--accept-short-deadline'));
     assert.ok(resumed.nextStep.text.includes('left to deliver'));
-    assert.ok(resumed.nextStep.timeToDeliver.hoursLeft < 2);
+    assert.equal(resumed.nextStep.timeToDeliver.hoursLeft, late.timeToDeliver.hoursLeft);
     const lowered = cli('calldata', 'claimJob', '--job', shortPost.jobId, '--terms-file', postedTerms, '--min-hours', '1', '--from', claimer);
     assert.equal(lowered.ok, true);
     // A lower --min-hours moves the refusal line, but the short-deadline warning still shows.
-    assert.match(lowered.warning, /left to deliver before the customer can refund/);
+    assert.ok(lowered.warning.includes('left to deliver') && !lowered.warning.includes('before the customer can refund') && /idle claim.*1 hour/i.test(lowered.warning), 'a short claim warning distinguishes time to deliver from the one-hour idle refund');
     const accepted = cli('calldata', 'claimJob', '--job', shortPost.jobId, '--terms-file', postedTerms, '--accept-short-deadline', '--from', claimer);
     assert.equal(accepted.ok, true);
     assert.equal(accepted.simulation.ok, true);
     assert.ok(accepted.warning.includes('does not move the deadline'));
-    assert.ok(accepted.summary.timeToDeliver.timeLeft.startsWith('1h'));
+    assert.equal(accepted.summary.timeToDeliver.timeLeft, late.timeToDeliver.timeLeft);
     await send(accepted, claimer);
     assert.ok(cli('resume', '--job', shortPost.jobId, '--address', claimer).nextStep.text.includes('Deliver before'));
     ok('claimJob with under 12 hours left is refused unless --accept-short-deadline (or a lower --min-hours); resume says the same');
@@ -1529,7 +1530,9 @@ async function main() {
     assert.equal(tooEarly.ok, false);
     assert.equal(tooEarly.error, 'before_deadline');
     assert.equal(tooEarly.data, undefined);
-    assert.ok(tooEarly.hint.includes('only after its deadline') && tooEarly.hint.includes('dispute it within the 3-day review'));
+    assert.equal(tooEarly.deadline, isoOf((await readVault('getJob', [jobH])).deadline));
+    assert.equal(tooEarly.possibleAt, tooEarly.deadline, 'a direct job refund refusal reports the deadline as possibleAt');
+    assert.ok(tooEarly.hint.includes('at or after its deadline') && tooEarly.hint.includes('dispute it within the 3-day review'), 'a direct job permits a timeout refund at the deadline');
     const jobE = await directJob(hank, customer, '2');
     await write(vault, 'requestAdvance', [jobE, u('0.5'), ZERO32], hank);
     await write(vault, 'startWork', [jobE], hank);
@@ -1550,7 +1553,8 @@ async function main() {
     const advice = postIdle.summary.deadlineAdvice;
     assert.ok(advice.startsWith('Choose a short deadline, no longer than the work needs.'));
     assert.ok(advice.includes('an operator that claims this job and starts work straight after claiming keeps the escrow locked until the deadline (here 48 hours after posting), even if it never delivers'));
-    assert.ok(advice.includes('does not start work within 1 hour, you can take the full price back sooner (the idle-claim refund)'));
+    assert.equal(advice, approveIdle.summary.deadlineAdvice);
+    assert.ok(advice.includes('more than 1 hour before the deadline') && advice.includes('nothing was released'), 'posting advice qualifies when an idle claim allows an earlier full refund');
     assert.ok(advice.includes('within the 3-day review after delivery'));
     await send(postIdle, customer);
     const P1 = postIdle.jobId;
@@ -1602,6 +1606,19 @@ async function main() {
     assert.equal(idleRefund.summary.customerGetsBack.usdt, '3.00');
     assert.ok(idleRefund.summary.text.includes('JobVault sends the full 3.00 USDT back to you, frees the operator\'s claim slot and writes nothing off'));
     assert.equal(idleRefund.warning, undefined);
+    assert.ok(idleRefund.note.includes('executes before the deadline') && idleRefund.note.includes('at or after the deadline'), 'the pending refund note distinguishes execution before and at the deadline');
+    // Keep the built calldata and let startWork confirm ahead of it.
+    const beforeStart = await pub.request({ method: 'evm_snapshot' });
+    await write(vault, 'startWork', [P1], ivy);
+    const pendingRefund = { account: customer, to: idleRefund.to, data: idleRefund.data };
+    const deadline1 = (await readVault('getJob', [P1])).deadline;
+    await setChainTime(deadline1 - 1n);
+    await assert.rejects(pub.call(pendingRefund));
+    await setChainTime(deadline1);
+    await pub.call(pendingRefund);
+    await send(idleRefund, customer);
+    assert.equal(cli('job', '--job', P1).status, 'Refunded');
+    await pub.request({ method: 'evm_revert', params: [beforeStart] });
     const custBeforeIdle = await balance(customer);
     const idleTx = cli('tx', '--hash', (await send(idleRefund, customer)).transactionHash);
     assert.equal((await balance(customer)) - custBeforeIdle, u('3'));
@@ -1660,10 +1677,36 @@ async function main() {
     await send(post4, customer);
     const P4 = post4.jobId;
     const deadline4 = (await readVault('getJob', [P4])).deadline;
+    const claim4Args = ['calldata', 'claimJob', '--job', P4, '--terms-file', postedTerms, '--from', hank];
+    // Mine the claim exactly one hour before the deadline, then restore the open post.
+    const beforeTie = await pub.request({ method: 'evm_snapshot' });
+    await pub.request({ method: 'evm_setNextBlockTimestamp', params: [Number(deadline4 - 3600n)] });
+    await send(cli(...claim4Args, '--accept-short-deadline'), hank);
+    assert.equal((await readVault('claimedAt', [P4])) + 3600n, deadline4);
+    const tie = cli('job', '--job', P4).idleClaim;
+    assert.equal(tie.possibleAt, isoOf(deadline4));
+    assert.equal(tie.idleClaimOpensAt, tie.possibleAt);
+    assert.match(tie.text, /no earlier refund than the deadline/, 'equal cutoffs give no earlier idle refund');
+    assert.equal(cli('calldata', 'refund', '--job', P4, '--from', customer).error, 'before_deadline');
+    await pub.request({ method: 'evm_revert', params: [beforeTie] });
+
     await setChainTime(deadline4 - 1800n);
-    const claim4 = cli('calldata', 'claimJob', '--job', P4, '--terms-file', postedTerms, '--accept-short-deadline', '--from', hank);
+    const guarded4 = cli(...claim4Args);
+    assert.equal(guarded4.error, 'deadline_too_close', 'the 12-hour claim guard follows the latest block');
+    assert.equal(guarded4.timeToDeliver?.timeLeft, '30m', 'the refusal shows the chain delivery window');
+    const resume4 = cli('resume', '--job', P4, '--address', hank).nextStep;
+    assert.equal(resume4.option?.action, 'claimJob', 'resume applies the chain-time claim guard');
+    assert.equal(resume4.timeToDeliver.hoursLeft, 0.5, 'resume shows the chain delivery window');
+    const claim4 = cli(...claim4Args, '--accept-short-deadline');
+    assert.equal(claim4.summary.timeToDeliver.hoursLeft, 0.5, 'the accepted claim shows the chain delivery window');
+    // The host thinks the deadline passed five seconds ago, but the latest block is still earlier.
+    const clockFile = join(dir, 'fast-clock.cjs');
+    writeFileSync(clockFile, `Date.now = () => ${(deadline4 + 5n) * 1000n};\n`);
+    const fastHost = { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require ${JSON.stringify(clockFile)}`.trim() };
+    const fastClaim = cliWith(fastHost, ...claim4Args, '--accept-short-deadline');
+    assert.equal(fastClaim.simulation?.ok, true, 'a fast host clock cannot expire a valid claim');
     assert.ok(claim4.summary.startWork.startsWith(`The deadline (${isoOf(deadline4)}) is no more than 1 hour away`));
-    assert.ok(claim4.summary.startWork.includes('never opens on this claim'));
+    assert.ok(claim4.summary.startWork.includes('no earlier refund than the deadline'), 'the claim summary gives the earlier of the two refund cutoffs');
     await send(claim4, hank);
     const claimedAt4 = await readVault('claimedAt', [P4]);
     const opens4 = isoOf(claimedAt4 + 3600n);
@@ -1692,7 +1735,7 @@ async function main() {
     assert.ok(!resumed.nextStep.text.includes(`nothing is released by ${opens4}`));
     resumed = cli('resume', '--job', P4, '--address', hank);
     assert.equal(resumed.nextStep.action, 'startWork');
-    assert.ok(resumed.nextStep.text.includes('so the customer\'s idle-claim refund never opens; the deadline is the cutoff'));
+    assert.ok(resumed.nextStep.text.includes('no earlier refund than the deadline'), 'the operator sees the earlier refund cutoff on resume');
     assert.ok(!resumed.nextStep.text.includes(`start before ${opens4}`));
     await setChainTime(deadline4);
     const late4 = cli('calldata', 'refund', '--job', P4, '--from', customer);
@@ -1728,6 +1771,26 @@ async function main() {
     assert.equal(quote.advanceStatus, 'Withdrawn');
     assert.equal(cli('calldata', 'declineAdvance', '--job', jobD, '--ask-no', '1', '--from', customer).error, 'no_open_ask');
     ok('after the deadline the operator can still withdraw its open ask (it only clears it): offered by quote, resume and job, then built and sent');
+
+    // A17 applies to both parties. Each can still use its own exit while the job is disputed.
+    await write(registry, 'setHandle', [admin, 'safe'], admin);
+    await write(usdt, 'mint', [admin, u('2')], admin);
+    for (const [op, cust] of [[hank, admin], [admin, customer]]) {
+      const id = await directJob(op, cust, '2');
+      await write(vault, 'startWork', [id], op);
+      await write(vault, 'submitDelivery', [id, keccak256(toBytes('safe-party-work'))], op);
+      const offer = cli('resume', '--job', id, '--address', cust).nextStep.option;
+      assert.match(offer.text, /Safe cannot rule/, 'the dispute offer discloses when the current Safe is a party');
+      await write(vault, 'dispute', [id], cust);
+      await assert.rejects(pub.simulateContract({ ...vault, functionName: 'resolveDispute', args: [id, true], account: admin }), /NotAuthorized/);
+      for (const command of ['job', 'negotiation']) {
+        const exits = cli(command, '--job', id).afterDelivery;
+        assert.deepEqual(exits.exits.map((e) => e.action), ['acceptDelivery', 'refund'], `${command} omits a ruling when the Safe is the ${op === admin ? 'operator' : 'customer'}`);
+        assert.match(exits.line, /a later admin that is not a party/, 'the dispute summary identifies who could rule after an admin change');
+      }
+      await write(vault, op === admin ? 'refund' : 'acceptDelivery', [id], admin);
+    }
+    ok('the Safe cannot rule on its own job as customer or operator, and both parties retain their exits');
 
     console.log('\n  note publishing (POST /api/documents) is not covered: this test does not run the Floatline backend');
     console.log(`\nall ${step} checks passed`);

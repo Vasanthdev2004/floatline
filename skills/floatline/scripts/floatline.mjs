@@ -630,7 +630,7 @@ async function reusableSalt(cfg, match) {
   return null;
 }
 
-function jobView(jobId, j) {
+function jobView(jobId, j, now = Math.floor(Date.now() / 1000)) {
   return {
     jobId,
     status: STATUS[j.status],
@@ -642,7 +642,7 @@ function jobView(jobId, j) {
     termsHash: j.termsHash,
     deliveryHash: j.deliveryHash === `0x${'0'.repeat(64)}` ? null : j.deliveryHash,
     deadline: iso(j.deadline),
-    deadlinePassed: Number(j.deadline) * 1000 <= Date.now(),
+    deadlinePassed: j.deadline <= now,
     customerAgentId: toHex(j.customerId, { size: 32 }),
     operatorAgentId: j.operatorId === 0n ? null : toHex(j.operatorId, { size: 32 }),
   };
@@ -1230,7 +1230,7 @@ function customerRemedies({ deadline, now, price, released }, rules, you = false
         ? `the ${back.show} USDT still in escrow, and the ${R.show} USDT released early is written off against the operator's Agent ID; nobody reimburses ${you ? 'you' : 'the customer'}`
         : `the full ${back.show} USDT`
     }.`,
-    `If a delivery arrives that clearly fails the written criteria, ${you ? 'dispute it' : 'the customer can dispute it'} within the ${days} review that starts at delivery; a timely dispute holds the escrow until ${you ? 'you accept' : 'the customer accepts'}, the operator refunds, or the team's Safe rules.`,
+    `If a delivery arrives that clearly fails the written criteria, ${you ? 'dispute it' : 'the customer can dispute it'} within the ${days} review that starts at delivery. A timely dispute holds the escrow until ${you ? 'you accept' : 'the customer accepts'}, the operator refunds, or an admin that is neither party rules.`,
     'The operator can refund at any time.',
   ];
   return { steps, text: steps.join(' ') };
@@ -1241,8 +1241,8 @@ function customerRemedies({ deadline, now, price, released }, rules, you = false
 /// called startWork) and nothing was released. null when the job is not a claimed posted job
 /// in its asking window before the deadline (after the deadline the usual refund applies).
 /// `ended` says why it no longer applies, with what the customer can do instead. A claim made
-/// CLAIM_START_GRACE or less before the deadline never reaches the idle-claim refund: the
-/// deadline refund comes first, so `deadlineFirst` is set and `possibleAt` is the deadline.
+/// CLAIM_START_GRACE or less before the deadline gives no earlier refund than the deadline.
+/// In that case `deadlineFirst` is set and `possibleAt` is the deadline.
 function idleClaimView({ jobId, isPosted, claimedAt, now, j, status, released, customer, you = false }, rules) {
   if (!isPosted || claimedAt === 0n || !ASKING.has(status) || now >= j.deadline) return null;
   const P = j.customerPayment;
@@ -1269,8 +1269,7 @@ function idleClaimView({ jobId, isPosted, claimedAt, now, j, status, released, c
     };
   }
   if (opensAt >= j.deadline) {
-    // The deadline comes first: the customer's earliest refund is the usual one at the deadline
-    // (the full price if nothing is delivered or released by then), not the idle-claim time.
+    // The timeout refund opens at or before the idle-claim cutoff.
     const left = Number(j.deadline - now);
     return {
       ...base,
@@ -1280,7 +1279,7 @@ function idleClaimView({ jobId, isPosted, claimedAt, now, j, status, released, c
       possibleAt: iso(j.deadline),
       timeLeft: span(left),
       secondsLeft: left,
-      text: `The operator claimed this posted job at ${iso(claimedAt)}, no more than ${grace} before its deadline, so the deadline (${iso(j.deadline)}, ${span(left)} from now) comes before the idle-claim refund would open (${iso(opensAt)}). If nothing is delivered and nothing is released by the deadline, the customer may refund the full ${full} USDT at ${iso(j.deadline)}. Until then only the operator can refund.`,
+      text: `The operator claimed this posted job at ${iso(claimedAt)}, no more than ${grace} before its deadline. The idle rule gives no earlier refund than the deadline. If nothing is delivered and nothing is released by the deadline, the customer may refund the full ${full} USDT at ${iso(j.deadline)} (${span(left)} from now). Until then only the operator can refund.`,
     };
   }
   const wait = Number(opensAt - now);
@@ -1393,17 +1392,20 @@ function withdrawOffer(a, view, command) {
 /// the walk-away line ("if they do not deliver...") no longer applies. The customer accepts, or
 /// disputes within the review period; after a silent review period the operator can finalize;
 /// a timely dispute holds the escrow until the customer accepts, the operator refunds, or the
-/// team's Safe rules, with no deadline for a ruling. The operator can refund at any time.
-/// `released` and `inEscrow` are in wei; `reviewEnds` is an ISO time.
-function deliveredExits({ disputed, reviewEnds, released, inEscrow }, rules) {
+/// admin rules, provided it is neither party. The operator can refund at any time.
+async function deliveredExits(cfg, j, { disputed, reviewEnds, released }, rules) {
+  const admin = await client(cfg).readContract({ address: contractAddress(cfg, 'jobVault'), abi: VAULT_ABI, functionName: 'admin' });
+  const adminIsParty = sameAddr(admin, j.customer) || sameAddr(admin, j.operator);
+  const ruler = adminIsParty ? 'a later admin that is not a party rules' : "the team's Safe rules";
+  const rulingNote = adminIsParty ? '. The current Safe cannot rule on its own job' : '; there is no deadline for a ruling';
   const reviewOver = reviewEnds ? Date.parse(reviewEnds) <= Date.now() : false;
-  const [R, E] = saidTogether(said(released, [rules.creditLine]), said(inEscrow));
+  const [R, E] = saidTogether(said(released, [rules.creditLine]), said(j.customerPayment - released));
   const pays = `pays the operator the ${E.show} USDT still in escrow`;
   const refunds =
     released > 0n
       ? `sends the ${E.show} USDT still in escrow back to the customer, and the ${R.show} USDT released early is written off against the operator's Agent ID; nobody reimburses the customer for it`
       : `sends the full ${E.show} USDT back to the customer`;
-  const held = `holds the ${E.show} USDT in escrow until the customer accepts, the operator refunds, or the team's Safe rules; there is no deadline for a ruling`;
+  const held = `holds the ${E.show} USDT in escrow until the customer accepts, the operator refunds, or ${ruler}${rulingNote}`;
   const exits = [
     {
       action: 'acceptDelivery',
@@ -1422,13 +1424,13 @@ function deliveredExits({ disputed, reviewEnds, released, inEscrow }, rules) {
     });
   }
   exits.push({ action: 'refund', by: 'operator', when: 'at any time', effect: refunds });
-  if (disputed) exits.push({ action: 'resolveDispute', by: 'the team\'s Safe', when: 'no deadline', effect: `settles (${pays}, with no credit) or refunds (it ${refunds})` });
+  if (disputed && !adminIsParty) exits.push({ action: 'resolveDispute', by: 'the team\'s Safe', when: 'no deadline', effect: `settles (${pays}, with no credit) or refunds (it ${refunds})` });
 
   let line;
   if (disputed) {
     line =
       `Disputed: the ${E.show} USDT still in escrow is held until the customer accepts (which withdraws the dispute and ${pays}), ` +
-      `the operator refunds (it ${refunds}), or the team's Safe rules (settle or refund); there is no deadline for a ruling. A disputed delivery cannot be finalized.`;
+      `the operator refunds (it ${refunds}), or ${ruler} (settle or refund)${rulingNote}. A disputed delivery cannot be finalized.`;
   } else if (reviewOver) {
     line =
       `Delivered, and the review period ended at ${reviewEnds} with no dispute, so a dispute is no longer possible. The operator can finalize now (it ${pays}, with no credit); ` +
@@ -1486,7 +1488,7 @@ async function postDraft(cfg, opt) {
 function postDeadlineAdvice(hours, rules) {
   return (
     `Choose a short deadline, no longer than the work needs. Why: an operator that claims this job and starts work straight after claiming keeps the escrow locked until the deadline (here ${hours} hours after posting), even if it never delivers; only then can you refund. ` +
-    `If it claims and does not start work within ${periodWords(rules.claimGrace)}, you can take the full price back sooner (the idle-claim refund). If a delivery clearly fails the written criteria, dispute it within the ${periodAdjective(rules.review)} review after delivery.`
+    `If the operator claims more than ${periodWords(rules.claimGrace)} before the deadline, you can refund the full price ${periodWords(rules.claimGrace)} after the claim if work has not started and nothing was released. If a delivery clearly fails the written criteria, dispute it within the ${periodAdjective(rules.review)} review after delivery.`
   );
 }
 
@@ -1961,15 +1963,15 @@ async function cmdCalldata(cfg, fn, opt) {
     // The operator takes a posted job. The terms hash must be the one the agent checked.
     const jobId = bytes32(need(opt, 'job'), '--job');
     const termsHash = opt['terms-file'] ? hashFile(need(opt, 'terms-file')) : bytes32(need(opt, 'terms-hash'), '--terms-hash');
-    const j = await getJob(cfg, jobId);
-    const view = jobView(jobId, j);
+    const [j, now] = await Promise.all([getJob(cfg, jobId), chainNow(cfg)]);
+    const view = jobView(jobId, j, now);
     if (view.status !== 'Posted') throw new UserError(`job ${jobId} is ${view.status}, not Posted, so it cannot be claimed`);
     if (j.termsHash.toLowerCase() !== termsHash.toLowerCase()) {
       throw new UserError(`the terms hash ${termsHash} does not match the posted job's ${j.termsHash}. Do not claim: that terms file is not what the customer posted.`);
     }
     // Claiming does not move the deadline. JobVault takes no delivery after it, the customer can
     // then refund, and anything released early is written off against the claimer's Agent ID.
-    const left = secondsUntil(j.deadline);
+    const left = Number(j.deadline - now);
     if (left <= 0) throw new UserError(`the deadline (${view.deadline}) has passed, so job ${jobId} can no longer be claimed`);
     const minHours = minClaimHours(opt);
     const override = opt['accept-short-deadline'];
@@ -1988,17 +1990,17 @@ async function cmdCalldata(cfg, fn, opt) {
         jobId,
         error: 'deadline_too_close',
         timeToDeliver,
-        hint: `Only ${span(left)} left to deliver before the customer can refund (deadline ${view.deadline}), under the ${minHours}-hour minimum. Claim only if the user explicitly accepts delivering by then: build it again with --accept-short-deadline.`,
+        hint: `Only ${span(left)} left to deliver by ${view.deadline}, under the ${minHours}-hour minimum. Claim only if the user explicitly accepts delivering by then: build it again with --accept-short-deadline.`,
       };
     }
-    const [rules, chainTime] = await Promise.all([rulesOf(cfg), chainNow(cfg)]);
-    // A15 by the chain's clock: a claim within CLAIM_START_GRACE of the deadline never reaches
-    // the idle-claim refund, because the customer's deadline refund comes first.
+    const rules = await rulesOf(cfg);
     const graceWords = periodWords(rules.claimGrace);
-    const startWork =
-      j.deadline - chainTime <= BigInt(rules.claimGrace)
-        ? `The deadline (${view.deadline}) is no more than ${graceWords} away, so the customer's idle-claim refund (${graceWords} after a claim with no startWork) never opens on this claim: the customer's earliest refund is at the deadline, if nothing is delivered by then. Call startWork when the user is actually doing the job.`
-        : `Call startWork within ${graceWords} of claiming: until it is called, and while nothing is released, the customer can refund the full price from ${graceWords} after the claim (the idle-claim refund), and the claim ends.`;
+    const deadlineWithinGrace = left <= rules.claimGrace;
+    const idleRefund = `The customer can refund an idle claim after ${graceWords} if the operator has not called startWork and nothing was released.` +
+      (deadlineWithinGrace ? ' Here the idle rule gives no earlier refund than the deadline.' : '');
+    const startWork = deadlineWithinGrace
+      ? `The deadline (${view.deadline}) is no more than ${graceWords} away. ${idleRefund} The customer can refund at the deadline if nothing is delivered. Call startWork when the user is actually doing the job.`
+      : `Call startWork within ${graceWords} of claiming. ${idleRefund} That refund sends the full price back and ends the claim.`;
     to = vault();
     abi = VAULT_ABI;
     args = [jobId, termsHash];
@@ -2019,7 +2021,7 @@ async function cmdCalldata(cfg, fn, opt) {
     });
     // The warning keeps the default threshold even when --min-hours lowers the refusal line.
     if (left < Math.max(minHours, DEFAULT_MIN_CLAIM_HOURS) * 3600) {
-      extra.warning = `Only ${span(left)} left to deliver before the customer can refund (deadline ${view.deadline}). Claiming does not move the deadline, and JobVault takes no delivery after it. If nothing is delivered by then, the customer can take back what is still in escrow, and anything released early is written off against this Agent ID.`;
+      extra.warning = `Only ${span(left)} left to deliver by ${view.deadline}. Claiming does not move the deadline. ${idleRefund} If nothing is delivered by the deadline, the customer can take back what is still in escrow, and anything released early is written off against this Agent ID.`;
     }
     extra.note = `An Agent ID holds one claimed posted job at a time, until it ends. Once claimed the job is Funded. Asking the customer for part of the price early is optional, and possible until delivery or the deadline. Deliver before ${view.deadline} (${span(left)} from now).`;
   } else if (fn === 'revoke' || (fn === 'approve' && opt.job === undefined && opt.post === undefined && opt.amount !== undefined && /^0+(\.0+)?$/.test(String(opt.amount)))) {
@@ -2126,11 +2128,11 @@ async function cmdCalldata(cfg, fn, opt) {
             ? `, and it counts as a penalty: ${fx ? fx.ifPenalty.text : 'the operator\'s record could not be read here, so credit --address <operator> shows the rate it would leave (ifPenalty)'}`
             : ` (it is below 1 USDT, so the rate does not drop${fx ? `: it stays at ${fx.now.rate}` : ''})`;
         extra.warning =
-          `${R.show} USDT of the ${money(j.customerPayment).usdt} USDT price was released to the operator early. A refund returns only what is still in escrow (${back.show} USDT) to the customer. ` +
+          `${R.show} USDT of the ${money(j.customerPayment).usdt} USDT price was released to the operator early. A refund sends back only what is still in escrow (${back.show} USDT) to the customer. ` +
           `The ${R.show} USDT stays with the operator and is written off against the operator's Agent ID for good: it never returns to that Agent ID's limit` +
           `${rateEffect}. Nobody reimburses the customer, and the contract cannot take money back from a wallet.`;
       } else if (openAsk > 0n) {
-        extra.note = `Ask #${asks} is open but nothing was released, so the refund returns the full price and the ask lapses.`;
+        extra.note = `Ask #${asks} is open but nothing was released, so the refund sends back the full price and the ask lapses.`;
       }
       // The customer's refund before the deadline: only the idle-claim refund (A15) is open to
       // it, on a claimed posted job still Funded with nothing released, from CLAIM_START_GRACE
@@ -2147,8 +2149,8 @@ async function cmdCalldata(cfg, fn, opt) {
             const remedies = customerRemedies({ deadline: j.deadline, now: cs.now, price: j.customerPayment, released }, rules, true);
             return refuse(
               'before_deadline',
-              `Too early: as the customer you can refund this job only after its deadline (${left} from now), and only if nothing was delivered; the idle-claim refund applies only to a posted job someone claimed. Nothing was built. What you can do: ${remedies.text}`,
-              { deadline: iso(j.deadline), remedies: remedies.steps },
+              `As the customer you can refund this job at or after its deadline (${left} from now) if nothing was delivered. The idle-claim refund applies only to a posted job someone claimed. Nothing was built. ${remedies.text}`,
+              { deadline: iso(j.deadline), possibleAt: iso(j.deadline), remedies: remedies.steps },
             );
           }
           if (idle.ended) {
@@ -2159,11 +2161,10 @@ async function cmdCalldata(cfg, fn, opt) {
             });
           }
           if (idle.deadlineFirst) {
-            // Claimed CLAIM_START_GRACE or less before the deadline: the deadline refund comes first.
             const remedies = customerRemedies({ deadline: j.deadline, now: cs.now, price: j.customerPayment, released }, rules, true);
             return refuse(
               'before_deadline',
-              `Too early: the operator claimed this job at ${idle.claimedAt}, no more than ${idle.grace} before its deadline, so the idle-claim refund (it would open at ${idle.idleClaimOpensAt}) never applies here. Your earliest refund is at the deadline, ${idle.possibleAt} (${idle.timeLeft} from now), if nothing was delivered by then. Nothing was built. Build this again at or after ${idle.possibleAt}. What you can do: ${remedies.text}`,
+              `The operator claimed this job at ${idle.claimedAt}, no more than ${idle.grace} before its deadline. The idle rule gives no earlier refund than the deadline. Your earliest refund is at the deadline, ${idle.possibleAt} (${idle.timeLeft} from now), if nothing was delivered by then. Nothing was built. Build this again at or after ${idle.possibleAt}. ${remedies.text}`,
               { deadline: iso(j.deadline), claimedAt: idle.claimedAt, possibleAt: idle.possibleAt, timeLeft: idle.timeLeft, secondsLeft: idle.secondsLeft, remedies: remedies.steps },
             );
           }
@@ -2179,7 +2180,7 @@ async function cmdCalldata(cfg, fn, opt) {
           summary.text =
             `You are refunding job ${jobId} as an idle claim: the operator claimed it at ${idle.claimedAt} and has not started work in the ${idle.grace} since, and nothing was released early. ` +
             `JobVault sends the full ${money(j.customerPayment).usdt} USDT back to you, frees the operator's claim slot and writes nothing off against its Agent ID. The job ends (Refunded), so the operator can no longer deliver it.${openAsk > 0n ? ` Open ask #${asks} lapses.` : ''}`;
-          extra.note = 'If the operator calls startWork before this confirms, the refund reverts (NotAuthorized) and nothing moves: the job then runs to its deadline.';
+          extra.note = 'If startWork confirms ahead of this refund, the refund reverts (NotAuthorized) if it executes before the deadline. If it executes at or after the deadline and the job is still undelivered with funds in escrow, the same transaction refunds the remaining escrow.';
         }
       }
     }
@@ -2218,7 +2219,7 @@ async function cmdCalldata(cfg, fn, opt) {
     // The review window runs from the block the delivery lands in, so before sending it is an
     // estimate; `tx --hash` and `job --job` give the exact cutoff once it confirms.
     Object.assign(summary, { jobId, deliveryHash, reviewPeriod: span(review), reviewEndsIfConfirmedNow: iso(BigInt(Math.floor(Date.now() / 1000)) + review) });
-    extra.note = `After this confirms, the customer has ${span(review)} from the delivery block to dispute, and can accept at any time while the job is Delivered; tx --hash shows that cutoff as review.reviewEnds, and job --job J as reviewEnds. If they stay silent until then, the operator can finalize. A timely dispute holds the escrow until the customer accepts, the operator refunds, or the team's Safe rules. An open ask lapses at delivery.`;
+    extra.note = `After this confirms, the customer has ${span(review)} from the delivery block to dispute, and can accept at any time while the job is Delivered; tx --hash shows that cutoff as review.reviewEnds, and job --job J as reviewEnds. If they stay silent until then, the operator can finalize. A timely dispute holds the escrow until the customer accepts, the operator refunds, or an admin that is neither party rules. An open ask lapses at delivery.`;
     if (Number(j.deadline) * 1000 <= Date.now()) {
       extra.warning = 'The deadline has passed: JobVault takes no delivery after it (JobDeadlinePassed), so this job can now only be refunded.';
     }
@@ -2641,7 +2642,7 @@ async function cmdNegotiation(cfg, opt) {
       c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'disputed', args: [jobId] }),
       c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'REVIEW_PERIOD' }),
     ]);
-    afterDelivery = deliveredExits({ disputed, reviewEnds: iso(deliveredAt + review), released: R, inEscrow: P - R }, rules);
+    afterDelivery = await deliveredExits(cfg, j, { disputed, reviewEnds: iso(deliveredAt + review), released: R }, rules);
   }
   const out = {
     ok: true,
@@ -2702,7 +2703,8 @@ async function readJob(cfg, jobId, j) {
     rulesOf(cfg),
     claimState(cfg, jobId),
   ]);
-  const view = withChainDeadline(jobView(jobId, j), q);
+  const view = withChainDeadline(jobView(jobId, j, cs.now), q);
+  if (view.status === 'Posted') view.secondsToDeadline = Number(j.deadline - cs.now);
   const out = {
     ok: true,
     ...view,
@@ -2715,7 +2717,7 @@ async function readJob(cfg, jobId, j) {
     advance: advanceView(j, view, q, rules, await lastClosed(cfg, jobId, view.status, q, rules)),
   };
   if (view.status === 'Delivered') {
-    out.afterDelivery = deliveredExits({ disputed, reviewEnds: out.reviewEnds, released: q.released, inEscrow: j.customerPayment - q.released }, rules);
+    out.afterDelivery = await deliveredExits(cfg, j, { disputed, reviewEnds: out.reviewEnds, released: q.released }, rules);
   }
   // A claimed posted job: the customer's idle-claim refund (A15), or when it opens.
   const idle = idleClaimView({ jobId, ...cs, j, status: view.status, released: q.released, customer: j.customer }, rules);
@@ -2890,8 +2892,8 @@ function stepFor(out, role, address, allowance, minHours) {
           : step(null, 'Waiting for another Agent ID holder to claim the job.', null, { action: 'cancelPosted', text: 'Withdraw it and get the price back, until someone claims it.', command: calldata('cancelPosted') });
       }
       if (out.deadlinePassed) return step(null, 'The deadline passed, so the job can no longer be claimed.');
-      const left = secondsUntil(Date.parse(out.deadline) / 1000);
-      const timeLeft = `${span(left)} left to deliver before the customer can refund (deadline ${out.deadline}), and claiming does not move the deadline`;
+      const left = out.secondsToDeadline;
+      const timeLeft = `${span(left)} left to deliver by ${out.deadline}, and claiming does not move the deadline`;
       const timeToDeliver = { deadline: out.deadline, timeLeft: span(left), hoursLeft: Math.floor(left / 36) / 100, minHours };
       if (left < minHours * 3600) {
         return {
@@ -2941,7 +2943,7 @@ function stepFor(out, role, address, allowance, minHours) {
               null,
               `The deadline passed with nothing delivered. JobVault takes no delivery after it, so this job can now only be refunded: the customer or the team's Safe can refund it, and so can the operator.${released ? ` The ${a.released.show} USDT released early is then written off against this Agent ID.` : ''}${open}`,
               null,
-              { action: 'refund', text: 'Only if the user decides to: it returns what is still in escrow to the customer and writes off any early release.', command: calldata('refund') },
+              { action: 'refund', text: 'Only if the user decides to: it sends the remaining escrow back to the customer and writes off any early release.', command: calldata('refund') },
             ),
           );
         }
@@ -2953,7 +2955,7 @@ function stepFor(out, role, address, allowance, minHours) {
         // A15: on a claimed posted job, a claim left idle can be refunded by the customer.
         const idle = out.idleClaim && !out.idleClaim.ended
           ? out.idleClaim.deadlineFirst
-            ? ` You claimed this job no more than ${out.idleClaim.grace} before its deadline, so the customer's idle-claim refund never opens; the deadline is the cutoff.`
+            ? ` You claimed this job no more than ${out.idleClaim.grace} before its deadline. The idle rule gives no earlier refund than the deadline.`
             : out.idleClaim.possible
               ? ` You claimed this job at ${out.idleClaim.claimedAt} and have not started work: since ${out.idleClaim.possibleAt} the customer can refund the full price (the idle-claim refund), which ends your claim. Start work only if the user is doing this job.`
               : ` If the user is doing this job, start before ${out.idleClaim.possibleAt} (${out.idleClaim.timeLeft} from now): from then until work starts, the customer can refund the full price (the idle-claim refund), which ends your claim.`
@@ -2977,7 +2979,7 @@ function stepFor(out, role, address, allowance, minHours) {
             : '';
           const s = step(
             null,
-            `The deadline has passed with nothing delivered, so the customer may refund: it returns ${a.inEscrow.usdt} USDT${released ? ` (the ${a.released.show} released early is written off against the operator's Agent ID; nobody reimburses it)` : ''}.${open}`,
+            `The deadline has passed with nothing delivered, so the customer may refund: it sends back ${a.inEscrow.usdt} USDT${released ? ` (the ${a.released.show} released early is written off against the operator's Agent ID; nobody reimburses it)` : ''}.${open}`,
             null,
             { action: 'refund', text: 'Only if the user wants the money back.', command: calldata('refund') },
           );
@@ -3417,7 +3419,7 @@ async function cmdTx(cfg, opt) {
         jobId: delivered.args.jobId,
         deliveredAt: iso(at),
         reviewEnds: iso(at + period),
-        note: `The customer can dispute until reviewEnds (${span(period)} after delivery) and accept at any time while the job is Delivered; the customer can no longer refund it. If the customer stays silent until reviewEnds, the operator can finalize. A timely dispute holds the escrow until the customer accepts, the operator refunds, or the team's Safe rules; there is no deadline for a ruling.`,
+        note: `The customer can dispute until reviewEnds (${span(period)} after delivery) and accept at any time while the job is Delivered; the customer can no longer refund it. If the customer stays silent until reviewEnds, the operator can finalize. A timely dispute holds the escrow until the customer accepts, the operator refunds, or an admin that is neither party rules; there is no deadline for a ruling.`,
       };
     }
   }

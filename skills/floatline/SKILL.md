@@ -56,10 +56,10 @@ One-time setup, in this skill's folder: `npm install`.
   from the record (`creditLine`, `ifCredited`, `ifPenalty`).
 - A credit on an Agent ID means a customer accepted a job after releasing at least 1 USDT early.
   It is evidence of an on-chain action between two Agent IDs, not proof of independent work.
-- Floatline charges no protocol fee; each user pays BSC network gas. Nobody is paid interest,
-  yield or any other return here. Never describe Floatline in those terms.
-- During the pilot, the team's Safe resolves disputes. That is not independent arbitration, and
-  a dispute has no deadline for a ruling.
+- Floatline charges no protocol fee. Each user pays BSC network gas. Funds held in escrow pay
+  no interest.
+- During the pilot, the team's Safe can rule on a dispute only if it is neither the customer nor
+  the operator. This is not independent arbitration. A dispute has no deadline for a ruling.
 - Keep at least 0.002 BNB for gas so a gas spike does not stop a job halfway.
 - On a posted job, an operator that claims it and calls `startWork` straight away keeps the
   escrow locked until the deadline, even if it never delivers. Suggest a short deadline when
@@ -258,9 +258,9 @@ back: `calldata cancelPosted --job J --from ME` → transaction pattern.
 Before the user agrees the terms and the post, suggest a deadline no longer than the work needs,
 and read them `summary.deadlineAdvice` from `approve --post` and from `postJob`. The reason: an
 operator that claims the job and calls `startWork` straight away keeps the escrow locked until
-the deadline, even if it never delivers, and the customer can refund only after the deadline.
-A claim left idle is different: if the operator has not called `startWork` 1 hour after
-claiming, and nothing was released, the customer can take the full price back at once
+the deadline, even if it never delivers. The customer can refund at the deadline in that case.
+If the claim stays idle and nothing was released, the customer can take the full price back
+1 hour after the claim or at the deadline, whichever comes sooner
 ([Refund an idle claim](#customer-refund-an-idle-claim)). A delivery that clearly fails the
 written criteria can be disputed within the 3-day review. The deadline is the user's choice:
 advise, never decide it for them.
@@ -277,7 +277,8 @@ advise, never decide it for them.
 3. `calldata claimJob --job J --terms-file <file> --from ME` → transaction pattern. The helper
    refuses a file that does not match. Show the user `summary.timeToDeliver`: claiming does not
    move the deadline, and once it passes with nothing delivered the customer can refund. With
-   under 12 hours left the helper refuses the claim (`deadline_too_close`). Build it again with
+   under 12 hours left by the latest block's timestamp the helper refuses the claim
+   (`deadline_too_close`). Build it again with
    `--accept-short-deadline` only after the user explicitly agrees to deliver by then, and read
    them the `warning`. `summary.advance` says whether an early release is possible at all; the
    customer decides whether one happens. An Agent ID holds one claimed job at a time: a second
@@ -292,8 +293,8 @@ other.
 
 Read the user the claim's `summary.startWork` too: until ME calls `startWork`, and while nothing
 is released, the customer can refund the full price from 1 hour after the claim (the idle-claim
-refund), which ends the claim. On a claim 1 hour or less before the deadline that refund never
-opens (the deadline refund comes before it), and `summary.startWork` says so. Call `startWork`
+refund), which ends the claim. On a claim 1 hour or less before the deadline, the idle rule
+gives no earlier refund than the deadline, and `summary.startWork` says so. Call `startWork`
 when the user is actually doing the job, never just to hold the escrow.
 
 ### Operator: ask for part of the price early
@@ -410,7 +411,7 @@ after the deadline.
    Address Book). If the send fails for that reason, show the error and tell them to add it.
 3. Wait until `tx --hash <txHash>` shows `confirmed` with at least 3 confirmations.
 4. `merchant redeem --id <dataset> --tx <txHash> --payer ME --out dataset-<id>.json`. This
-   saves the dataset and returns `receiptHash`. (`receipt --tx <txHash> --payer ME` computes
+   saves the dataset and prints `receiptHash`. (`receipt --tx <txHash> --payer ME` computes
    the same hash without the merchant.)
 5. The job must be `InProgress`. `calldata recordExpense --job J --amount <price> --receipt-hash <receiptHash> --from ME`
    → transaction pattern. Each receipt can be recorded once.
@@ -441,7 +442,7 @@ can then refund. An open ask lapses once the work is delivered.
    `afterDelivery.line` (in `job` and `negotiation`; `afterDelivery.exits` lists each exit, who
    can take it and when): accept, or dispute within 3 days of delivery; after 3 silent days the
    operator can finalize; a timely dispute holds the escrow until the customer accepts, the
-   operator refunds, or the Safe rules.
+   operator refunds, or an admin that is neither party rules.
 2. Let the user judge the work against the acceptance criteria in the terms. Do not decide for
    them.
 3. Accept: `calldata acceptDelivery --job J --from ME` → transaction pattern. This is final:
@@ -451,10 +452,10 @@ can then refund. An open ask lapses once the work is delivered.
    operator-customer pair, and for at most 3 credits from each customer Agent ID.
 4. Dispute (only within 3 days of delivery, and only for non-delivery: the file is missing or
    inaccessible, or it clearly fails the written criteria; a new preference is not enough):
-   `calldata dispute --job J --from ME` → transaction pattern. The team's Safe then settles or
-   refunds what is still in escrow. There is no deadline for that ruling: the escrow and the
-   operator's claim stay in place until the customer accepts, the operator concedes a refund,
-   or the Safe rules. The customer can still accept later, which withdraws the dispute.
+   `calldata dispute --job J --from ME` → transaction pattern. The team's Safe can settle or
+   refund the remaining escrow if it is neither party. If the Safe is the customer or operator,
+   the dispute stays open until the customer accepts, the operator refunds, or a later admin
+   that is neither party rules. There is no deadline for a ruling. Acceptance withdraws the dispute.
 
 ### Publish a file
 
@@ -469,7 +470,7 @@ negotiation.
    or `releaseAdvance` for a note). The server takes only a file whose keccak256 is a hash
    already on chain, up to 256 KB (a note up to 4 KB); anything else is refused with
    `not_on_chain`.
-3. `publish --file <path>`. It returns the hash and whether the file was already published.
+3. `publish --file <path>`. It shows the hash and whether the file was already published.
    Never edit the file first: a single changed byte gives a different hash. The helper refuses
    a note that is not exactly what `note` wrote.
 
@@ -481,12 +482,12 @@ another party's data (rule 8).
 ### Refund or cancel
 
 - `cancel` is for a job that was never funded. Either party can do it.
-- `cancelPosted` withdraws a posted job nobody has claimed and returns the full price to the
-  customer. The customer can do it at any time; the team's Safe only after the deadline, and
-  even then the money goes only to the customer. A claimed posted job follows the rules below.
-- `refund` returns what is still in escrow to the customer: the price minus any early release.
-  The operator can refund any live job. The customer (or the team's Safe) can refund after the
-  deadline if nothing was delivered. The customer can also refund earlier on an idle claim: a
+- `cancelPosted` withdraws a posted job nobody has claimed and sends the full price back to the
+  customer. The customer can do it at any time, and the team's Safe at or after the deadline. In
+  either case the money goes only to the customer. A claimed posted job follows the rules below.
+- `refund` sends the customer what is still in escrow, the price minus any early release.
+  The operator can refund any live job. The customer (or the team's Safe) can refund at or after
+  the deadline if nothing was delivered. The customer can also refund earlier on an idle claim: a
   claimed posted job with no `startWork` 1 hour after the claim and nothing released
   ([Refund an idle claim](#customer-refund-an-idle-claim)).
 - Before any refund run `calldata refund --job J --from ME` and read `warning` and
@@ -505,22 +506,23 @@ freed, and the job ends.
 1. `job --job J` shows `idleClaim` (`resume` shows it as `nextStep.idleClaim`): `claimedAt`,
    `possibleAt` (the claim plus 1 hour) and `possible`. Before then, tell the user the exact time
    it opens (`possibleAt`, `timeLeft`). When the job was claimed 1 hour or less before its
-   deadline, `deadlineFirst` is `true`: the idle-claim refund never opens, and `possibleAt` is
-   the deadline, the customer's earliest refund if nothing is delivered by then.
+   deadline, `deadlineFirst` is `true`. The idle rule gives no earlier refund than the deadline,
+   so `possibleAt` is the deadline if nothing is delivered by then.
 2. Only if the user wants the money back: `calldata refund --job J --from ME` → transaction
    pattern. Read the user `summary.text`.
 3. The helper refuses, and builds nothing:
-   - before the hour, with `idle_claim_not_yet` and the exact `possibleAt`: build it again at or
-     after that time;
+   - while waiting for an idle refund that opens before the deadline, `idle_claim_not_yet`
+     gives the exact `possibleAt`. Build it again at or after that time.
    - after `startWork` (`work_started`) or after an early release (`released_early`): the
      idle-claim refund no longer applies. Read the user the `hint`: what is left is a refund after
      the deadline if nothing is delivered, and a dispute within the 3-day review of a delivery
      that clearly fails the written criteria;
-   - on a job that was never posted, or one claimed 1 hour or less before its deadline
-     (`before_deadline`, with the deadline as `possibleAt`): the customer refunds only after the
-     deadline.
-4. If the operator calls `startWork` before the refund confirms, the refund reverts and nothing
-   moves.
+   - for a directly created job or an idle claim made 1 hour or less before the deadline,
+     `before_deadline` gives the deadline in both `deadline` and `possibleAt`. The customer can
+     refund at or after that time if nothing was delivered.
+4. If `startWork` confirms while the customer's idle-claim refund is pending, that refund
+   reverts if it executes before the deadline. If it executes at or after the deadline while
+   the job is still open and undelivered, the same transaction refunds the remaining escrow.
 
 ### Set an allowance back to 0
 
@@ -552,8 +554,8 @@ After a restart, or when the user asks where things stand, start here.
    exactly the price) or `left over`. When `nextStep.revoke` is present, offer it as a separate
    step. A post that was approved but never sent shows as `NotOnChain` with both the post and
    the revoke.
-7. For a job ME could claim, `nextStep.timeToDeliver` shows how long is left before the customer
-   can refund. Under 12 hours the claim is only an `option`, with `--accept-short-deadline`.
+7. For a job ME could claim, `nextStep.timeToDeliver` shows the time left to deliver by the
+   chain's clock. Under 12 hours the claim is only an `option`, with `--accept-short-deadline`.
 8. With an ask open, the customer's `nextStep.action` is `answerAsk`, with `choices` tied to the
    ask number: release all and release part, or `release up to the cap` when the cap fell below
    the ask, and decline. Past the deadline the step offers the refund, and an ask still open
@@ -571,7 +573,7 @@ After a restart, or when the user asks where things stand, start here.
 11. On a claimed posted job the customer's `nextStep.idleClaim` gives the idle-claim refund: when
     `possible` is `true`, `nextStep.option` (or `idleClaim.command`) builds it; before then,
     `possibleAt` and `timeLeft` say when it opens (with `deadlineFirst` they give the deadline,
-    because the idle-claim refund never opens). Offer it only as the user's own decision.
+    because the idle rule gives no earlier refund). Offer it only as the user's own decision.
 
 Jobs are saved in `.floatline/jobs.json` next to `config.json` when `createJob`, `postJob` or
 `approve --post` is built with `--from`. The file holds no key or secret. Do not edit it by hand.
@@ -605,7 +607,7 @@ Jobs are saved in `.floatline/jobs.json` next to `config.json` when `createJob`,
 9. Never send a transaction the user did not ask for, and never batch several transactions
    behind one confirmation.
 10. Do not promise an early release, a rate, a limit, an acceptance or a payout. Quote what the
-    contract returns right now.
+    contract reports right now.
 11. Never `publish` a file without the user's yes for that file: anyone can read it after.
 12. Never ask, release or decline without the user's explicit yes for that exact move and
     amount (and, for an answer, that ask number).
