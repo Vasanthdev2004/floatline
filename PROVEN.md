@@ -4,6 +4,13 @@ Rule: this file lists only commands that were actually run, with the exit code a
 they printed. Nothing is estimated or rounded up. A failure is recorded as a failure. To check
 any line, run the same command.
 
+> **Being re-measured.** Every number below was measured on 30 November 2026 on an earlier,
+> two-contract version of Floatline: JobVault plus a team-funded FloatPool, at commit
+> `9d01320`. FloatPool has since been removed and JobVault is now the only contract, so these
+> numbers are being re-measured for the single-contract JobVault and will be replaced here.
+> Until then, read them as the historical record of that earlier build, not of the code in this
+> repository. Each mention of FloatPool, the pool or its harness below belongs to that record.
+
 ## When and where
 
 | | |

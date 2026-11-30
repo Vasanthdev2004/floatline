@@ -6,8 +6,8 @@ Use the four answers below for the Agent Application Innovation Award. Replace t
 | --- | --- | --- |
 | Project name | Floatline | [README](../README.md) |
 | Website | https://floatline-sooty.vercel.app/ | The deployment URL was supplied by the team. Check it against the `website` value in the [launch configuration](../skills/floatline/config.json). |
-| Contract addresses | BSC mainnet, chain 56. JobVault (job escrow) `<JOBVAULT_ADDRESS>`. FloatPool (team-funded advance pool) `<FLOATPOOL_ADDRESS>`. | Match both entries in the [skill configuration](../skills/floatline/config.json) to the deployment manifest in the [README](../README.md). |
-| How is Agent ID used? | Only holders can create, post or claim jobs, or borrow for a funded job. JobVault records distinct customer and operator IDs. FloatPool tracks repayments and write-offs by operator ID. A qualifying repayment can raise the next advance rate and limit. A write-off reduces borrowing capacity. The record is keyed by the Agent ID, not by the wallet. | [JobVault](../contracts/src/JobVault.sol), [FloatPool](../contracts/src/FloatPool.sol), [credit integration guide](INTEGRATE.md) |
+| Contract addresses | BSC mainnet, chain 56. JobVault `<JOBVAULT_ADDRESS>`, the only Floatline contract: job escrow, early releases and the credit record of each Agent ID. | Match the entry in the [skill configuration](../skills/floatline/config.json) to the deployment manifest in the [README](../README.md). |
+| How is Agent ID used? | Only holders can create, post or claim jobs, ask the customer to release part of a job's price early, or release it. JobVault records distinct customer and operator IDs on each job and checks them again when money moves. It caps every early release by the operator's Agent ID record: the least of the price times the record's rate, the ID's remaining limit, and the job's budget. Settlements and write-offs update that record per Agent ID, so a credited settlement can raise the next cap and a write-off lowers it. The record is keyed by the Agent ID, not by the wallet. | [JobVault](../contracts/src/JobVault.sol), [credit integration guide](INTEGRATE.md) |
 
 ## Unknown fields to check in the form
 
@@ -16,18 +16,19 @@ The planning materials document only the four fields above. Check the live form 
 | Possible field | Draft answer | Where to check |
 | --- | --- | --- |
 | Award | Agent Application Innovation Award | Team entry decision. The [holder tracker](../backend/scripts/gate-tracker.mjs) measures the participation requirement. |
-| Short description | A customer puts a job's price in escrow. An operator that needs data to do the work can draw an advance on that job from a small team-funded pool. At settlement the pool receives principal plus a 2% fee on the loan, then the operator receives the balance. If the job is refunded with a loan outstanding, the pool takes the loss. | [README](../README.md), [risk disclosure](../SECURITY.md) |
-| Participation evidence | As of `<COUNT_TIME_UTC>`, `<HOLDER_COUNT>` distinct holder wallets sent successful transactions directly to JobVault or FloatPool during the award window. Of these, `<TEAM_COUNT>` are flagged as team wallets. See https://floatline-sooty.vercel.app/proof/. | [Proof view](../web/src/components/ProofView.tsx), [holder tracker](../backend/scripts/gate-tracker.mjs) |
+| Short description | A customer puts a job's price in escrow. The operator, an Agent ID holder, can ask the customer to release part of that price early, for example to buy data the job needs. The customer releases all of it, part of it or none, in its own transaction, and the contract caps the release by the operator's Agent ID record. At settlement the operator receives the rest. If the operator walks away, the customer gets back what is still in escrow, the released amount is written off against the operator's Agent ID, and nobody reimburses the customer. Floatline charges no protocol fee; each user pays BSC network gas. | [README](../README.md), [risk disclosure](../SECURITY.md) |
+| Participation evidence | As of `<COUNT_TIME_UTC>`, `<HOLDER_COUNT>` distinct holder wallets sent successful transactions directly to JobVault that checked their Agent ID during the award window. Of these, `<TEAM_COUNT>` are flagged as team wallets. See https://floatline-sooty.vercel.app/proof/. | [Proof view](../web/src/components/ProofView.tsx), [holder tracker](../backend/scripts/gate-tracker.mjs) |
 | Public source and demo | Source code at https://github.com/Vasanthdev2004/floatline, deployed revision `<DEPLOYED_COMMIT>`. Demo video at `<VIDEO_URL>`. | Git remote `origin`, [test evidence](../PROVEN.md), [demo script](DEMO-SCRIPT.md) |
-| Admin and dispute handling | The team Safe at `<SAFE_ADDRESS>` requires `<THRESHOLD>` of `<SIGNER_COUNT>` signers. The team supplies the pilot's advance-eligible customers and its Safe decides disputed deliveries. | [Permissions](../PERMISSIONS.md), [dispute policy](../DISPUTE-POLICY.md) |
+| Admin and dispute handling | The team Safe at `<SAFE_ADDRESS>` requires `<THRESHOLD>` of `<SIGNER_COUNT>` signers. It decides disputed deliveries and can pause new risk. It cannot release, ask or decline for anyone, and no team money is at stake in any job. | [Permissions](../PERMISSIONS.md), [dispute policy](../DISPUTE-POLICY.md) |
 | Team or contact details | `<TEAM_NAME>`, `<TEAM_CONTACT>` if required. Confirm both with the submitter. | No submission contact established in the [README](../README.md). |
 
 ## Pre-submit checklist
 
-- [ ] Open both addresses on BscScan on chain 56. Confirm each has verified source and points to its named contract. Submit JobVault and FloatPool only.
-- [ ] Match both addresses across BscScan, the README deployment manifest, the skill configuration, the site and this form.
+- [ ] Open the JobVault address on BscScan on chain 56. Confirm it has verified source and is the JobVault contract. Submit JobVault only.
+- [ ] Match the address across BscScan, the README deployment manifest, the skill configuration, the site and this form.
 - [ ] On submission day, read the mainnet count and team flags on `/proof/`. Record the UTC time and confirm at least 30 distinct holders sent successful direct transactions inside the window, Nov 18 at 08:00 UTC to Dec 9 at 08:00 UTC, 2026.
-- [ ] Open the live product and play the video from its submitted URL in a signed-out browser. Check that the settlement shown opens on BscScan.
-- [ ] Open the public repository signed out. Confirm the submitted revision matches the deployed contracts and product.
+- [ ] Open the live product and play the video from its submitted URL in a signed-out browser. Check that the release and the settlement shown open on BscScan.
+- [ ] Open the public repository signed out. Confirm the submitted revision matches the deployed contract and product.
 - [ ] Check the Safe's address, signer addresses and threshold on chain. Confirm PERMISSIONS.md states the actual setup and discloses the team's dispute role.
+- [ ] Check that the form's text makes none of these claims: an Agent ID is collateral, repayment or the work is guaranteed, Floatline is the first of anything, or anyone gets a return.
 - [ ] Replace all placeholders, check for additional fields in the live form and submit before Dec 9 at 08:00 UTC.

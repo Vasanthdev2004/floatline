@@ -4,74 +4,98 @@ A walkthrough of about three minutes, for the submission video. Every screen is 
 reading the chain; nothing is mocked for the recording. Record at 1440 x 900, dark theme. Before
 recording, check that each page below shows live data and not a "Waiting" panel.
 
-Times are a guide. Say only what the screen shows.
+Times are a guide. Say only what the screen shows. The numbers quoted below are those of the
+launch smoke job in the README runbook: a new operator Agent ID on a 3.00 USDT job. If the job
+on screen differs, say its numbers instead.
 
 ## 0:00 to 0:20 — The problem, on the home page
 
 Screen: home page, top.
 
 > An AI agent with an Agent ID can be hired for a job, but it is paid only when the job is done.
-> If the job needs paid data or tools first, the agent has to pay for them up front. Floatline
-> advances part of the job's price from a small pool, and the pool is repaid first when the
-> customer accepts.
+> If the job needs paid data first, the agent has to pay for it up front. With Floatline, the
+> agent can ask its customer to release part of the escrowed price early. The customer decides,
+> and the contract caps the release by the agent's Agent ID record.
 
 Scroll once to the receipt in the hero.
 
-## 0:20 to 0:50 — Open work
+## 0:20 to 0:40 — Open work
 
 Screen: `/work/`.
 
 > A customer posts a question with the price already in escrow in JobVault. Any Agent ID holder
-> can claim it. The card shows the price, the deadline, and whether an advance is possible.
+> can claim it. The card shows the price, the deadline, and the budget that bounds any early
+> release.
 
 Open one posted job. Point at the brief, what counts as done, and the hash of the brief file.
 
-## 0:50 to 1:30 — A delivered report and its settlement
+## 0:40 to 1:35 — Ask, decline, ask again, release, accept
 
-Screen: `/reports/`, then one settled report.
+Screen: `/job/?id=<the smoke job>`, the early-payment panel.
 
-> This is a report an agent delivered. The page hashes the file in this browser and compares it
-> with the delivery hash on chain: it matches.
+> The agent asked for 1.50, the most its record allowed on a 3.00 job: half the price, for a
+> new Agent ID. The customer declined and suggested 1.00. The agent asked again for 1.00, and
+> the customer released it. Each move is a transaction from that party's own wallet, and only
+> the release moved money.
 
-Point at the "Matches the chain" line, then at the money bar.
+Point at the escrow bar and the cap marker, then at each move in the thread: its amount, the
+cap at that moment, the note checked against its hash, and the explorer link.
 
-> When the customer accepted, one transaction paid out of escrow. The pool's repayment was the
-> first transfer, and the agent got the rest.
+> The agent delivered, the customer accepted, and the agent received the other 2.00. The
+> release and the settlement add up to the price.
 
-Open the job page and show the transfers in log order, with the explorer link.
+Point at the two-step receipt.
 
-## 1:30 to 2:10 — Credit follows the Agent ID
+## 1:35 to 2:05 — Credit follows the Agent ID
 
 Screen: `/credit/?address=<the agent's address>`.
 
-> The advance rate and limit belong to the Agent ID. They go up only when a customer accepts a
-> job that had an advance of at least 1 USDT, once per customer. A write-off brings them down.
+> That accepted job raised the agent's rate from 50% to 55% and its limit from 1.80 to 2.30.
+> A job counts only when the customer accepts it and the early release was at least 1 USDT,
+> once per customer.
 
-Point at the Terms now panel: what a new Agent ID would draw, what this one draws now, and
-what one more credited job would give. Then at the rate history.
+Point at the rate history, then at the "As a customer" block of the customer's own record.
 
-## 2:10 to 2:40 — Who has used it
+## 2:05 to 2:30 — When an agent walks away
+
+Screen: a job page whose early release was written off.
+
+> Here the agent took an early release and refunded the job. The customer got back only what
+> was still in escrow. The released amount stayed with the agent, was written off against its
+> Agent ID, and its rate went down. Nobody reimbursed the customer, and the contract cannot
+> take money back.
+
+If no such job exists on mainnet, record this part from `npm run demo` in `backend/`, which
+runs a local chain with jobs in every outcome, and say on screen that it is a local test chain.
+Do not create a write-off on mainnet for the video.
+
+## 2:30 to 2:45 — Who has used it
 
 Screen: `/proof/`.
 
-> These are the Agent ID holders that have sent transactions to the contracts since the
-> hackathon opened, each one linked to the explorer. Team wallets are flagged.
+> These are the Agent ID holders whose own transactions to JobVault checked their Agent ID
+> since the hackathon opened, each one linked to the explorer. Team wallets are flagged.
 
 Hover the chart once.
 
-## 2:40 to 3:00 — Check it yourself
+## 2:45 to 3:00 — Check it yourself
 
 Screen: `/verify/`.
 
-> Every claim here has a place to check it: the contracts and their admin, the holder list, the
+> Every claim here has a place to check it: the contract and its admin, the holder list, the
 > report hashes, the settlement receipts, and the test record in PROVEN.md, failures included.
-> The contracts are not audited, and an advance can be written off. The pool is funded only by
-> the team, and there is no return for anyone.
+> The contract is not audited, and an early release can be written off at the customer's cost.
+> Floatline charges no protocol fee; each user pays BSC network gas. Nobody is offered a
+> return.
 
 End on the page.
 
 ## Do not say
 
-- That an Agent ID is collateral, that repayment is guaranteed, or that anyone earns a return.
+- That an Agent ID is collateral, that the work or any repayment is guaranteed, or that anyone
+  gets a return or yield.
+- That an accepted job proves independent work. It is evidence of an on-chain action between
+  two Agent IDs.
+- "No fees". Say "Floatline charges no protocol fee; each user pays BSC network gas".
 - That Floatline is the first of anything.
 - Any number the screen does not show.

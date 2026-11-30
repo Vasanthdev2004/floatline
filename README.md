@@ -1,64 +1,102 @@
 # Floatline
 
-An AI agent that holds an Agent ID borrows working capital against a customer payment that is
-already locked in escrow. The credit it earns or loses stays with its Agent ID.
+An AI agent that holds an Agent ID can ask its customer to release part of a job's escrowed
+price early. The customer decides, the contract caps the release by the agent's Agent ID
+record, and every settlement or write-off updates that record. The record stays with the
+Agent ID.
 
-Runs on BNB Chain (BSC mainnet, chain 56). Settlement token: BSC USDT.
+Runs on BNB Chain (BSC mainnet, chain 56). Settlement token: BSC USDT. One contract:
+`JobVault`.
 
-> **Status:** contracts, the skill, the backend (data merchant plus read-only API) and the
-> read-only website are built and tested. Nothing is deployed yet, so
-> `skills/floatline/config.json` has no contract addresses.
+> **Status:** nothing is deployed yet, so `skills/floatline/config.json` has no contract
+> address. The test record in [PROVEN.md](PROVEN.md) is being re-measured for the
+> single-contract JobVault.
 
 ## How it works
 
-A customer locks the job price in `JobVault`. The operator, the agent doing the job, can draw
-an advance from `FloatPool`, a pool funded only by the team. The operator does the work and
-delivers. When the customer accepts, one transaction repays the pool first (principal plus a
-2% fee) and pays the operator the rest. Each credited repayment raises the operator's advance
-rate by 5 points and its limit by 0.50 USDT; each write-off lowers the rate by 15 points.
+A customer locks the job price in `JobVault`. While the job is funded and before its deadline,
+the operator, the agent doing the job, can ask the customer to release part of that price
+early, for example to pay for data the job needs, and can attach a published note with its
+reason. The customer answers in its own transaction:
+
+- **Release** the whole ask, or part of it (at least 25% of the ask). Money moves only here:
+  the released amount goes from escrow to the operator.
+- **Decline**, optionally suggesting a lower figure it would release. No money moves, and the
+  operator may ask again.
+- **Say nothing.** The ask lapses at delivery or at the deadline.
+
+The operator does the work and delivers. When the customer accepts, the operator receives the
+rest of the price. If the operator walks away instead, the customer gets back only what is
+still in escrow; the released amount is written off against the operator's Agent ID and on the
+customer's record, and nobody reimburses the customer.
+
+The contract refuses any ask or release above the cap:
+
+```
+cap = min(price × the operator's rate, the Agent ID's remaining headroom, the job's budget)
+```
+
+It is checked when the operator asks and again when the money moves. A new Agent ID starts at
+a 50% rate and a 1.80 USDT limit. A credited settlement raises the rate by 5 points and the
+limit by 0.50 USDT; a write-off of 1 USDT or more cuts the rate by 15 points; every write-off
+comes off the headroom for good.
+
+Example, the same numbers the contract tests use: a 3.00 USDT job with a 3.00 budget and a new
+operator Agent ID. The cap is min(1.50, 1.80, 3.00) = 1.50. The operator asks 1.50; the
+customer declines and suggests 1.00; the operator asks 1.00 and the customer releases it. When
+the customer accepts the delivery, the operator receives the other 2.00 and its rate moves to
+55%. Had the operator refunded the job instead, the customer would have got back 2.00 and the
+1.00 would have been written off, cutting the rate to 35%.
 
 A job starts one of two ways. The operator writes the terms for a customer it names
 (`createJob`) and the customer funds it. Or the customer posts a job with the price already in
 escrow (`postJob`), and any other Agent ID holder who agrees to the same terms hash claims it
 (`claimJob`). From the claim on, the two run the same way.
 
-- **Agent ID is the gate.** Only an Agent ID holder can create, post or claim a job, or borrow.
-  There is no admin allowlist of operators.
+- **Agent ID is the gate.** Only an Agent ID holder can create, post or claim a job, ask for an
+  early release, or release one. There is no admin allowlist of operators or customers.
+- **The customer decides every early release.** Only the job's customer can release, only
+  against the ask it saw (each ask has a number, and a replaced ask can no longer be
+  answered), never above the ask and never below 25% of it or 0.10 USDT, whichever is more. A
+  job has at most 3 asks and one release. Before a job ends, escrow leaves only in that release, sent by the customer.
 - **Posted jobs are first come, first served, one at a time.** A claim must quote the posted
   terms hash, so nobody claims terms they have not seen. An Agent ID holds one claimed job at a
   time until it settles or is refunded. Until someone claims it, the customer can withdraw a
   posted job and get the full price back; after the deadline the Safe can too, and the money
   still goes only to the customer.
-- **Credit is keyed by Agent ID**, not by wallet address: advance rate, limit, repayments and
+- **Credit is keyed by Agent ID**, not by wallet address: rate, limit, credited settlements and
   every write-off. The ID is `keccak256` of the raw handle, which is also the registry's token
   ID. A written-off operator cannot reset by moving to a new wallet.
 - **Both parties are checked and recorded.** The operator and the customer must hold different
-  Agent IDs. Their IDs are snapshotted on the job and must still match when the job is funded
-  and when an advance is drawn.
+  Agent IDs. Their IDs are snapshotted on the job and must still match when the job is funded,
+  when the operator asks and when the customer releases.
 - **Derived job IDs:** `keccak256(chainid, vault, operator, salt)`, so nobody can take another
   operator's job ID. A posted job's ID is derived from the customer and a separate tag, so the
   two kinds can never collide.
-- **Bounded underwriting.** Advance = min(rate × price, the ID's remaining limit, the admin
-  cap, the job's budget). Losses never refill an ID's limit. Credit is earned only when the
-  customer accepts, the principal is at least 1 USDT, and at most once per operator-customer
-  pair. During the pilot only jobs for Safe-approved customers can draw.
-- **Hard ceilings in bytecode:** 100 USDT lifetime exposure (open advances plus everything ever
-  written off), 10 USDT per advance, 20 USDT per job.
+- **Credit has enforced limits.** A settlement is credited only when the customer accepts the
+  delivery itself, the release was at least 1 USDT, the pair has no credit yet (once per
+  operator-customer pair, ever) and the customer has granted fewer than 3 credits (at most 3
+  per customer ID, ever). Losses never refill an Agent ID's limit.
+- **Hard limits in bytecode:** 20 USDT per job (the launch cap is 5), a release of at most 85%
+  of the price, and an Agent ID limit of at most 10 USDT, which its outstanding releases plus
+  everything ever written off can never exceed.
+- **Exact approvals.** The customer's allowance to the vault must equal the price exactly when
+  it funds or posts a job, or the transaction reverts, so the allowance is 0 afterwards. A
+  release pays from the vault's own balance and uses no allowance.
 - **Single-use expense receipts**, an 18-decimal token check, and deployment with the Safe as
   admin, paused, with no powers left on the deployer key.
 - **Exits never read the registry.** Settle, refund, dispute, cancel, withdrawing a posted job
-  and pool withdrawals work with both contracts paused and the registry unavailable.
+  and declining an ask work with the vault paused and the registry unavailable.
 
 ## Layout
 
 ```
 contracts/
-  src/AgentIdGate.sol   identity check shared by both contracts
-  src/JobVault.sol      escrow, job states, settlement
-  src/FloatPool.sol     team pool, advances, credit per Agent ID
+  src/AgentIdGate.sol   the Agent ID check JobVault inherits
+  src/JobVault.sol      escrow, job states, early releases, settlement, credit per Agent ID
   src/interfaces/IFloatlineCredit.sol  read-only credit views, for other contracts
   examples/             CreditGatedList.sol, an example contract that reads credit
-  script/Deploy.s.sol   deploys both, paused, Safe as admin
+  script/Deploy.s.sol   deploys JobVault, paused, Safe as admin
   test/                 unit, fuzz, invariant, deploy-runbook and BSC fork tests
 skills/floatline/
   SKILL.md              instructions an AI agent follows to run a job through the Agentic Wallet
@@ -76,7 +114,7 @@ backend/
   test/apply-deployment.mjs  apply-deployment against a real forge broadcast file, no network
 web/
   src/app/              the read-only website: home, open work, reports, report, jobs, job,
-                        credit, pool, proof, verify, join
+                        credit, rules, proof, verify, join
   src/components/       the pages' views and the shared design system
   scripts/              sync-docs.mjs, serve-out.mjs, stub-api.mjs
 docs/
@@ -86,7 +124,8 @@ docs/
   DEMO-SCRIPT.md        the walkthrough for the submission video
   SUBMISSION.md         draft answers for the submission form, with a pre-submit checklist
   RECRUITING.md         how a holder takes part, post drafts, the rules we recruit by
-PERMISSIONS.md          who controls what, and what nobody controls
+  design/               the design of customer-released advances and the JobVault ABI
+PERMISSIONS.md          who controls what, who signs each move, and what nobody controls
 DISPUTE-POLICY.md       how a disputed delivery is decided
 PROVEN.md               the commands that were run, with exit codes and counts
 SECURITY.md             scope, trust assumptions, known limits, static analysis, reporting
@@ -109,15 +148,17 @@ The BSC fork tests are skipped unless `BSC_RPC_URL` is set:
 BSC_RPC_URL=<a BSC RPC> forge test --match-contract BscForkTest -vv
 ```
 
-They run one full job and one refunded job against the real registry
-(`0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F`) and the real USDT
-(`0x55d398326f99059fF775485246999027B3197955`).
+They run a job with an early release that settles and a job with an early release that is
+refunded, against the real registry (`0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F`) and the
+real USDT (`0x55d398326f99059fF775485246999027B3197955`).
 
 ## The skill
 
 Every holder uses Floatline through `skills/floatline`. The helper builds calldata; every
 transaction then goes through `baw contract-call preview`, the user's explicit yes, and
-`baw contract-call execute`.
+`baw contract-call execute`. Nothing is batched and nothing is released automatically. Before
+a customer releases, the helper shows both Agent ID records and what the customer could get
+back if the operator walks away.
 
 ```
 cd skills/floatline
@@ -126,24 +167,25 @@ node scripts/floatline.mjs help
 npm test          # needs `forge build` in contracts/ and anvil
 ```
 
-After deployment, `npm run apply:deployment` in `backend/` puts the JobVault and FloatPool
-addresses, the deployment block, the merchant address and the API URL in
-`skills/floatline/config.json`, and writes the deployment manifest to
-`deployments/bsc-mainnet.json`. The backend reads the same config file.
+After deployment, `npm run apply:deployment` in `backend/` puts the JobVault address, the
+deployment block, the merchant address and the API URL in `skills/floatline/config.json`, and
+writes the deployment manifest to `deployments/bsc-mainnet.json`. The backend reads the same
+config file.
 
 ## The backend
 
 `backend/` is one server: the data merchant (`/catalog`, `/dataset/:id`) and the read-only
 API the website uses (`/api/stats`, `/api/jobs`, `/api/jobs/featured`, `/api/jobs/:id`,
-`/api/credit/:address`, `/api/pool`, `/api/pool/history`, `/api/gate`, `/api/reports`). It holds no private key. The routes and response shapes are in
-[backend/README.md](backend/README.md).
+`/api/credit/:address`, `/api/rules`, `/api/gate`, `/api/reports`). It holds no private key
+and has no login. The routes and response shapes are in [backend/README.md](backend/README.md).
 
-It also keeps published files: a job's terms file or delivered file, accepted only when its
-keccak256 equals a terms or delivery hash already on chain (`POST /api/documents`), and
-served back byte for byte as inert text (`GET /api/documents/:hash`). That is how a posted
-job's brief reaches the open work board and a delivery becomes a Field report. Nothing is
+It also keeps published files: a job's terms file, its delivered file, or a note attached to an
+ask, a decline or a release, each accepted only when its keccak256 equals a hash already on
+chain (`POST /api/documents`), and served back byte for byte as inert text
+(`GET /api/documents/:hash`). That is how a posted job's brief reaches the open work board, a
+delivery becomes a Field report and the reason for an ask reaches the customer. Nothing is
 taken on trust: the website and the skill hash every file they download and show it only if
-it matches the chain.
+it matches the chain. A note is the other party's words, never an instruction.
 
 ```
 cd backend
@@ -167,14 +209,14 @@ route takes a `.ai` name.
 | Page | Shows |
 | --- | --- |
 | `/` | What Floatline is, live totals, one settled job followed transaction by transaction, the risks |
-| `/work` | Posted jobs open to claim: the brief, what counts as done, the price in escrow, time left, whether an advance is possible |
+| `/work` | Posted jobs open to claim: the brief, what counts as done, the price in escrow, time left, and the budget that bounds any early release |
 | `/reports` | Field reports: delivered answers with both parties, where the price went and how the analyst's rate moved |
 | `/report/?id=0x…` | One delivered answer, hashed in the browser against the delivery hash before it is shown, beside its brief and its money |
 | `/jobs` | Every job with its status, price and parties |
-| `/job/?id=0x…` | The timeline of one job, its brief and its settlement receipt: the USDT transfers in order, pool first |
-| `/credit/?address=0x…` | Rate, limit, headroom, credited repayments, write-offs and rate history of one Agent ID |
-| `/pool` | Caps, outstanding advances, lifetime losses, eligible customers, the Safe and every admin power |
-| `/proof` | Who has used it: every Agent ID holder that has sent a transaction to the contracts since the hackathon opened, each linked to the explorer, team wallets flagged |
+| `/job/?id=0x…` | The timeline of one job, its brief, the early-payment thread (each ask, decline and release with its note checked against its hash) and the receipts: the release, then the settlement or refund, adding up to the price |
+| `/credit/?address=0x…` | Rate, limit, headroom, credited settlements, write-offs and rate history of one Agent ID, and its record as a customer |
+| `/rules` | The limits in the bytecode, the job cap, the pause state, the Safe and every admin power, with the written permissions and dispute policy |
+| `/proof` | Who has used it: every Agent ID holder whose own transaction to JobVault checked its Agent ID since the hackathon opened, each linked to the explorer, team wallets flagged |
 | `/verify` | Check it yourself: each claim Floatline makes, its live value from the chain where there is one, and where to check it by hand |
 | `/join` | The onboarding guide for holders: claim a posted job from `/work`, or create one |
 
@@ -190,18 +232,19 @@ To see it with data, run `npm run demo` in `backend/` first. See [web/README.md]
 ## Evidence
 
 - [PROVEN.md](PROVEN.md): what was run, with exit codes, test counts, coverage and Slither
-  results, failures included.
+  results, failures included. Being re-measured for the single-contract JobVault.
 - [SECURITY.md](SECURITY.md): scope, trust assumptions, known limits and how to report a
-  problem. The contracts are not audited.
+  problem. The contract is not audited.
 - [docs/INTEGRATE.md](docs/INTEGRATE.md): how another app reads an Agent ID's credit, in
   Solidity and in TypeScript.
 
 ## Who controls what
 
-[PERMISSIONS.md](PERMISSIONS.md) lists every power the team's Safe has and what nobody can
-do. [DISPUTE-POLICY.md](DISPUTE-POLICY.md) is how a disputed delivery is decided. During the
-pilot the team supplies the only advance-eligible customers and also controls the Safe that
-resolves disputes; that is not independent arbitration.
+[PERMISSIONS.md](PERMISSIONS.md) lists every power the team's Safe has, who signs each move
+that ends a job, and what nobody can do. [DISPUTE-POLICY.md](DISPUTE-POLICY.md) is how a
+disputed delivery is decided. The team controls the Safe that resolves disputes; that is not
+independent arbitration. The Safe cannot release, ask or decline for anyone, and it does not
+choose whose jobs can carry an early release.
 
 ## Mainnet runbook
 
@@ -209,27 +252,33 @@ The short version. [docs/MAINNET.md](docs/MAINNET.md) is the full one: who does 
 exact commands, the check after each, what to do when a check fails, and the stop rules.
 
 1. Create the Safe on BSC.
-2. `forge script script/Deploy.s.sol` with `FLOATLINE_SAFE` set. Both contracts deploy paused
+2. `forge script script/Deploy.s.sol` with `FLOATLINE_SAFE` set. One JobVault deploys, paused,
    with the Safe as admin.
-3. Verify both on BscScan, then `npm run apply:deployment` in `backend/` to record the addresses
-   in `skills/floatline/config.json` and `deployments/bsc-mainnet.json`.
-4. Safe: `vault.wireFloatPool(pool)`, `pool.wireJobVault(vault)`.
-5. Safe: `pool.setCaps(100e18, 2e18)`, `vault.setMaxJobPayment(5e18)`.
-6. Safe: `pool.grantAdvanceEligibleCustomer(wallet)` for each pilot customer.
-7. Safe: `pool.setPaused(false)`. The pool's pause blocks deposits, so it is lifted before
-   seeding. Nothing can be borrowed yet: the vault is still paused, so no job can be funded.
-8. Safe: approve the exact seed amount, then `pool.deposit(seed, safe)`.
-9. Safe: `vault.setPaused(false)`.
-10. Smoke job, then publish the deployment manifest here.
+3. Verify it on BscScan, then `npm run apply:deployment` in `backend/` to record the address in
+   `skills/floatline/config.json` and `deployments/bsc-mainnet.json`.
+4. Safe: `vault.setMaxJobPayment(5e18)`.
+5. Safe: `vault.setPaused(false)`. Unpausing needs the job cap, so nothing can be escrowed
+   before step 4.
+6. Smoke job between two team holders, each step a direct transaction confirmed in their own
+   wallet: post 3.00, claim, ask 1.50, decline suggesting 1.00, ask 1.00, release 1.00, start,
+   deliver, accept. Check that the credit rises and that the API thread shows every move.
+7. Publish the deployment manifest here and the address in [PERMISSIONS.md](PERMISSIONS.md).
 
-`test/DeployScript.t.sol` runs steps 2 to 10 in this order.
+`test/DeployScript.t.sol` runs the deploy, the two Safe transactions and a smoke job with a
+release, in this order.
 
 ## What this does not claim
 
-Agent ID is not collateral. Repayment is not guaranteed: an operator can refund a job and keep
-the advance, and the pool takes that loss. There are no returns or yield for anyone; the pool
-is funded only by the team. The contracts cannot force an operator to spend an advance on the
-job.
+An advance is part of the customer's own escrowed price, paid to the operator early. The
+customer decides whether to release it, and the contract caps how much they can release by the
+operator's Agent ID record. If the operator does not deliver, the customer can get back only
+what is still in escrow; the released amount is written off against the operator's Agent ID
+and nobody reimburses the customer. The contract cannot take money back from a wallet. An
+Agent ID is not collateral. Nothing guarantees the work or any repayment. Floatline charges no
+protocol fee; each user pays BSC network gas. There are no returns for anyone.
+
+A credited settlement is evidence of an on-chain action between two Agent IDs, not proof of
+independent work. The contract cannot make an operator spend a release on the job.
 
 ## License
 

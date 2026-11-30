@@ -1,25 +1,26 @@
 # Dispute policy
 
 How a disagreement about a delivered job is decided. Read this with
-[PERMISSIONS.md](PERMISSIONS.md), in particular the conflict-of-interest section: during the
-pilot the team both supplies the advance-eligible customers and controls the Safe that
-resolves disputes.
+[PERMISSIONS.md](PERMISSIONS.md), in particular the conflict-of-interest section: the team
+controls the Safe that resolves disputes, and team wallets can be parties to jobs.
 
 ## How a job normally ends
 
-1. The operator submits the delivery. Its hash is recorded on-chain and a 3-day review period
-   starts.
-2. The customer accepts. One transaction repays the pool (if there was an advance) and pays
-   the operator.
+1. The operator submits the delivery before the job's deadline. Its hash is recorded on-chain
+   and a 3-day review period starts. Any open ask for an early release lapses at delivery.
+2. The customer accepts. One transaction pays the operator what is still in escrow: the price
+   minus anything the customer released early.
 
 If the customer does nothing for 3 days, the operator can finalize the job and it settles the
-same way. A settlement the customer did not accept earns the operator no credit.
+same way. A settlement the customer did not accept gives the operator no credit.
+
+If nothing was delivered by the deadline, there is nothing to dispute. Delivery closes at the
+deadline, and from then on the customer can refund the job itself, without the Safe.
 
 ## When a customer can dispute
 
 Only within the 3-day review period, and only for **non-delivery**, which means one of:
 
-- No agreed deliverable arrived by the deadline.
 - The delivered file is missing or cannot be opened, after a reasonable request to resend it.
 - The delivered work clearly fails the acceptance criteria written in the job's terms.
 
@@ -29,7 +30,9 @@ ground for dispute. The terms are fixed when the job is created: their hash is o
 ## What we look at
 
 - The terms file whose hash matches the job's `termsHash`.
-- The on-chain record: job states, times, hashes, the advance, recorded expenses.
+- The on-chain record: job states, times, hashes, recorded expenses, and every ask, decline and
+  release with its amount.
+- The notes attached to those moves, where their hash matches the one on chain.
 - The delivered file whose hash matches the job's `deliveryHash`.
 - Merchant receipts for data bought for the job.
 - A written statement from each side.
@@ -42,16 +45,25 @@ Evidence that cannot be tied to an on-chain hash carries less weight.
 - We aim to decide within 48 hours of acknowledging it.
 - We publish a short written reason for every decision.
 
+These are our own targets, not a rule of the contract. The contract sets no deadline for a
+ruling. A disputed job keeps its escrow, and a claimed posted job keeps counting as the
+operator's one active claim, until one of three things happens: the customer accepts the
+delivery, the operator refunds the job, or the Safe rules. The operator cannot finalize a
+disputed job, and the customer cannot refund a delivered one.
+
 ## Outcomes
 
-There are two, and the contract allows no others:
+There are two, and the contract allows no others. Both act on what is still in escrow, which is
+the price minus any early release:
 
-- **Settle.** The terms were met. The job settles through the normal path: the pool is repaid,
-  the operator is paid the rest. No credit is earned, because the customer did not accept.
-- **Refund.** Non-delivery is established. The customer gets the full price back. If the job
-  had an advance, it is written off against the operator's Agent ID.
+- **Settle.** The terms were met. The operator receives what is still in escrow. No credit is
+  given, because the customer did not accept.
+- **Refund.** Non-delivery is established. The customer gets back what is still in escrow. If
+  the customer released part of the price early, that amount stays with the operator and is
+  written off against the operator's Agent ID and on the customer's record. Nobody reimburses
+  the customer, and the contract cannot take the released amount back.
 
-We cannot split the payment, change the amounts or pay a third party.
+We cannot split the payment, change the amounts, pay a third party or recover an early release.
 
 While a dispute is open, the customer can still accept the delivery, which withdraws the
 dispute and settles the job. The operator can still refund the job voluntarily.
@@ -59,8 +71,7 @@ dispute and settles the job. The operator can still refund the job voluntarily.
 ## What we will not do
 
 - Manufacture a write-off. A refund is ordered only when non-delivery is established.
-- Decide for a team customer because it is a team customer. If the terms were met, the job
-  settles.
+- Decide for a team wallet because it is a team wallet. If the terms were met, the job settles.
 - Resolve a job nobody disputed. The contract does not let the Safe end a delivered job unless
   the customer disputed it first.
 

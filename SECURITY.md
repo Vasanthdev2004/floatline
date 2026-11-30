@@ -2,19 +2,20 @@
 
 ## Scope
 
-This covers the two contracts that hold money, `contracts/src/JobVault.sol` and
-`contracts/src/FloatPool.sol`, and the identity check they share,
-`contracts/src/AgentIdGate.sol`. The read-only interface `contracts/src/interfaces/IFloatlineCredit.sol`
-and the example in `contracts/examples/` hold no money.
+This covers the one contract that holds money, `contracts/src/JobVault.sol`, and the identity
+check it inherits, `contracts/src/AgentIdGate.sol`. JobVault holds each job's escrow, the
+early releases customers choose to make, and the credit record of every Agent ID. The read-only
+interface `contracts/src/interfaces/IFloatlineCredit.sol` and the example in
+`contracts/examples/` hold no money.
 
 The backend, the website and the skill hold no private key and cannot move funds. They are
 described in [PERMISSIONS.md](PERMISSIONS.md#off-chain-services) and are not covered here.
 
 ## Not audited
 
-No third party has audited these contracts. They are tested: unit, fuzz, invariant,
-deploy-runbook and BSC fork tests. What was run and what it printed is in
-[PROVEN.md](PROVEN.md). Tests can miss bugs.
+No third party has audited this contract. It is tested: unit, fuzz, invariant, deploy-runbook
+and BSC fork tests. What was run and what it printed is in [PROVEN.md](PROVEN.md), which is
+being re-measured for the single-contract JobVault. Tests can miss bugs.
 
 ## Trust assumptions
 
@@ -22,73 +23,117 @@ deploy-runbook and BSC fork tests. What was run and what it printed is in
   reads `balanceOf` and `handleOf` from it and trusts its answers. It relies on the registry's
   rule of one Agent ID per account to tie credit to one party. If the registry gave two parties
   the same handle, or one party many handles, Floatline would not notice. The registry is read
-  only when new risk is taken on; settlement, refunds, disputes, cancellations and withdrawals
+  only when new risk is taken on: creating, funding, posting or claiming a job, asking for an
+  early release and releasing one. Settlement, refunds, disputes, cancellations and declines
   never read it, so a registry outage cannot lock funds.
-- **USDT** (`0x55d398326f99059fF775485246999027B3197955` on BSC, 18 decimals). Both contracts
-  check 18 decimals at deployment. They assume a plain ERC-20 that moves the exact amount asked.
-  A token that charged a fee on transfer, or that stopped transfers to or from either contract,
-  would break the accounting or lock funds.
-- **The team's Safe.** It is the admin of both contracts. Its powers and their limits are listed
-  in [PERMISSIONS.md](PERMISSIONS.md). In short:
-  - The team funds the pool. Only Safe-approved team addresses can deposit.
-  - The Safe approves which customers' jobs can draw advances. During the pilot the team
-    supplies those customers.
+- **USDT** (`0x55d398326f99059fF775485246999027B3197955` on BSC, 18 decimals). JobVault checks
+  18 decimals at deployment. It assumes a plain ERC-20 that moves the exact amount asked. A
+  token that charged a fee on transfer, or that stopped transfers to or from the contract, would
+  break the accounting or lock funds.
+- **The customers.** Each early release is the customer's own decision, sent from its own
+  wallet. The contract bounds the amount by the operator's Agent ID record; it does not judge
+  whether releasing is wise, and it does not check that the operator spends the money on the
+  job.
+- **The team's Safe.** It is JobVault's admin. Its powers and their limits are listed in
+  [PERMISSIONS.md](PERMISSIONS.md). In short:
   - The Safe decides disputed deliveries, under [DISPUTE-POLICY.md](DISPUTE-POLICY.md). Its
-    choice is limited to the normal settlement or a full refund to the customer. This is not
-    independent arbitration.
-  - The Safe can pause new jobs and new advances, and set caps within bytecode ceilings. It
-    cannot move escrow, change payouts, edit credit records, upgrade the contracts, or change the
-    token or the registry.
+    choice is limited to settling what is still in escrow to the operator, with no credit, or
+    refunding it to the customer, which writes off any early release. This is not independent
+    arbitration, and the contract sets no deadline for a ruling.
+  - The Safe can pause new jobs, new asks and new releases, and set the per-job cap between 2
+    and 20 USDT. It cannot release, ask or decline for anyone, move escrow, change payouts, edit
+    credit records, upgrade the contract, or change the token or the registry.
+  - The Safe never receives tokens, unless the Safe is itself a party to the job.
 
 ## Known limits
 
-- Repayment is not guaranteed. An operator can refund a job and keep the advance; the pool takes
-  the loss and the write-off is recorded against the operator's Agent ID.
-- An Agent ID is not collateral. Nothing is locked against it.
-- The contracts cannot make an operator spend an advance on the job.
-- A refund after the deadline, or a dispute the Safe resolves as a refund, writes off any open
-  advance, whatever the reason the work failed.
-- Bytecode ceilings: 100 USDT lifetime pool exposure (open advances plus everything ever
-  written off), 10 USDT per advance, 20 USDT per job. Once 100 USDT has been lost, the pool can
-  never advance again.
-- Credit is earned at most once per operator-customer pair, and only on advances of at least
-  1 USDT that the customer explicitly accepted. With few approved customers, few credits are
-  possible.
+- **A customer can lose up to the cap on one job.** An operator can take an early release and
+  then refund the job, or let the deadline pass without delivering. The customer then gets back
+  only what is still in escrow. The released amount, at most the least of 85% of the price, the
+  job's budget and the operator's headroom (so at most 4.25 USDT at the 5 USDT launch job cap),
+  stays with the operator. It is written off against the operator's Agent ID and on the
+  customer's record, and nobody reimburses the customer.
+- **No claw back.** The contract cannot take money back from a wallet. A write-off is a record,
+  not a recovery.
+- An Agent ID is not collateral. Nothing is locked against it. Nothing guarantees the work or
+  any repayment.
+- The contract cannot make an operator spend a release on the job.
+- A refund after the deadline, or a dispute the Safe resolves as a refund, writes off any early
+  release, whatever the reason the work failed. A release made just before the deadline and
+  followed by a timeout refund is the customer's own choice; the skill warns a customer who
+  releases with under 12 hours left.
+- **Credit is evidence of an on-chain action between two Agent IDs, not proof of independent
+  work.** The limits the contract enforces are these: one credit per operator-customer pair,
+  ever; at most 3 credits granted by one customer ID, ever; a credit needs the customer's own
+  acceptance of the delivery (not a finalize after 3 silent days, not a Safe ruling) and an
+  early release of at least 1 USDT that was actually escrowed and released; and an Agent ID's
+  outstanding releases plus everything ever written off never go above its limit, which is at
+  most 10 USDT. Two Agent IDs controlled by one person can still produce a credit within those
+  limits. Every credit names both Agent IDs on chain (`CreditRepaymentRecorded`), so a reader
+  can see who granted it.
+- **Renamed meanings.** `creditedRepayments`, `repaidJobs` and `CreditRepaymentRecorded` keep
+  their names from an earlier version so the ABI did not change. Nothing is lent and nothing is
+  repaid by anyone: each now means an early release covered by a settled job. `repaidJobs`
+  counts every settlement of a job that had a release, credited or not; `creditedRepayments`
+  (the same as `acceptedJobs`) counts those that passed the credit rules; and
+  `CreditRepaymentRecorded` is emitted at each such settlement with `credited` true or false.
+  `writeOffs` (`writtenOffJobs`) counts every write-off of any size, while only write-offs of
+  at least 1 USDT (`penaltyJobs`) lower the rate.
+- **A re-rented handle carries its record.** The Agent ID is `keccak256` of the handle. If a
+  handle lapses and someone else registers the same handle later, the new holder has the same
+  Agent ID and with it the old record, good or bad. Floatline cannot tell the two apart.
+- An Agent ID whose headroom is below 1 USDT can still take jobs and receive releases, but it
+  can never gain credit again, because a credit needs a release of at least 1 USDT.
+- **Disputes have no adjudication deadline.** A disputed job keeps its escrow, and a claimed
+  posted job keeps counting as the operator's one active claim, until the customer accepts, the
+  operator concedes a refund, or the Safe rules. If none of the three acts, the money stays in
+  the contract.
+- USDT sent straight to the contract, outside funding or posting a job, belongs to no job, and
+  no function moves it out.
+- Bytecode limits: a job price between 2 and 20 USDT (the Safe sets the cap within that range;
+  the launch value is 5), a release of at most 85% of the price, an Agent ID limit of at most
+  10 USDT, 3 asks and one release per job, and a deadline between 1 hour and 7 days after the
+  job is created.
 - Validators can move `block.timestamp` by a few seconds. Deadlines, the 3-day review period
-  and the 2-day admin and cap timelocks are long enough that this does not matter.
-- Nothing is deployed yet. Addresses and the Safe's signers will be published in
+  and the 2-day admin timelock are long enough that this does not matter, except that a
+  transaction sent in the last seconds before a deadline may land after it.
+- Nothing is deployed yet. The address and the Safe's signers will be published in
   [PERMISSIONS.md](PERMISSIONS.md) at deployment.
 
 ## Static analysis
 
-Slither 0.11.6 was run on `src/` (command and counts in [PROVEN.md](PROVEN.md#static-analysis)).
-It reported 24 results and no High-impact ones. The contracts were not changed in response:
-each result is explained below.
+Slither 0.11.6 was re-run on `src/` for the single-contract JobVault, on the source of commit
+`c0a92b6`, with the same command as before:
+`slither . --filter-paths "lib/|test/|script/|examples/" --fail-none`. It analyzed 12 contracts
+with 102 detectors and reported 17 results, none of them High impact. The contract was not
+changed in response: each result is explained below. [PROVEN.md](PROVEN.md#static-analysis)
+still holds the record of the earlier run, on the two-contract version, until its numbers are
+re-measured. If the contract changes before deployment, this table is re-run with it.
 
 | Detector | Count | Why it stands |
 | --- | --- | --- |
-| timestamp | 13 | Job deadlines, the review period and the 2-day timelocks compare against `block.timestamp` by design. The windows are hours to days, so a few seconds of validator drift does not change an outcome. Two of the 13 (`capRaiseExecutableAt != 0`, `== 0`) only test whether a raise is queued. |
-| incorrect-equality | 2 | `balance == 0` on the registry's `balanceOf` decides holder or not. The value is the registry's count of Agent IDs, not a token balance anyone can push to a chosen number, so a strict check is correct. |
+| timestamp | 12 | Job deadlines (funding, claiming, asking, releasing, delivering, refunding and withdrawing a posted job), the review period, the 2-day admin timelock and the `releasable` view compare against `block.timestamp` by design. The windows are hours to days, so a few seconds of validator drift does not change an outcome. |
+| incorrect-equality | 2 | `balance == 0` on the registry's `balanceOf`, in `_requireAgentId` and `agentIdOf`, decides holder or not. The value is the registry's count of Agent IDs, not a token balance anyone can push to a chosen number, so a strict check is correct. |
 | uninitialized-local | 2 | `balance` and `handle` in `_requireAgentId` are assigned in the `try` branch; the `catch` branch reverts. They are never read uninitialized. |
-| unused-return | 2 | Tuple reads that skip fields they do not need: the operator address from `jobEconomics`, and principal and fee from `openAdvanceOf` in the refund path, which needs only `open`. |
-| naming-convention | 2 | Leading underscores on the `setCaps` parameters. Style only. |
-| cyclomatic-complexity | 1 | `FloatPool._quote` is the ordered list of underwriting checks. Its order is part of the spec, and `test/UnderwritingFuzz.t.sol` checks it against a reference model. |
-| low-level-calls | 1 | `wireJobVault` reads `asset()` and `registry()` with `staticcall`, checks success and return length, and reverts `ConfigurationMismatch` on any mismatch. It runs once, from the Safe. A `staticcall` cannot change state. |
-| missing-inheritance | 1 | `JobVault` matches `IJobVaultView`, the subset of views FloatPool reads, without inheriting it. The full-path and invariant tests run the two contracts together. |
+| cyclomatic-complexity | 1 | `requestAdvance` is the ordered list of checks from the design: pause, the caller's Agent ID, the job, the caller, both identities, the status, the deadline, one release per job, the ask limit, the minimum and the cap. The order is part of the spec. |
 
-forge's built-in lint also prints 24 warnings on `src/` during `forge build` (counts in
-PROVEN.md). In brief:
+The two strict comparisons the contract relies on most were not flagged: the exact allowance
+in `fund` and `postJob` (`allowance != price` reverts), which is strict on purpose so that an
+oversized or unlimited allowance cannot fund a job, and the ask number in `declineAdvance` and
+`releaseAdvance`, which is strict so the customer answers only the ask it saw.
 
-- `unsafe-typecast` (9): `uint64(block.timestamp ...)`, which cannot overflow for billions of
-  years.
-- `missing-events-access-control` (5): the admin hand-over emits `AdminTransferred` and the
-  depositor change emits `DepositorAllowed`; the lint does not match the event to the assignment.
-- `block-timestamp` (3): see the timestamp row above.
-- `reentrancy-events` (2): settlement emits its events after paying the pool. The pool is fixed
-  at wiring and settlement runs under `nonReentrant`.
-- `non-reentrant-not-first` (2): `onlyJobVault` runs before `nonReentrant` on the pool's repay
-  and write-off. Both are only callable by the vault.
-- `unused-return` (2) and `uninitialized-local` (1): the same cases as Slither's.
+forge's built-in lint also prints 10 warnings on `src/` during `forge build` (forge 1.8.3, the
+same source):
+
+- `unsafe-typecast` (6): `uint64(block.timestamp ...)`, which cannot overflow for billions of
+  years. The `uint16` rate and the `uint128` amounts go through OpenZeppelin `SafeCast`, which
+  reverts instead of truncating, and are bounded anyway: a rate is at most 8500 and an amount
+  at most 20 USDT.
+- `missing-events-access-control` (2): `acceptAdmin` emits `AdminTransferred` before it sets
+  `admin` and clears `pendingAdmin`; the lint does not match the event to the assignment.
+- `block-timestamp` (1): the admin timelock in `acceptAdmin`; see the timestamp row above. The
+  other comparisons carry a `forge-lint` comment that marks them as intended.
+- `uninitialized-local` (1): the same case as Slither's.
 
 ## Reporting a problem
 
