@@ -14,25 +14,3 @@ interface IAgentIdRegistry {
 interface IERC20Decimals {
     function decimals() external view returns (uint8);
 }
-
-interface IFloatPool {
-    function asset() external view returns (address);
-    function registry() external view returns (address);
-    function repayAdvance(bytes32 jobId, uint256 amount, bool explicitCustomerAcceptance) external;
-    function writeOff(bytes32 jobId) external;
-    function openAdvanceOf(bytes32 jobId) external view returns (uint256 principal, uint256 fee, bool open);
-}
-
-interface IJobVaultView {
-    enum JobStatus { Created, Funded, InProgress, Delivered, Accepted, Refunded, Cancelled, Posted }
-    function jobStatus(bytes32 jobId) external view returns (JobStatus);
-    function jobEconomics(bytes32 jobId)
-        external
-        view
-        returns (address operator, uint256 customerPayment, uint256 maxOperatingBudget);
-    function jobParties(bytes32 jobId)
-        external
-        view
-        returns (address customer, address operator, uint256 customerId, uint256 operatorId);
-    function jobDeadline(bytes32 jobId) external view returns (uint64);
-}

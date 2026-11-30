@@ -4,11 +4,13 @@ pragma solidity ^0.8.20;
 import {IFloatlineCredit} from "../src/interfaces/IFloatlineCredit.sol";
 
 /// @title CreditGatedList — EXAMPLE ONLY, not part of Floatline and not deployed
-/// @notice Shows how another contract can read Floatline credit. An account may join this
-///         list only if it holds an Agent ID, has at least `minRepayments` credited
-///         repayments, and has never had an advance written off.
-/// @dev The check is made once, at join time. Credit can change later, so a real consumer
-///      that cares about the present state should call `eligible` again when it matters.
+/// @notice Shows how another contract can read Floatline credit from the deployed JobVault,
+///         through IFloatlineCredit. An account may join this list only if it holds an Agent
+///         ID, has at least `minRepayments` credited settlements, and has no write-off of
+///         1 USDT or more against it as an operator.
+/// @dev `floatline` is the JobVault address. The check is made once, at join time. Credit can
+///      change later, so a real consumer that cares about the present state should call
+///      `eligible` again when it matters.
 contract CreditGatedList {
     IFloatlineCredit public immutable floatline;
     uint32 public immutable minRepayments;

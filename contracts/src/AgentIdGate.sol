@@ -3,12 +3,13 @@ pragma solidity ^0.8.26;
 
 import {IAgentIdRegistry} from "./interfaces.sol";
 
-/// @title AgentIdGate — the identity check shared by JobVault and FloatPool
+/// @title AgentIdGate — the identity check JobVault inherits
 /// @notice An Agent ID is the key for everything Floatline records about a party. The ID is
 ///         keccak256 of the raw handle, which is also the registry's ERC-721 token ID.
 /// @dev The live registry is read only where NEW risk is taken on (JobVault.createJob,
-///      JobVault.fund, FloatPool.requestAdvance, and the admin's customer grant). Settlement,
-///      refunds, disputes and withdrawals never read it, so a registry outage cannot trap funds.
+///      JobVault.fund, JobVault.postJob, JobVault.claimJob, JobVault.requestAdvance and
+///      JobVault.releaseAdvance). Settlement, refunds, disputes and declines never read it, so
+///      a registry outage cannot trap funds.
 abstract contract AgentIdGate {
     IAgentIdRegistry public immutable registry;
 

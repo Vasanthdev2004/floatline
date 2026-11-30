@@ -3,32 +3,28 @@ pragma solidity ^0.8.26;
 
 import {Test} from "forge-std/Test.sol";
 import {JobVault} from "../src/JobVault.sol";
-import {FloatPool} from "../src/FloatPool.sol";
 import {MockUSDT} from "./mocks/MockUSDT.sol";
 import {MockRegistry} from "./mocks/MockRegistry.sol";
-import {FloatPoolHarness} from "./mocks/FloatPoolHarness.sol";
+import {JobVaultHarness} from "./mocks/JobVaultHarness.sol";
 
-/// @dev Shared fixture: a configured, seeded, unpaused deployment matching the launch runbook
-///      (caps 100 / 2, job cap 5, pool seed 100), with Agent ID holders on both sides.
+/// @dev Shared fixture: a capped, unpaused JobVault matching the launch runbook (job cap 5),
+///      with Agent ID holders on both sides. The vault is the test harness, so a suite can
+///      seed an Agent ID's credit history with setHistory.
 abstract contract Base is Test {
     MockUSDT usdt;
     MockRegistry registry;
-    JobVault vault;
-    FloatPoolHarness pool;
+    JobVaultHarness vault;
 
     address constant SAFE = address(0x5AFE);
     address constant OP = address(0x0901);       // "alice"
     address constant OP2 = address(0x0902);      // "bob"
-    address constant CUST = address(0xC001);     // "carol", eligible
-    address constant CUST2 = address(0xC002);    // "dave", eligible
-    address constant CUST3 = address(0xC003);    // "erin", eligible
-    address constant CUST_X = address(0xC0FF);   // "frank", holder but NOT eligible
+    address constant CUST = address(0xC001);     // "carol"
+    address constant CUST2 = address(0xC002);    // "dave"
+    address constant CUST3 = address(0xC003);    // "erin"
+    address constant CUST_X = address(0xC0FF);   // "frank"
     address constant NOBODY = address(0xBAD);    // no Agent ID
 
-    uint256 constant MAX_EXPOSURE = 100e18;
-    uint256 constant MAX_ADVANCE = 2e18;
     uint256 constant MAX_JOB = 5e18;
-    uint256 constant SEED = 100e18;
     bytes32 constant TERMS = keccak256("terms");
 
     uint256 salt;
@@ -43,39 +39,17 @@ abstract contract Base is Test {
         registry.setHandle(CUST3, "erin");
         registry.setHandle(CUST_X, "frank");
 
-        vault = new JobVault(address(usdt), address(registry), SAFE);
-        pool = new FloatPoolHarness(address(usdt), address(registry), SAFE);
+        vault = new JobVaultHarness(address(usdt), address(registry), SAFE);
 
+        // The two Safe transactions of the launch runbook.
         vm.startPrank(SAFE);
-        vault.wireFloatPool(address(pool));
-        pool.wireJobVault(address(vault));
-        pool.setCaps(MAX_EXPOSURE, _maxAdvance());
         vault.setMaxJobPayment(_maxJob());
-        pool.grantAdvanceEligibleCustomer(CUST);
-        pool.grantAdvanceEligibleCustomer(CUST2);
-        pool.grantAdvanceEligibleCustomer(CUST3);
-        vm.stopPrank();
-
-        // The pool's pause blocks deposits, so it is unpaused before seeding. Nothing can be
-        // borrowed in between: the vault is still paused, so no job can be funded.
-        vm.prank(SAFE);
-        pool.setPaused(false);
-        _seed(SEED);
-        vm.prank(SAFE);
         vault.setPaused(false);
-    }
-
-    /// Launch caps by default; a suite can widen them to the bytecode ceilings.
-    function _maxAdvance() internal pure virtual returns (uint256) { return MAX_ADVANCE; }
-    function _maxJob() internal pure virtual returns (uint256) { return MAX_JOB; }
-
-    function _seed(uint256 amount) internal {
-        usdt.mint(SAFE, amount);
-        vm.startPrank(SAFE);
-        usdt.approve(address(pool), amount);
-        pool.deposit(amount, SAFE);
         vm.stopPrank();
     }
+
+    /// Launch job cap by default; a suite can widen it to the bytecode ceiling.
+    function _maxJob() internal pure virtual returns (uint256) { return MAX_JOB; }
 
     function _id(string memory handle) internal pure returns (uint256) {
         return uint256(keccak256(bytes(handle)));
@@ -105,10 +79,16 @@ abstract contract Base is Test {
         _fund(id);
     }
 
+    /// The operator asks for the whole current cap and the customer releases all of it.
+    /// Returns the amount released.
     function _draw(bytes32 id) internal returns (uint256 p) {
-        (, address op,) = _partiesPay(id);
+        (address cust, address op,) = _partiesPay(id);
+        JobVault.AdvanceQuote memory q = vault.releasable(id);
+        p = q.cap;
         vm.prank(op);
-        p = pool.requestAdvance(id);
+        uint8 askNo = vault.requestAdvance(id, p, bytes32(0));
+        vm.prank(cust);
+        vault.releaseAdvance(id, askNo, p, bytes32(0));
     }
 
     function _deliver(bytes32 id) internal {
@@ -125,7 +105,7 @@ abstract contract Base is Test {
         vault.acceptDelivery(id);
     }
 
-    /// Full happy path with an advance; returns the principal drawn.
+    /// Full happy path with an early release; returns the amount released.
     function _cycle(address op, address cust, uint256 pay) internal returns (uint256 p) {
         bytes32 id = _funded(op, cust, pay);
         p = _draw(id);
@@ -133,7 +113,7 @@ abstract contract Base is Test {
         _accept(id);
     }
 
-    /// Job with an advance that the operator refunds, writing the advance off.
+    /// Job with an early release that the operator refunds, writing the release off.
     function _loss(address op, address cust, uint256 pay) internal returns (uint256 p) {
         bytes32 id = _funded(op, cust, pay);
         p = _draw(id);
