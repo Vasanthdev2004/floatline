@@ -1354,3 +1354,26 @@ anyone sitting on the queue; it points to A15.
 - A18: `createJob` by a non-holder naming another operator reverts `NotAuthorized`, also with the
   registry down; while paused, `createJob` and `claimJob` revert `EnforcedPause` before any
   other check.
+- Invariant handler (`Invariants.t.sol`), after the freeze review. The campaign itself, not only
+  unit tests, now reaches: releases of exactly 1 USDT and of 1 USDT minus one unit (a budget at
+  the line makes a whole-cap release land on it), then each settlement and refund on both
+  sides of the credit and penalty line; a cap squeezed below an open ask by a release on
+  another job of the same operator (`releaseBlocker` 9, and both releases of the open ask
+  refused); the Safe lowering `maxJobPayment` under a job waiting to be funded or claimed
+  (`JobTooLarge`), handing the admin role to a second Safe or a holder after the delay (an early
+  or wrong accept refused, the old admin refused, a cancelled handoff left with nothing
+  pending), and pausing against every function (`createJob`, `postJob`, `fund`, `claimJob`,
+  asks and releases revert `EnforcedPause` before any other check; work, expenses, delivery,
+  declines, withdrawals and exits go on); a lapsed handle re-rented by another wallet (`creditOf` of the
+  new wallet reports the ID's record, and the old wallet's jobs still end) and a balance that
+  disagrees with the handle; an ask, release and delivery at `deadline - 1` and at the
+  deadline, with the timeout refund writing off what was released at `deadline - 1`; erin one
+  credit below the 10 USDT clamp and gina one penalty above the 30% floor, plus a second
+  campaign at a 20 USDT job cap; posted jobs ending in finalize, a settle ruling and a timeout
+  refund; `recordExpense` over the budget, with amount 0, the zero hash, a reused receipt or a
+  wrong caller, with `onchainExpenses <= maxOperatingBudget` as an invariant; `withdrawAsk`
+  (stale numbers and wrong callers refused, then a release and a decline of the withdrawn ask
+  refused, also while stopped); the idle-claim refund at the claim, one second before the
+  grace ends, at its end, while stopped, and after a release or `startWork`; and a ruling by
+  an admin that is the job's customer or operator (`NotAuthorized`). The registry mock can also
+  answer with undecodable data: exits still go through, and every new-risk call fails.
