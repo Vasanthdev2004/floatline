@@ -9,3 +9,6 @@ backend/data/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+# Vercel CLI link
+.vercel
