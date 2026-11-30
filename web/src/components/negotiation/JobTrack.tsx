@@ -174,7 +174,7 @@ export function JobTrack({ job, now, reviewOver }: { job: JobDetail; now: number
             {s.label}
             <span className="sr-only">{SR[s.state]}</span>
           </p>
-          {s.note ? <p className="t-mono truncate text-[11.5px] leading-5 text-faint">{s.note}</p> : null}
+          {s.note ? <p className="t-mono break-words text-[11.5px] leading-5 text-faint">{s.note}</p> : null}
         </li>
       ))}
     </ol>

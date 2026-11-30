@@ -496,7 +496,7 @@ function TermsNow({ c, rules, who }: { c: Held; rules: PerId | null; who: string
                       </div>
                     </div>
                     <figcaption className="mt-3 border-t border-line pt-3">
-                      <span className="t-micro block truncate text-faint" title={s.label}>
+                      <span className="t-micro block break-words text-faint">
                         {s.label}
                       </span>
                       <Money a={amountFromWei(s.cap)} size="md" tone={s.key === "now" ? "accent" : s.key === "start" ? "muted" : "ink"} className="mt-1.5 block" />

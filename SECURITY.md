@@ -140,36 +140,45 @@ bugs.
 
 ## Static analysis
 
-Slither 0.11.6 was run on `src/` for the single-contract JobVault with
+Slither 0.11.6 was run on `src/` for the single-contract JobVault, at the code that includes the
+idle-claim refund, `withdrawAsk` and the Safe's recusal from its own disputes, with
 `slither . --filter-paths "lib/|test/|script/|examples/" --fail-none`. It analyzed 12 contracts
-with 102 detectors and reported 17 results, none of them High impact. The contract was not
-changed in response: each result is explained below. [PROVEN.md](PROVEN.md#static-analysis)
-records the run. If the contract changes before deployment, this table is re-run with it.
+with 102 detectors and reported 17 results: 4 Medium impact (all four false positives, below),
+12 Low, 1 Informational and none High. The contract was not changed in response: each result is
+explained below. [PROVEN.md](PROVEN.md#static-analysis) records the run. If the contract changes
+before deployment, this table is re-run with it.
 
-| Detector | Count | Why it stands |
-| --- | --- | --- |
-| timestamp | 12 | Job deadlines (funding, claiming, asking, releasing, delivering, refunding and withdrawing a posted job), the review period, the 2-day admin timelock and the `releasable` view compare against `block.timestamp` by design. The windows are hours to days, so a few seconds of validator drift does not change an outcome. |
-| incorrect-equality | 2 | `balance == 0` on the registry's `balanceOf`, in `_requireAgentId` and `agentIdOf`, decides holder or not. The value is the registry's count of Agent IDs, not a token balance anyone can push to a chosen number, so a strict check is correct. |
-| uninitialized-local | 2 | `balance` and `handle` in `_requireAgentId` are assigned in the `try` branch; the `catch` branch reverts. They are never read uninitialized. |
-| cyclomatic-complexity | 1 | `requestAdvance` is the ordered list of checks from the design: pause, the caller's Agent ID, the job, the caller, both identities, the status, the deadline, one release per job, the ask limit, the minimum and the cap. The order is part of the spec. |
+| Detector | Impact / confidence | Count | Why it stands |
+| --- | --- | --- | --- |
+| timestamp | Low / Medium | 12 | One result per function that compares against `block.timestamp`, by design: the 2-day admin timelock in `acceptAdmin`; the job deadline in `fund`, `claimJob`, `requestAdvance`, `releaseAdvance`, `releasable` and `submitDelivery`; the wait for the deadline in `cancelPosted`; the 1-hour to 7-day deadline window in `_checkTerms`; the 3-day review period in `finalizeDelivery` and `dispute`; and in `refund` both the deadline and the 1-hour idle-claim grace (`block.timestamp >= claimedAt + CLAIM_START_GRACE`), which is the only comparison new in this run. Every window is an hour or more, so a few seconds of validator drift cannot move money the wrong way, and the tests cover both sides of each boundary (for example a claim plus 1 hour minus 1 second reverts and a claim plus 1 hour succeeds; a deadline minus 1 second and the deadline itself). |
+| incorrect-equality | Medium / High | 2 | `balance == 0` on the registry's `balanceOf`, in `_requireAgentId` and `agentIdOf`, decides holder or not. The value is the registry's count of Agent IDs, not JobVault's own token balance and not a number anyone can push to a chosen value, so a strict check is correct. False positive. |
+| uninitialized-local | Medium / Medium | 2 | `balance` and `handle` in `_requireAgentId` are assigned in the `try` branch, and every `catch` branch reverts with `RegistryUnavailable`. They are never read uninitialized. False positive. |
+| cyclomatic-complexity | Informational / High | 1 | `requestAdvance` scores 12. It is the ordered list of checks from the design: pause, the caller's Agent ID, the job, the caller, both identities, the status, the deadline, one release per job, the ask limit, the minimum and the cap. The order is part of the spec. |
 
-The two strict comparisons the contract relies on most were not flagged: the exact allowance
-in `fund` and `postJob` (`allowance != price` reverts), which is strict on purpose so that an
-oversized or unlimited allowance cannot fund a job, and the ask number in `declineAdvance` and
-`releaseAdvance`, which is strict so the customer answers only the ask it saw.
+Slither numbers lines in its own way, about 15 lines off the file (it places `refund` at lines
+817 to 837; in `src/JobVault.sol` it starts at line 832).
 
-forge's built-in lint also prints 10 warnings on `src/` during `forge build` (forge 1.8.3, the
-same source):
+The strict comparisons the contract relies on most were not flagged: the exact allowance in
+`fund` and `postJob` (`allowance != price` reverts), which is strict on purpose so that an
+oversized or unlimited allowance cannot fund a job, and the ask number in `declineAdvance`,
+`releaseAdvance` and `withdrawAsk` (`StaleAsk` otherwise), which is strict so each side answers
+or withdraws only the ask it saw.
 
-- `unsafe-typecast` (6): `uint64(block.timestamp ...)`, which cannot overflow for billions of
-  years. The `uint16` rate and the `uint128` amounts go through OpenZeppelin `SafeCast`, which
-  reverts instead of truncating, and are bounded anyway: a rate is at most 8500 and an amount
-  at most 20 USDT.
-- `missing-events-access-control` (2): `acceptAdmin` emits `AdminTransferred` before it sets
-  `admin` and clears `pendingAdmin`; the lint does not match the event to the assignment.
+forge's built-in lint prints 24 warnings during `forge build --force` (forge 1.8.3, the same
+source). 13 are `environment-read-across-mutation` in test files. The 11 on `src/` are:
+
+- `unsafe-typecast` (7): each is `uint64(block.timestamp)` or `uint64(block.timestamp + ...)`:
+  the admin timelock, `claimedAt` in `claimJob` (new with the idle-claim refund),
+  `deliveredAt`, and `terminalAt` in four places. A `uint64` of seconds cannot truncate until
+  2^64 seconds after 1970, hundreds of billions of years away. The `uint16` rate and the `uint128` amounts go through
+  OpenZeppelin `SafeCast`, which reverts instead of truncating, and are bounded anyway: a rate
+  is at most 8500 and an amount at most 20 USDT.
+- `missing-events-access-control` (2): `acceptAdmin` emits `AdminTransferred` on the line just
+  before it sets `admin` and clears `pendingAdmin`; the lint does not match the event to the
+  assignment. False positive.
 - `block-timestamp` (1): the admin timelock in `acceptAdmin`; see the timestamp row above. The
   other comparisons carry a `forge-lint` comment that marks them as intended.
-- `uninitialized-local` (1): the same case as Slither's.
+- `uninitialized-local` (1): `AgentIdGate.sol` line 35, the same case as Slither's.
 
 ## Reporting a problem
 
