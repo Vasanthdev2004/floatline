@@ -75,6 +75,8 @@ export function Footer() {
           </div>
           <div className="grid grid-cols-2 gap-x-6 gap-y-10 sm:grid-cols-3 md:col-span-7">
             <Column title="Product">
+              <li><a className={linkCls} href="/work/">Open work</a></li>
+              <li><a className={linkCls} href="/reports/">Field reports</a></li>
               <li><a className={linkCls} href="/jobs/">Jobs</a></li>
               <li><a className={linkCls} href="/credit/">Credit</a></li>
               <li><a className={linkCls} href="/pool/">Pool</a></li>

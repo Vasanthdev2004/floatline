@@ -32,6 +32,7 @@ import {
   short,
   sumAmounts,
   useApi,
+  useDocument,
   useNow,
   when,
   whenParts,
@@ -43,6 +44,7 @@ import {
   type TimelineEvent,
 } from "@/lib/api";
 import { cn, jobPriceMorph } from "@/lib/utils";
+import { HashCheck } from "./DocText";
 
 // One job, read from the API, set out as a receipt: the price and state, one sentence that says how
 // it ended (or what it waits for), a track of the steps it went through, the settlement receipt (the
@@ -1403,6 +1405,41 @@ function Loading({ id }: { id: string | null }) {
   );
 }
 
+/* ------------------------------------------------------------------ the brief */
+
+// What the job asks for, from its published terms file, hashed here against the terms hash on
+// chain. A delivered job with a published file links to its report.
+function BriefPanel({ job }: { job: JobDetail }) {
+  const b = job.documents?.brief;
+  const doc = useDocument(job.documents?.terms ? job.termsHash : null);
+  if (!b) return null;
+  return (
+    <Panel as="section" className="p-5 sm:p-6">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h2 className="t-micro text-faint">The brief</h2>
+        {job.documents?.delivery ? (
+          <a href={`/report/?id=${job.jobId}`} className="t-small text-ink underline decoration-line-strong underline-offset-4 hover:decoration-ink">
+            Read the delivered report
+          </a>
+        ) : null}
+      </div>
+      <p className="mt-3 font-display text-[24px] leading-[1.2] tracking-[-0.012em] text-ink">{b.title}</p>
+      {b.deliverable ? <p className="t-body mt-2 text-muted">{b.deliverable}</p> : null}
+      {b.acceptanceCriteria.length ? (
+        <ul className="mt-4 space-y-1.5">
+          {b.acceptanceCriteria.map((c, i) => (
+            <li key={i} className="t-small flex gap-2 text-muted">
+              <Check aria-hidden className="mt-1 size-3.5 shrink-0 text-faint" />
+              <span>{c}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <HashCheck doc={doc} what="brief" className="mt-5 border-t border-line pt-4" />
+    </Panel>
+  );
+}
+
 /* ------------------------------------------------------------------ the page */
 
 export function JobView() {
@@ -1523,6 +1560,7 @@ export function JobView() {
       <div className="mt-12 grid gap-12 lg:grid-cols-12 lg:grid-rows-[auto_1fr] lg:gap-x-6">
         <div className="space-y-6 lg:col-span-8">
           {notice}
+          <BriefPanel job={job} />
           {job.status === "Cancelled" ? null : <Receipt c={c} />}
         </div>
         <div className="order-last lg:sticky lg:top-24 lg:order-none lg:col-span-4 lg:col-start-9 lg:row-span-2 lg:row-start-1 lg:self-start">

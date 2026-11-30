@@ -18,9 +18,11 @@ import { cn } from "@/lib/utils";
 //   - the mark's dot rides the capsule's bottom edge as the page scrolls: the float on the line.
 // Nothing here loops.
 
-export type NavKey = "jobs" | "credit" | "pool" | "join";
+export type NavKey = "work" | "reports" | "jobs" | "credit" | "pool" | "join";
 
 const LINKS: { key: NavKey; href: string; label: string }[] = [
+  { key: "work", href: "/work/", label: "Open work" },
+  { key: "reports", href: "/reports/", label: "Reports" },
   { key: "jobs", href: "/jobs/", label: "Jobs" },
   { key: "credit", href: "/credit/", label: "Credit" },
   { key: "pool", href: "/pool/", label: "Pool" },

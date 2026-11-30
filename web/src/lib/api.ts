@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { keccak_256 } from "@noble/hashes/sha3";
 
 // Everything the site shows comes from the Floatline backend's read-only API (backend/README.md).
 // No route takes a name: lookups are by 0x address or job ID only.
@@ -53,7 +54,21 @@ export type Job = {
   // only while the status is Posted: can it still be claimed, and can its operator draw an advance
   claimable?: boolean;
   advanceEligibleCustomer?: boolean | null;
+  // the brief's title, when its terms file is published
+  title?: string | null;
+  // a posted job carries its whole brief, for the board
+  brief?: Brief | null;
 };
+
+/** A published file: the bytes behind a hash on chain (GET /api/documents/:hash). */
+export type Doc = { hash: string; size: number; publishedAt: string; url: string };
+/** What a terms file asks for, as the customer wrote it. */
+export type Brief = { title: string | null; deliverable: string | null; acceptanceCriteria: string[]; priceUSDT: string | null; budgetUSDT: string | null };
+export type Documents = { terms: Doc | null; delivery: Doc | null; brief: Brief | null };
+
+/** GET /api/reports: delivered work whose file is published, newest first. */
+export type ReportRow = Job & { brief: Brief | null; excerpt: string | null; creditChange: { beforeBps: number; afterBps: number } | null };
+export type Reports = Meta & { total: number; reports: ReportRow[] };
 
 export type TimelineEvent = {
   event: string;
@@ -81,6 +96,7 @@ export type JobDetail = Job & Meta & {
   timeline: TimelineEvent[];
   receipt: Receipt | null;
   creditChange?: { beforeBps: number; afterBps: number } | null;
+  documents?: Documents;
 };
 
 export type FeaturedSettlement = Meta & { job: JobDetail | null };
@@ -279,6 +295,35 @@ export function ago(iso: string | null | undefined, now: number): string {
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   if (s < 7 * 86400) return `${Math.floor(s / 86400)}d ago`;
   return new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+}
+
+const hex = (b: Uint8Array) => `0x${Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")}`;
+
+/**
+ * A published file, fetched and hashed here in the browser. `matches` says whether its keccak256 is
+ * the hash the chain carries, so a reader never has to trust the server for what it shows.
+ */
+export type CheckedDoc = { state: "loading" } | { state: "missing" } | { state: "error" } | { state: "ok"; text: string; size: number; matches: boolean; got: string };
+export function useDocument(hash: string | null | undefined): CheckedDoc | null {
+  const [got, setGot] = useState<{ hash: string; value: CheckedDoc } | null>(null);
+  useEffect(() => {
+    if (!hash || !API_URL) return;
+    const ctl = new AbortController();
+    fetch(`${API_URL}/api/documents/${hash}`, { signal: ctl.signal })
+      .then(async (res) => {
+        if (res.status === 404) return setGot({ hash, value: { state: "missing" } });
+        if (!res.ok) return setGot({ hash, value: { state: "error" } });
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const sum = hex(keccak_256(bytes));
+        setGot({ hash, value: { state: "ok", text: new TextDecoder().decode(bytes), size: bytes.length, matches: sum === hash.toLowerCase(), got: sum } });
+      })
+      .catch((e) => {
+        if ((e as Error).name !== "AbortError") setGot({ hash, value: { state: "error" } });
+      });
+    return () => ctl.abort();
+  }, [hash]);
+  if (!hash) return null;
+  return got && got.hash === hash ? got.value : { state: "loading" };
 }
 
 /** 0x3fa2…91c0: an address or hash shortened to its first 6 and last 4 characters. */
