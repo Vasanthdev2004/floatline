@@ -305,7 +305,8 @@ struct AdvanceQuote {
 }
 ```
 
-`blocker` codes, checked in this order (the earliest that applies is returned):
+`blocker` codes, checked in this order (the earliest that applies is returned). Superseded by A5:
+the built view returns `askBlocker` and `releaseBlocker` plus `minRelease` and `maxRelease`.
 
 | Code | Meaning |
 |---|---|
@@ -514,8 +515,8 @@ registry token ID. Amounts are 18-decimal USDT.
 **Rate, limit, headroom:**
 
 ```
-rate(id)     = clamp(5000 + 500·acceptedJobs[id] − 1500·writtenOffJobs[id], 3000, 8500) bps
-               (the subtraction saturates at 0 before the clamp)
+rate(id)     = max(3000, min(8500, 5000 + 500·acceptedJobs[id]) − 1500·penaltyJobs[id]) bps
+               (saturating; A4. penaltyJobs counts write-offs of R >= 1 USDT, A3)
 limit(id)    = min(1.8e18 + 0.5e18·acceptedJobs[id], 10e18)          // never falls
 headroom(id) = max(0, limit(id) − idOutstanding[id] − writtenOffPrincipal[id])   // losses never refill
 ```
@@ -555,7 +556,7 @@ never falls, `idOutstanding + writtenOffPrincipal ≤ limit` holds at all times.
 **Write-off,** only in `_refund` with R > 0, on any refund path:
 
 - `writtenOffPrincipal[op] += R` always, which takes R off the headroom for good.
-- `writtenOffJobs[op] += 1` (−15 rate points) only when R ≥ 1.00 USDT.
+- `writtenOffJobs[op] += 1` always; `penaltyJobs[op] += 1` (−15 rate points) only when R ≥ 1.00 USDT (A3).
 - The customer side always records `customerSideWriteOffJobs[cust] += 1` and
   `customerSideWriteOffPrincipal[cust] += R`.
 
@@ -701,7 +702,7 @@ releases it. The thread labels that re-ask "accepted the suggestion".
 ### Limits on repeated moves
 
 - 3 asks per job, replacements included. Each answer closes the ask.
-- At most 7 negotiation transactions per job: 3 asks, 2 declines and 1 release, or 3 asks and 3
+- At most 6 successful negotiation transactions per job (A14): 3 asks and 3 answers. For example 3 asks, 2 declines and 1 release, or 3 asks and 3
   declines with no release.
 - Nothing rewards an extra move. Credit comes only from settlement, as limited in section 7.
 
@@ -792,8 +793,8 @@ Each is an invariant function or a handler ghost check in `Invariants.t.sol`:
 
 | Case | Bound |
 |---|---|
-| The operator walks away after a release. | It keeps R and the customer gets P − R. R ≤ min(85% × P, budget, headroom). For one Agent ID, outstanding + lost ≤ limit: 1.80 for a new ID and 10 at most, ever. A write-off of R ≥ 1 cuts 15 rate points, and every write-off takes R off the headroom for good. A new ID can draw at most 1.80 in total, below the roughly 1.9 USDT cost of an Agent ID. That price is an estimate, taken from the FloatPool comment. |
-| Credit farming with a ring of sock-puppet customers (the Safe's customer list is gone). | Each credit needs a distinct pair, R ≥ 1 actually escrowed and released, and the customer's explicit acceptance. Each customer ID grants at most 3 credits, so 0.50 of limit costs at least 1.9/3 ≈ 0.63 in IDs. Taking one operator from 1.80 to 10 needs 17 credits, which is at least 6 customer IDs plus the operator ID, about 13.3 USDT, for at most 10 of exposure from honest customers who must still choose to release. A ring of M operators costs about 12.7·M for at most 10·M. Customers can see on chain who granted each credit. Disclosed in SECURITY.md. |
+| The operator walks away after a release. | It keeps R and the customer gets P − R. R ≤ min(85% × P, budget, headroom). For one Agent ID, outstanding + lost ≤ limit: 1.80 for a new ID and 10 at most, ever. A write-off of R ≥ 1 cuts 15 rate points, and every write-off takes R off the headroom for good. A new ID can draw at most 1.80 in total. (No claim is made about what an Agent ID costs; A11.) |
+| Credit farming with a ring of sock-puppet customers (the Safe's customer list is gone). | Each credit needs a distinct pair, R ≥ 1 actually escrowed and released, and the customer's explicit acceptance. Each customer ID grants at most 3 credits, and one pair at most 1, so taking one operator from 1.80 to 10 needs 17 credits from 17 distinct customer IDs. Per-ID exposure never exceeds the limit (10 at most). An accepted job is evidence of an on-chain action between two IDs, not proof of independent work. Customers can see on chain who granted each credit. Disclosed in SECURITY.md (A11). |
 | The operator swaps the ask after the customer read it. | `StaleAsk` (askNo) plus `AboveAsk`: the customer never pays against an ask or a note it did not see, or more than it chose. |
 | Credit falls between ask and release (a write-off or a release elsewhere). | The cap is recomputed in `releaseAdvance`, which reverts `OverAdvanceCap(cap)`. The operator re-asks lower. |
 | Concurrent releases on two jobs of one ID. | Headroom is shared and re-checked at each release, so the second one reverts if it would exceed the limit. |
@@ -852,7 +853,7 @@ advance, and no team money is at stake.
 `api.mjs` changes:
 
 - `jobDetail` adds:
-  - `negotiation {status, asks, maxAsks, openAsk, released, inEscrow, releasableNow{cap, byRate, headroom, budget, rateBps, limitedBy, blocker}, thread[]}`. `thread[]` has one entry per move, with actor, role, askNo, amount, suggested, cap, rate, note status and text, tx and time, plus system lines for delivery, settlement and write-off.
+  - `negotiation {status, asks, maxAsks, openAsk, released, inEscrow, releasableNow{cap, byRate, headroom, budget, rateBps, minRelease, maxRelease, askBlocker, releaseBlocker, limitedBy}, thread[]}`. `thread[]` has one entry per move, with actor, role, askNo, amount, suggested, cap, rate, note status and text, tx and time, plus system lines for delivery, settlement and write-off.
   - `records {operator: creditOf + settled, credited-from-N-customers, write-offs; customer: customerSideWriteOff*, creditsGranted, jobs funded or posted, accepted, finalized, disputed, releases granted (derived from events)}`.
 - `credit` reads the vault and adds `asCustomer`.
 - `quote` becomes `cap = min(rate·price, headroom, budget)`.
@@ -868,7 +869,7 @@ advance, and no team money is at stake.
 
 - Delete `POOL_ABI` and every `floatPool` read.
 - `credit`, `status`, `tx` and `resume` read JobVault.
-- `quote --job J` reads `releasable` and prints `limitedBy` and the blocker in words.
+- `quote --job J` reads `releasable` and prints `limitedBy`, the release range and both blockers in words.
 - `note --job J --move ask|decline|release --ask-no N --amount X [--suggest S] --text "…" --out F`
   writes the canonical file and prints its hash and "notes are public".
 - `calldata requestAdvance --job J --amount X [--note-file F] --from ME`. Asks above the cap are
@@ -978,8 +979,8 @@ Then pass `tsc`, `eslint` and the build.
 > the operator's Agent ID record. If the operator does not deliver, the customer can get back
 > only what is still in escrow; the released amount is written off against the operator's Agent
 > ID and nobody reimburses the customer. The contract cannot take money back from a wallet. An
-> Agent ID is not collateral. Nothing guarantees the work or any repayment. There are no fees
-> and no returns for anyone.
+> Agent ID is not collateral. Nothing guarantees the work or any repayment. Floatline charges no
+> protocol fee; each user pays BSC network gas. There are no returns for anyone.
 
 ---
 
