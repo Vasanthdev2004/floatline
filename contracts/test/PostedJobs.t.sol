@@ -3,18 +3,29 @@ pragma solidity ^0.8.26;
 
 import {Base} from "./Base.t.sol";
 import {JobVault} from "../src/JobVault.sol";
-import {FloatPool} from "../src/FloatPool.sol";
 import {AgentIdGate} from "../src/AgentIdGate.sol";
 
 /// Posted jobs: the customer escrows the price up front, any other Agent ID holder claims the
 /// job, and from then on it runs like a created job. Covers the identity gate, the terms check,
-/// the one-claim limit, the pool paid first on a posted job, and the cancel exit.
+/// the one-claim limit, an ask and a release on a posted job, the write-off when a job with a
+/// release is refunded, and the cancel exit.
 contract PostedJobsTest is Base {
     event JobPosted(bytes32 indexed jobId, address indexed customer, uint256 indexed customerId, uint256 customerPayment, uint256 maxOperatingBudget, bytes32 termsHash, uint64 deadline);
     event JobClaimed(bytes32 indexed jobId, address indexed operator, uint256 indexed operatorId);
     event JobIdentityBound(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId);
     event JobFunded(bytes32 indexed jobId, uint256 amount);
     event JobCancelled(bytes32 indexed jobId);
+
+    uint256 alice;
+    uint256 bob;
+    uint256 carol;
+
+    function setUp() public override {
+        super.setUp();
+        alice = _id("alice");
+        bob = _id("bob");
+        carol = _id("carol");
+    }
 
     function _post(address cust, uint256 pay, uint256 budget) internal returns (bytes32 id) {
         usdt.mint(cust, pay);
@@ -29,6 +40,10 @@ contract PostedJobsTest is Base {
         vault.claimJob(id, TERMS);
     }
 
+    function _books() internal view {
+        assertEq(usdt.balanceOf(address(vault)), vault.totalEscrowed(), "vault balance == totalEscrowed");
+    }
+
     // ── Posting ──
 
     function test_post_escrowsExactlyThePrice_andLeavesTheOperatorEmpty() public {
@@ -37,7 +52,11 @@ contract PostedJobsTest is Base {
         bytes32 expected = vault.derivePostedJobId(CUST, s);
         usdt.mint(CUST, 10e18);
         vm.startPrank(CUST);
+        // An allowance above the price cannot fund a post: it must equal the price exactly.
         usdt.approve(address(vault), 10e18);
+        vm.expectRevert(abi.encodeWithSelector(JobVault.AllowanceNotExact.selector, 10e18, 3e18));
+        vault.postJob(s, 3e18, 1e18, TERMS, deadline);
+        usdt.approve(address(vault), 3e18);
         vm.expectEmit(true, true, true, true, address(vault));
         emit JobPosted(expected, CUST, _id("carol"), 3e18, 1e18, TERMS, deadline);
         bytes32 id = vault.postJob(s, 3e18, 1e18, TERMS, deadline);
@@ -47,6 +66,7 @@ contract PostedJobsTest is Base {
         assertTrue(vault.posted(id));
         assertEq(usdt.balanceOf(address(vault)), 3e18);
         assertEq(usdt.balanceOf(CUST), 7e18);
+        assertEq(usdt.allowance(CUST, address(vault)), 0);
         assertEq(vault.totalEscrowed(), 3e18);
         JobVault.Job memory j = vault.getJob(id);
         assertEq(uint8(j.status), uint8(JobVault.JobStatus.Posted));
@@ -88,8 +108,9 @@ contract PostedJobsTest is Base {
     function test_post_sameSaltTwice_reverts() public {
         usdt.mint(CUST, 6e18);
         vm.startPrank(CUST);
-        usdt.approve(address(vault), 6e18);
+        usdt.approve(address(vault), 3e18);
         vault.postJob(bytes32(uint256(5)), 3e18, 3e18, TERMS, uint64(block.timestamp + 1 days));
+        usdt.approve(address(vault), 3e18);
         vm.expectRevert(JobVault.JobExists.selector);
         vault.postJob(bytes32(uint256(5)), 3e18, 3e18, TERMS, uint64(block.timestamp + 1 days));
         vm.stopPrank();
@@ -117,10 +138,21 @@ contract PostedJobsTest is Base {
         vm.prank(OP);
         vm.expectRevert(JobVault.NotAuthorized.selector);
         vault.startWork(id);
-        // Nothing to borrow against until someone claims it.
+        // Nobody can ask for, decline or release an early payment until someone claims it.
         vm.prank(OP);
-        vm.expectRevert(FloatPool.JobNotFunded.selector);
-        pool.requestAdvance(id);
+        vm.expectRevert(JobVault.NotAuthorized.selector);
+        vault.requestAdvance(id, 0.1e18, bytes32(0));
+        vm.prank(CUST);
+        vm.expectRevert(JobVault.InvalidStatus.selector);
+        vault.declineAdvance(id, 1, 0, bytes32(0));
+        vm.prank(CUST);
+        vm.expectRevert(JobVault.InvalidStatus.selector);
+        vault.releaseAdvance(id, 1, 0.1e18, bytes32(0));
+        JobVault.AdvanceQuote memory q = vault.releasable(id);
+        assertEq(q.askBlocker, 2);
+        assertEq(q.releaseBlocker, 2);
+        assertEq(q.cap, 0);
+        _books();
     }
 
     // ── Claiming ──
@@ -245,34 +277,118 @@ contract PostedJobsTest is Base {
 
     // ── A posted job runs like any other ──
 
-    /// The worked example on a posted job: 3 USDT, new operator, 1.50 advance. At acceptance the
-    /// pool gets 1.53 first and the operator 1.47, and the operator's credit moves.
-    function test_postedJob_fullPath_poolPaidFirst_creditMoves() public {
+    /// The worked example on a posted job: 3 USDT, new operator. The operator asks for 1.50 and
+    /// the customer releases it from the escrow. At acceptance the operator receives the other
+    /// 1.50, nobody else is paid, and the operator's credit moves.
+    function test_postedJob_fullPath_askThenRelease_creditMoves() public {
         bytes32 id = _post(CUST, 3e18, 3e18);
         _claim(OP, id);
-        assertEq(_draw(id), 1.5e18);
+        JobVault.AdvanceQuote memory q = vault.releasable(id);
+        assertEq(q.cap, 1.5e18);
+        assertEq(q.rateBps, 5000);
+        assertEq(q.askBlocker, 0);
+        assertEq(q.releaseBlocker, 8); // no ask open yet
 
-        uint256 poolBefore = usdt.balanceOf(address(pool));
+        vm.expectEmit(address(vault));
+        emit JobVault.AdvanceRequested(id, alice, 1, 1.5e18, 1.5e18, 5000, keccak256("ask"));
+        vm.prank(OP);
+        uint8 askNo = vault.requestAdvance(id, 1.5e18, keccak256("ask"));
+        assertEq(askNo, 1);
+        assertEq(usdt.balanceOf(OP), 0); // an ask moves no money
+
+        vm.expectEmit(address(vault));
+        emit JobVault.AdvanceReleased(id, alice, carol, 1, 1.5e18, 1.5e18, 5000, keccak256("release"));
+        vm.prank(CUST);
+        vault.releaseAdvance(id, askNo, 1.5e18, keccak256("release"));
+
+        assertEq(usdt.balanceOf(OP), 1.5e18);
+        assertEq(vault.totalEscrowed(), 1.5e18);
+        assertEq(vault.idOutstanding(alice), 1.5e18);
+        assertEq(vault.totalOutstanding(), 1.5e18);
+        assertEq(vault.activeClaims(alice), 1);
+        _books();
+
         _deliver(id);
         _accept(id);
 
-        assertEq(usdt.balanceOf(address(pool)) - poolBefore, 1.53e18);
-        assertEq(usdt.balanceOf(OP), 1.5e18 + 1.47e18);
+        assertEq(usdt.balanceOf(OP), 3e18);
+        assertEq(usdt.balanceOf(CUST), 0);
+        assertEq(usdt.balanceOf(SAFE), 0);
         assertEq(vault.totalEscrowed(), 0);
+        assertEq(vault.totalOutstanding(), 0);
+        assertEq(vault.idOutstanding(alice), 0);
         assertEq(usdt.balanceOf(address(vault)), 0);
-        assertEq(pool.advanceRate(_id("alice")), 5500);
-        assertEq(vault.settledJobs(_id("alice")), 1);
+        assertEq(vault.advanceRate(alice), 5500);
+        assertEq(vault.idLimit(alice), 2.3e18);
+        assertEq(vault.acceptedJobs(alice), 1);
+        assertEq(vault.repaidJobs(alice), 1);
+        assertEq(vault.creditsGranted(carol), 1);
+        assertEq(vault.settledJobs(alice), 1);
+        assertEq(vault.activeClaims(alice), 0);
     }
 
+    /// The operator refunds after a release: the customer gets back only what is still in
+    /// escrow (3.00 - 1.50), nobody reimburses the 1.50, and it is written off against the
+    /// operator's Agent ID as a penalty.
     function test_postedJob_refundedAfterAnAdvance_writesOffTheOperator() public {
         bytes32 id = _post(CUST, 3e18, 3e18);
         _claim(OP, id);
-        _draw(id);
+        uint256 r = _draw(id);
+        assertEq(r, 1.5e18);
+
+        vm.expectEmit(address(vault));
+        emit JobVault.AdvanceWrittenOff(id, alice, carol, r, true);
         vm.prank(OP);
         vault.refund(id);
-        assertEq(usdt.balanceOf(CUST), 3e18);
-        assertEq(pool.advanceRate(_id("alice")), 3500);
-        assertEq(pool.writtenOffPrincipal(_id("alice")), 1.5e18);
+
+        assertEq(usdt.balanceOf(CUST), 3e18 - r);
+        assertEq(usdt.balanceOf(OP), r);
+        assertEq(vault.advanceRate(alice), 3500);
+        assertEq(vault.writtenOffJobs(alice), 1);
+        assertEq(vault.penaltyJobs(alice), 1);
+        assertEq(vault.writtenOffPrincipal(alice), r);
+        assertEq(vault.idHeadroom(alice), 1.8e18 - r);
+        assertEq(vault.customerSideWriteOffJobs(carol), 1);
+        assertEq(vault.customerSideWriteOffPrincipal(carol), r);
+        assertEq(vault.totalWrittenOff(), r);
+        assertEq(vault.totalOutstanding(), 0);
+        assertEq(vault.idOutstanding(alice), 0);
+        assertEq(vault.activeClaims(alice), 0);
+        assertEq(uint8(vault.jobStatus(id)), uint8(JobVault.JobStatus.Refunded));
+        assertEq(vault.totalEscrowed(), 0);
+        _books();
+    }
+
+    /// A release one second before the deadline, then the customer's timeout refund at the
+    /// deadline: delivery is closed by then, so the refund goes through and writes off R.
+    function test_postedJob_releaseBeforeTheDeadline_thenTimeoutRefund_writesOffR() public {
+        bytes32 id = _post(CUST, 3e18, 3e18);
+        _claim(OP, id);
+        vm.prank(OP);
+        vault.startWork(id);
+        uint64 deadline = vault.jobDeadline(id);
+
+        vm.warp(deadline - 1);
+        vm.prank(OP);
+        uint8 askNo = vault.requestAdvance(id, 1e18, bytes32(0));
+        vm.prank(CUST);
+        vault.releaseAdvance(id, askNo, 1e18, bytes32(0));
+
+        vm.warp(deadline);
+        vm.prank(OP);
+        vm.expectRevert(JobVault.JobDeadlinePassed.selector);
+        vault.submitDelivery(id, keccak256("late"));
+        vm.prank(CUST);
+        vault.refund(id);
+
+        assertEq(usdt.balanceOf(CUST), 2e18);
+        assertEq(usdt.balanceOf(OP), 1e18);
+        assertEq(vault.writtenOffJobs(alice), 1);
+        assertEq(vault.penaltyJobs(alice), 1);
+        assertEq(vault.writtenOffPrincipal(alice), 1e18);
+        assertEq(vault.advanceRate(alice), 3500);
+        assertEq(vault.activeClaims(alice), 0);
+        _books();
     }
 
     function test_postedJob_customerRefundsAnUndeliveredJobAfterTheDeadline() public {
@@ -283,14 +399,6 @@ contract PostedJobsTest is Base {
         vault.refund(id);
         assertEq(usdt.balanceOf(CUST), 3e18);
         assertEq(vault.activeClaims(_id("alice")), 0);
-    }
-
-    function test_postedJob_ineligibleCustomer_noAdvance() public {
-        bytes32 id = _post(CUST_X, 3e18, 3e18);
-        _claim(OP, id);
-        vm.prank(OP);
-        vm.expectRevert(FloatPool.CustomerNotAdvanceEligible.selector);
-        pool.requestAdvance(id);
     }
 
     // ── Withdrawing an unclaimed job ──
@@ -338,14 +446,13 @@ contract PostedJobsTest is Base {
 
     function test_cancelPosted_worksPausedWithTheRegistryDown() public {
         bytes32 id = _post(CUST, 3e18, 3e18);
-        vm.startPrank(SAFE);
+        vm.prank(SAFE);
         vault.setPaused(true);
-        pool.setPaused(true);
-        vm.stopPrank();
         registry.setBroken(true);
         vm.prank(CUST);
         vault.cancelPosted(id);
         assertEq(usdt.balanceOf(CUST), 3e18);
+        _books();
     }
 
     function test_claimedPostedJob_exitsWorkPausedWithTheRegistryDown() public {
@@ -357,10 +464,8 @@ contract PostedJobsTest is Base {
         _claim(OP2, refunded);
         _draw(refunded);
 
-        vm.startPrank(SAFE);
+        vm.prank(SAFE);
         vault.setPaused(true);
-        pool.setPaused(true);
-        vm.stopPrank();
         registry.setBroken(true);
 
         _accept(accepted);
@@ -369,5 +474,10 @@ contract PostedJobsTest is Base {
         assertEq(vault.activeClaims(_id("alice")), 0);
         assertEq(vault.activeClaims(_id("bob")), 0);
         assertEq(vault.totalEscrowed(), 0);
+        assertEq(usdt.balanceOf(OP), 3e18);
+        assertEq(usdt.balanceOf(OP2), 1.5e18);
+        assertEq(usdt.balanceOf(CUST2), 1.5e18);
+        assertEq(vault.writtenOffPrincipal(bob), 1.5e18);
+        _books();
     }
 }

@@ -2,12 +2,12 @@
 pragma solidity ^0.8.26;
 
 import {Base} from "./Base.t.sol";
-import {FloatPool} from "../src/FloatPool.sol";
+import {JobVault} from "../src/JobVault.sol";
 import {AgentIdGate} from "../src/AgentIdGate.sol";
 import {IFloatlineCredit} from "../src/interfaces/IFloatlineCredit.sol";
 import {CreditGatedList} from "../examples/CreditGatedList.sol";
 
-/// The read-only integration interface and the example consumer, against the real FloatPool
+/// The read-only integration interface and the example consumer, against the real JobVault
 /// from the shared fixture.
 contract IntegrationTest is Base {
     event Joined(address indexed account, uint256 indexed agentId);
@@ -19,27 +19,46 @@ contract IntegrationTest is Base {
 
     function setUp() public override {
         super.setUp();
-        credit = IFloatlineCredit(address(pool));
+        credit = IFloatlineCredit(address(vault));
         list = new CreditGatedList(credit, 1);
         alice = _id("alice");
         carol = _id("carol");
     }
 
-    // ── The interface matches FloatPool ──
-
-    function test_selectors_matchFloatPool() public pure {
-        assertEq(IFloatlineCredit.agentIdOf.selector, AgentIdGate.agentIdOf.selector);
-        assertEq(IFloatlineCredit.creditOf.selector, FloatPool.creditOf.selector);
-        assertEq(IFloatlineCredit.advanceRate.selector, FloatPool.advanceRate.selector);
-        assertEq(IFloatlineCredit.idLimit.selector, FloatPool.idLimit.selector);
-        assertEq(IFloatlineCredit.idHeadroom.selector, FloatPool.idHeadroom.selector);
+    /// The operator asks for `ask`; the customer releases `amount` of it.
+    function _askAndRelease(bytes32 id, uint256 ask, uint256 amount) internal {
+        (address cust, address op,) = _partiesPay(id);
+        vm.prank(op);
+        uint8 askNo = vault.requestAdvance(id, ask, bytes32(0));
+        vm.prank(cust);
+        vault.releaseAdvance(id, askNo, amount, bytes32(0));
     }
 
-    /// Every interface function answers on a plain FloatPool (not the test harness) with a
+    /// A release of 0.60 that the operator then refunds: a write-off below 1 USDT.
+    function _smallLoss(address op, address cust) internal returns (uint256 lost) {
+        bytes32 id = _funded(op, cust, 3e18);
+        lost = 0.6e18;
+        _askAndRelease(id, 1.5e18, lost);
+        vm.prank(op);
+        vault.refund(id);
+    }
+
+    // ── The interface matches JobVault ──
+
+    function test_selectors_matchJobVault() public pure {
+        // agentIdOf is inherited from AgentIdGate, so its selector is read from there.
+        assertEq(IFloatlineCredit.agentIdOf.selector, AgentIdGate.agentIdOf.selector);
+        assertEq(IFloatlineCredit.creditOf.selector, JobVault.creditOf.selector);
+        assertEq(IFloatlineCredit.advanceRate.selector, JobVault.advanceRate.selector);
+        assertEq(IFloatlineCredit.idLimit.selector, JobVault.idLimit.selector);
+        assertEq(IFloatlineCredit.idHeadroom.selector, JobVault.idHeadroom.selector);
+    }
+
+    /// Every interface function answers on a plain JobVault (not the test harness) with a
     /// return of the declared size. This also covers the public mapping getters, whose
     /// selectors Solidity does not expose on the contract type.
-    function test_everyFunction_answersOnAPlainFloatPool() public {
-        FloatPool plain = new FloatPool(address(usdt), address(registry), SAFE);
+    function test_everyFunction_answersOnAPlainJobVault() public {
+        JobVault plain = new JobVault(address(usdt), address(registry), SAFE);
         bytes[12] memory calls = [
             abi.encodeCall(IFloatlineCredit.agentIdOf, (OP)),
             abi.encodeCall(IFloatlineCredit.creditOf, (OP)),
@@ -63,14 +82,14 @@ contract IntegrationTest is Base {
         assertEq(IFloatlineCredit(address(plain)).idLimit(alice), 1.8e18);
     }
 
-    /// The struct decodes field for field the same as FloatPool's own return value.
-    function test_creditOf_decodesLikeFloatPool() public {
+    /// The struct decodes field for field the same as JobVault's own return value.
+    function test_creditOf_decodesLikeJobVault() public {
         _cycle(OP, CUST, 3e18);
         bytes32 open = _funded(OP, CUST2, 3e18);
         _draw(open);
 
         IFloatlineCredit.Credit memory a = credit.creditOf(OP);
-        FloatPool.Credit memory b = pool.creditOf(OP);
+        JobVault.Credit memory b = vault.creditOf(OP);
         assertEq(keccak256(abi.encode(a)), keccak256(abi.encode(b)));
         assertEq(a.agentId, alice);
         assertEq(a.rateBps, 5500);
@@ -82,23 +101,49 @@ contract IntegrationTest is Base {
         assertEq(a.lostPrincipal, 0);
     }
 
-    function test_scalarViews_matchFloatPool_afterAWriteOff() public {
+    /// A write-off of at least 1 USDT (here 1.65): it counts as a write-off and as a penalty.
+    function test_scalarViews_matchJobVault_afterAWriteOff() public {
         _cycle(OP, CUST, 3e18);
         uint256 lost = _loss(OP, CUST2, 3e18);
+        assertEq(lost, 1.65e18);
 
         assertEq(credit.agentIdOf(OP), alice);
-        assertEq(credit.advanceRate(alice), pool.advanceRate(alice));
-        assertEq(credit.advanceRate(alice), 4000);  // 5000 + 500 - 1500
+        assertEq(credit.advanceRate(alice), vault.advanceRate(alice));
+        assertEq(credit.advanceRate(alice), 4000);  // min(8500, 5000 + 500) - 1500
         assertEq(credit.idLimit(alice), 2.3e18);
         assertEq(credit.idHeadroom(alice), 2.3e18 - lost);
         assertEq(credit.acceptedJobs(alice), 1);
         assertEq(credit.repaidJobs(alice), 1);
         assertEq(credit.writtenOffJobs(alice), 1);
+        assertEq(vault.penaltyJobs(alice), 1);
         assertEq(credit.writtenOffPrincipal(alice), lost);
         assertEq(credit.idOutstanding(alice), 0);
         assertEq(credit.customerSideWriteOffJobs(_id("dave")), 1);
         assertEq(credit.customerSideWriteOffPrincipal(_id("dave")), lost);
         assertEq(credit.customerSideWriteOffJobs(carol), 0);
+    }
+
+    /// A write-off below 1 USDT (0.60): it counts in writeOffs and lostPrincipal and takes the
+    /// amount off the headroom, but it is not a penalty, so the rate does not move.
+    function test_scalarViews_afterASmallWriteOff_countButNoPenalty() public {
+        _cycle(OP, CUST, 3e18);
+        uint256 lost = _smallLoss(OP, CUST2);
+
+        assertEq(credit.writtenOffJobs(alice), 1);
+        assertEq(vault.penaltyJobs(alice), 0);
+        assertEq(credit.writtenOffPrincipal(alice), lost);
+        assertEq(credit.advanceRate(alice), 5500);
+        assertEq(credit.idLimit(alice), 2.3e18);
+        assertEq(credit.idHeadroom(alice), 2.3e18 - lost);
+        assertEq(credit.idOutstanding(alice), 0);
+        assertEq(credit.customerSideWriteOffJobs(_id("dave")), 1);
+        assertEq(credit.customerSideWriteOffPrincipal(_id("dave")), lost);
+
+        IFloatlineCredit.Credit memory c = credit.creditOf(OP);
+        assertEq(c.creditedRepayments, 1);
+        assertEq(c.writeOffs, 1);
+        assertEq(c.lostPrincipal, lost);
+        assertEq(c.rateBps, 5500);
     }
 
     function test_nonHolder_readsAsAllZero() public view {
@@ -158,9 +203,9 @@ contract IntegrationTest is Base {
         list.join();
     }
 
-    /// A repayment below 1 USDT of principal is counted in repaidJobs but earns no credit.
+    /// A settlement of a release below 1 USDT is counted in repaidJobs but gets no credit.
     function test_example_refuses_uncreditedRepayment() public {
-        bytes32 id = _create(OP, CUST, 3e18, 0.9e18);  // the budget caps the advance at 0.9
+        bytes32 id = _create(OP, CUST, 3e18, 0.9e18);  // the budget caps the release at 0.9
         _fund(id);
         assertEq(_draw(id), 0.9e18);
         _deliver(id);
@@ -175,23 +220,39 @@ contract IntegrationTest is Base {
 
     function test_example_refuses_afterAWriteOff() public {
         _cycle(OP, CUST, 3e18);
-        _loss(OP, CUST2, 3e18);
+        uint256 lost = _loss(OP, CUST2, 3e18);
         assertEq(credit.creditOf(OP).creditedRepayments, 1);
 
         vm.prank(OP);
-        vm.expectRevert(abi.encodeWithSelector(CreditGatedList.HasWriteOff.selector, uint32(1)));
+        vm.expectRevert(abi.encodeWithSelector(CreditGatedList.HasWriteOff.selector, lost));
         list.join();
+    }
+
+    /// The example's policy is "never had a write-off", so it checks lostPrincipal == 0 and a
+    /// 0.60 write-off, which does not move the rate, still excludes the ID.
+    function test_example_refuses_afterASmallWriteOff() public {
+        _cycle(OP, CUST, 3e18);
+        assertEq(list.eligible(OP), alice);
+        uint256 lost = _smallLoss(OP, CUST2);
+        assertEq(credit.advanceRate(alice), 5500);
+
+        vm.expectRevert(abi.encodeWithSelector(CreditGatedList.HasWriteOff.selector, lost));
+        list.eligible(OP);
+        vm.prank(OP);
+        vm.expectRevert(abi.encodeWithSelector(CreditGatedList.HasWriteOff.selector, 0.6e18));
+        list.join();
+        assertFalse(list.joined(alice));
     }
 
     function test_example_writeOff_followsTheIdToANewWallet() public {
         _cycle(OP, CUST, 3e18);
-        _loss(OP, CUST2, 3e18);
+        uint256 lost = _loss(OP, CUST2, 3e18);
 
         address newWallet = address(0xA11CE2);
         registry.clear(OP);
         registry.setHandle(newWallet, "alice");
         vm.prank(newWallet);
-        vm.expectRevert(abi.encodeWithSelector(CreditGatedList.HasWriteOff.selector, uint32(1)));
+        vm.expectRevert(abi.encodeWithSelector(CreditGatedList.HasWriteOff.selector, lost));
         list.join();
     }
 
