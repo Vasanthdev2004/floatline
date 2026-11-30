@@ -41,12 +41,19 @@ export function briefOf(bytes) {
   };
 }
 
-/** The start of a delivered text file, as plain text without Markdown marks, for a list row. */
+/**
+ * The start of a delivered text file, as plain text without Markdown marks, for a list row. A
+ * report with an "Answer" section is quoted from there; otherwise from its first lines.
+ */
 export function excerptOf(bytes, n = 280) {
-  const text = Buffer.from(bytes)
-    .toString('utf8')
-    .replace(/\r\n/g, '\n')
-    .split('\n')
+  let lines = Buffer.from(bytes).toString('utf8').replace(/\r\n/g, '\n').split('\n');
+  const answer = lines.findIndex((l) => /^#{1,3}\s+answer\s*$/i.test(l.trim()));
+  if (answer >= 0) {
+    const rest = lines.slice(answer + 1);
+    const end = rest.findIndex((l) => /^#/.test(l));
+    lines = end >= 0 ? rest.slice(0, end) : rest;
+  }
+  const text = lines
     .filter((l) => l.trim() && !/^#/.test(l) && !/^\|/.test(l) && !/^```/.test(l))
     .join(' ')
     .replace(/[*_`>]/g, '')

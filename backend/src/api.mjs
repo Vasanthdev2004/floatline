@@ -104,7 +104,9 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     const eligible = r.customer_id
       ? await cache(`eligible:${r.customer_id}`, () => readPool('advanceEligibleCustomer', [BigInt(r.customer_id)])).catch(() => null)
       : null;
-    return { ...view, claimable: r.deadline > Math.floor(Date.now() / 1000), advanceEligibleCustomer: eligible };
+    // An open job's brief travels with it, so the board can show what is asked without a second read.
+    const brief = documents ? documents.forJob(r).brief : null;
+    return { ...view, claimable: r.deadline > Math.floor(Date.now() / 1000), advanceEligibleCustomer: eligible, brief };
   }
 
   async function listJobs({ status, party: who, limit = 50, offset = 0 } = {}) {
@@ -228,12 +230,13 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   }
 
   /// Field reports: delivered work whose file is published, newest first. Settled ones carry
-  /// how the money moved and whether the analyst's credit moved with it.
+  /// how the money moved and whether the analyst's credit moved with it; refunded ones stay
+  /// listed, so a disputed answer is shown rather than hidden.
   async function reports({ limit = 50 } = {}) {
     const lim = Math.max(1, Math.min(200, Number(limit) || 50));
     const rows = db.all(
       `SELECT j.* FROM jobs j JOIN documents d ON d.hash = j.delivery_hash
-       WHERE j.status IN ('Delivered', 'Accepted') ORDER BY j.delivered_ts DESC, j.job_id LIMIT ?`,
+       WHERE j.status IN ('Delivered', 'Accepted', 'Refunded') ORDER BY j.delivered_ts DESC, j.job_id LIMIT ?`,
       lim,
     );
     const out = await mapLimit(rows, 8, async (r) => {
@@ -246,7 +249,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       };
     });
     const total = db.get(
-      "SELECT COUNT(*) AS n FROM jobs j JOIN documents d ON d.hash = j.delivery_hash WHERE j.status IN ('Delivered', 'Accepted')",
+      "SELECT COUNT(*) AS n FROM jobs j JOIN documents d ON d.hash = j.delivery_hash WHERE j.status IN ('Delivered', 'Accepted', 'Refunded')",
     ).n;
     return { total, reports: out, ...indexer.state() };
   }
