@@ -8,9 +8,24 @@ import {JobVault} from "../../src/JobVault.sol";
 contract JobVaultHarness is JobVault {
     constructor(address asset_, address registry_, address admin_) JobVault(asset_, registry_, admin_) {}
 
+    /// Every seeded write-off counts as a penalty too (a write-off of at least 1 USDT).
     function setHistory(uint256 agentId, uint32 accepted, uint32 writtenOff, uint256 lostPrincipal) external {
+        _setHistory(agentId, accepted, writtenOff, writtenOff, lostPrincipal);
+    }
+
+    /// Seeds the write-off count and the penalty count separately.
+    function setHistory(uint256 agentId, uint32 accepted, uint32 writtenOff, uint32 penalties, uint256 lostPrincipal)
+        external
+    {
+        _setHistory(agentId, accepted, writtenOff, penalties, lostPrincipal);
+    }
+
+    function _setHistory(uint256 agentId, uint32 accepted, uint32 writtenOff, uint32 penalties, uint256 lostPrincipal)
+        private
+    {
         acceptedJobs[agentId] = accepted;
         writtenOffJobs[agentId] = writtenOff;
+        penaltyJobs[agentId] = penalties;
         writtenOffPrincipal[agentId] = lostPrincipal;
     }
 }

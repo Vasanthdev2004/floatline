@@ -5,8 +5,9 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @dev 18-decimal USDT stand-in (BSC USDT is 18 decimals).
 ///
-/// Every movement is appended to `transferLog`, which is how the waterfall test proves the
-/// pool was paid BEFORE the operator rather than merely in the same transaction.
+/// Every movement is appended to `transferLog`, so the settlement and refund tests can check
+/// who was paid, how much and in what order. `transferFromCalls` counts transferFrom calls, so
+/// a test can show that a release spends no allowance.
 contract MockUSDT is IERC20 {
     string public constant name = "Mock Tether USD";
     string public constant symbol = "USDT";
@@ -23,6 +24,7 @@ contract MockUSDT is IERC20 {
     }
 
     Movement[] public transferLog;
+    uint256 public transferFromCalls;
 
     function transferCount() external view returns (uint256) {
         return transferLog.length;
@@ -57,6 +59,7 @@ contract MockUSDT is IERC20 {
     }
 
     function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        transferFromCalls += 1;
         uint256 allowed = allowance[from][msg.sender];
         if (allowed != type(uint256).max) allowance[from][msg.sender] = allowed - amount;
         balanceOf[from] -= amount;

@@ -1176,6 +1176,25 @@
   },
   {
     "type": "function",
+    "name": "penaltyJobs",
+    "inputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint32",
+        "internalType": "uint32"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "pendingAdmin",
     "inputs": [],
     "outputs": [
@@ -1351,7 +1370,22 @@
             "internalType": "uint256"
           },
           {
-            "name": "blocker",
+            "name": "minRelease",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "maxRelease",
+            "type": "uint256",
+            "internalType": "uint256"
+          },
+          {
+            "name": "askBlocker",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "releaseBlocker",
             "type": "uint8",
             "internalType": "uint8"
           }
@@ -1909,7 +1943,7 @@
         "internalType": "uint256"
       },
       {
-        "name": "rateCut",
+        "name": "penalty",
         "type": "bool",
         "indexed": false,
         "internalType": "bool"
@@ -2373,6 +2407,22 @@
         "name": "account",
         "type": "address",
         "internalType": "address"
+      }
+    ]
+  },
+  {
+    "type": "error",
+    "name": "AllowanceNotExact",
+    "inputs": [
+      {
+        "name": "allowance",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "price",
+        "type": "uint256",
+        "internalType": "uint256"
       }
     ]
   },

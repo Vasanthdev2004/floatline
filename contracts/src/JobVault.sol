@@ -17,7 +17,7 @@ import {IERC20Decimals} from "./interfaces.sol";
 ///         deliver, the customer can get back only what is still in escrow; the released amount
 ///         is written off against the operator's Agent ID and nobody reimburses the customer.
 ///         The contract cannot take money back from a wallet. Nothing here guarantees the work
-///         or any repayment, and there are no fees.
+///         or any repayment. Floatline charges no protocol fee; each user pays BSC network gas.
 /// @dev Both parties must hold distinct Agent IDs, and their IDs are snapshotted on the job.
 ///      Job IDs are derived, expense receipts are single-use, and only the operator named on a
 ///      job can create it. A job starts one of two ways: the operator creates it for a named
@@ -66,18 +66,21 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         uint256 lostPrincipal;
     }
 
-    /// What releasable returns: the cap on an ask right now, its three terms, and why no ask
-    /// is possible (blocker 0 = an ask is possible now).
+    /// What releasable returns: the cap right now and its three terms, the range a release of
+    /// the open ask may take now, and why no ask or no release is possible (0 = possible now).
     struct AdvanceQuote {
-        uint256 cap;       // min(byRate, headroom, budget): the largest ask allowed right now
-        uint256 byRate;    // floor(price x rateBps / 10000)
-        uint256 headroom;  // idHeadroom(operatorId)
-        uint256 budget;    // the job's maxOperatingBudget
-        uint16 rateBps;    // advanceRate(operatorId)
+        uint256 cap;           // min(byRate, headroom, budget): the largest ask or release allowed now
+        uint256 byRate;        // floor(price x rateBps / 10000)
+        uint256 headroom;      // idHeadroom(operatorId)
+        uint256 budget;        // the job's maxOperatingBudget
+        uint16 rateBps;        // advanceRate(operatorId)
         uint8 asks;
         uint256 openAsk;
         uint256 released;
-        uint8 blocker;
+        uint256 minRelease;    // max(MIN_ADVANCE, ceil(openAsk x 25%)); 0 when no release is possible
+        uint256 maxRelease;    // min(openAsk, cap); 0 when no release is possible
+        uint8 askBlocker;      // 0 = an ask is possible now
+        uint8 releaseBlocker;  // 0 = a release of the open ask is possible now
     }
 
     // ── Bytecode limits (18-decimal USDT) ──
@@ -94,16 +97,16 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     // ── Rate curve ──
     uint16 public constant BASE_BPS = 5000;     // 50%
     uint16 public constant GROWTH_BPS = 500;    // +5 points per credited settlement
-    uint16 public constant PENALTY_BPS = 1500;  // -15 points per write-off of at least 1 USDT
+    uint16 public constant PENALTY_BPS = 1500;  // -15 points per penalty (a write-off of at least 1 USDT)
     uint16 public constant FLOOR_BPS = 3000;    // 30%
     uint16 public constant CAP_BPS = 8500;      // 85%
 
     // ── Per-ID limit and amounts (18-decimal USDT) ──
-    uint256 public constant STARTER_LIMIT = 1.8e18;  // kept below the ~1.9 USDT Agent ID rental price
+    uint256 public constant STARTER_LIMIT = 1.8e18;  // 1.80 USDT starting limit per Agent ID
     uint256 public constant LIMIT_STEP = 0.5e18;
     uint256 public constant MAX_ID_LIMIT = 10e18;
     uint256 public constant MIN_ADVANCE = 0.1e18;          // smallest ask, suggestion or release
-    uint256 public constant MIN_CREDIT_PRINCIPAL = 1e18;   // smaller releases get no credit and no rate cut
+    uint256 public constant MIN_CREDIT_PRINCIPAL = 1e18;   // smaller releases get no credit and no penalty
     uint32 public constant PAIR_CREDIT_CAP = 1;            // credits per operator-customer pair, lifetime
     uint8 public constant MAX_ASKS = 3;                    // asks per job, replacements included
     uint16 public constant MIN_RELEASE_BPS = 2500;         // a partial release is at least 25% of the ask
@@ -134,7 +137,8 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     // ── Credit, keyed by Agent ID ──
     mapping(uint256 => uint32) public acceptedJobs;            // credited settlements
     mapping(uint256 => uint32) public repaidJobs;              // settlements of jobs with a release
-    mapping(uint256 => uint32) public writtenOffJobs;          // write-offs with a release >= 1 USDT
+    mapping(uint256 => uint32) public writtenOffJobs;          // every write-off, any size
+    mapping(uint256 => uint32) public penaltyJobs;             // write-offs of >= 1 USDT; the rate's only write-off input
     mapping(uint256 => uint256) public writtenOffPrincipal;    // all written-off releases, any size
     mapping(uint256 => uint256) public idOutstanding;          // released on this ID's live jobs
     mapping(uint256 => mapping(uint256 => uint32)) public pairCredited;  // operatorId => customerId => credits
@@ -161,7 +165,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     event AdvanceDeclined(bytes32 indexed jobId, uint256 indexed customerId, uint8 askNo, uint256 asked, uint256 suggested, bytes32 noteHash);
     event AdvanceReleased(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, uint8 askNo, uint256 amount, uint256 cap, uint16 rateBps, bytes32 noteHash);
     event AdvanceSettled(bytes32 indexed jobId, uint256 indexed operatorId, uint256 amount);
-    event AdvanceWrittenOff(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, uint256 amount, bool rateCut);
+    event AdvanceWrittenOff(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, uint256 amount, bool penalty);
     event CreditRepaymentRecorded(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, bool credited);
     event CustomerSideWriteOffRecorded(bytes32 indexed jobId, uint256 indexed customerId, uint256 principal);
     event RateChanged(uint256 indexed agentId, uint16 newRateBps);
@@ -210,6 +214,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     error ReleaseTooSmall(uint256 minimum);
     error SuggestionNotLower();
     error OverAdvanceCap(uint256 cap);
+    error AllowanceNotExact(uint256 allowance, uint256 price);
 
     constructor(address asset_, address registry_, address admin_) AgentIdGate(registry_) {
         if (asset_ == address(0) || admin_ == address(0)) revert ZeroAddress();
@@ -316,8 +321,8 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         emit JobIdentityBound(jobId, operatorId, customerId);
     }
 
-    /// @notice The customer escrows the full price. Any allowance at or above it works; exactly
-    ///         the price is pulled.
+    /// @notice The customer escrows the full price. The customer's allowance to this vault must
+    ///         equal the price exactly, so it is 0 after the pull.
     function fund(bytes32 jobId) external nonReentrant {
         if (paused) revert EnforcedPause();
         Job storage j = jobs[jobId];
@@ -335,11 +340,14 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         totalEscrowed += amount;
         emit JobFunded(jobId, amount);
 
+        uint256 allowed = asset.allowance(msg.sender, address(this));
+        if (allowed != amount) revert AllowanceNotExact(allowed, amount);
         asset.safeTransferFrom(msg.sender, address(this), amount);
     }
 
     /// @notice The customer posts a job that any other Agent ID holder can claim, and escrows
-    ///         the full price now. Exactly the price is pulled.
+    ///         the full price now. The customer's allowance to this vault must equal the price
+    ///         exactly, so it is 0 after the pull.
     /// @dev Same limits as createJob. The job ID is derived from the customer and the salt with
     ///      a tag, so it can never collide with a created job's ID.
     function postJob(
@@ -374,6 +382,8 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
 
         emit JobPosted(jobId, msg.sender, customerId, customerPayment, maxOperatingBudget, termsHash, deadline);
 
+        uint256 allowed = asset.allowance(msg.sender, address(this));
+        if (allowed != customerPayment) revert AllowanceNotExact(allowed, customerPayment);
         asset.safeTransferFrom(msg.sender, address(this), customerPayment);
     }
 
@@ -536,8 +546,7 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
             if (ask == 0) revert NoOpenAsk(); // also covers "already released": no ask follows a release
             if (askNo != a.asks) revert StaleAsk();
             if (amount > ask) revert AboveAsk();
-            uint256 minRelease = (ask * uint256(MIN_RELEASE_BPS) + 9_999) / 10_000;
-            if (minRelease < MIN_ADVANCE) minRelease = MIN_ADVANCE;
+            uint256 minRelease = _minRelease(ask);
             if (amount < minRelease) revert ReleaseTooSmall(minRelease);
         }
         _checkLiveIdentity(j);
@@ -556,12 +565,18 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         asset.safeTransfer(j.operator, amount);
     }
 
-    /// @notice The cap on an ask on this job right now, its three terms, and the reason no ask
-    ///         is possible, if any. Never reverts and never reads the registry, so a changed
-    ///         identity is not seen here (an ask or release with one still reverts).
-    /// @dev blocker, the earliest that applies: 0 an ask is possible now; 1 unknown job; 2 not
-    ///      Funded or InProgress; 3 deadline passed; 4 already released; 5 MAX_ASKS asks used;
-    ///      6 paused; 7 cap < MIN_ADVANCE. For 1 and 2 only asks, openAsk and released are set.
+    /// @notice The cap on this job right now and its three terms, the range a release of the
+    ///         open ask may take now, and the reason no ask or no release is possible, if any.
+    ///         Never reverts and never reads the registry, so a changed identity is not seen
+    ///         here (an ask or release with one still reverts).
+    /// @dev Each blocker is the earliest code that applies; 0 means possible now.
+    ///      askBlocker: 1 unknown job; 2 not Funded or InProgress; 3 deadline passed; 4 already
+    ///      released; 5 MAX_ASKS asks used; 6 paused; 7 cap < MIN_ADVANCE.
+    ///      releaseBlocker: 1 unknown job; 2 not Funded or InProgress; 3 deadline passed;
+    ///      4 already released; 6 paused; 8 no open ask; 9 maxRelease < minRelease (the cap fell
+    ///      below this ask's smallest release).
+    ///      For codes 1 and 2 only asks, openAsk and released are set. minRelease and
+    ///      maxRelease are set only when releaseBlocker is 0.
     function releasable(bytes32 jobId) external view returns (AdvanceQuote memory q) {
         Job storage j = jobs[jobId];
         Advance storage a = advances[jobId];
@@ -569,11 +584,11 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         q.openAsk = a.openAsk;
         q.released = a.released;
         if (j.customer == address(0)) {
-            q.blocker = 1;
+            (q.askBlocker, q.releaseBlocker) = (1, 1);
             return q;
         }
         if (j.status != JobStatus.Funded && j.status != JobStatus.InProgress) {
-            q.blocker = 2;
+            (q.askBlocker, q.releaseBlocker) = (2, 2);
             return q;
         }
         (q.cap, q.rateBps) = _advanceCap(j);
@@ -581,11 +596,39 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         q.headroom = idHeadroom(j.operatorId);
         q.budget = j.maxOperatingBudget;
         // forge-lint: disable-next-line(block-timestamp)
-        if (block.timestamp >= j.deadline) q.blocker = 3;
-        else if (q.released != 0) q.blocker = 4;
-        else if (q.asks >= MAX_ASKS) q.blocker = 5;
-        else if (paused) q.blocker = 6;
-        else if (q.cap < MIN_ADVANCE) q.blocker = 7;
+        if (block.timestamp >= j.deadline) {
+            (q.askBlocker, q.releaseBlocker) = (3, 3);
+            return q;
+        }
+        if (q.released != 0) {
+            (q.askBlocker, q.releaseBlocker) = (4, 4);
+            return q;
+        }
+
+        if (q.asks >= MAX_ASKS) q.askBlocker = 5;
+        else if (paused) q.askBlocker = 6;
+        else if (q.cap < MIN_ADVANCE) q.askBlocker = 7;
+
+        if (paused) {
+            q.releaseBlocker = 6;
+        } else if (q.openAsk == 0) {
+            q.releaseBlocker = 8;
+        } else {
+            uint256 maxRelease = q.openAsk < q.cap ? q.openAsk : q.cap;
+            uint256 minRelease = _minRelease(q.openAsk);
+            if (maxRelease < minRelease) {
+                q.releaseBlocker = 9;
+            } else {
+                q.minRelease = minRelease;
+                q.maxRelease = maxRelease;
+            }
+        }
+    }
+
+    /// @dev The smallest release of an ask: max(MIN_ADVANCE, ceil(ask x MIN_RELEASE_BPS / 10000)).
+    function _minRelease(uint256 ask) private pure returns (uint256 m) {
+        m = (ask * uint256(MIN_RELEASE_BPS) + 9_999) / 10_000;
+        if (m < MIN_ADVANCE) m = MIN_ADVANCE;
     }
 
     /// @dev min(price x the record's rate, the Agent ID's remaining limit, the job's budget),
@@ -605,8 +648,8 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
 
     /// @notice Funded -> InProgress. Asking and releasing stay open until delivery or the
     ///         deadline.
-    /// @dev No deadline check: a slightly late operator can still work and deliver until
-    ///      someone refunds.
+    /// @dev No deadline check here, but delivery closes at the deadline (submitDelivery): after
+    ///      it, an undelivered job can only be refunded.
     function startWork(bytes32 jobId) external {
         Job storage j = jobs[jobId];
         if (j.customer == address(0)) revert UnknownJob();
@@ -637,12 +680,15 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     }
 
     /// @notice Attach the deliverable's hash. InProgress -> Delivered; opens the review window.
-    ///         Delivery ends the asking window: an open ask lapses.
+    ///         Delivery ends the asking window: an open ask lapses. Delivery closes at the
+    ///         deadline, so a late delivery cannot race the customer's timeout refund.
     function submitDelivery(bytes32 jobId, bytes32 deliveryHash) external {
         Job storage j = jobs[jobId];
         if (j.customer == address(0)) revert UnknownJob();
         if (msg.sender != j.operator) revert NotAuthorized();
         if (j.status != JobStatus.InProgress) revert InvalidStatus();
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp >= j.deadline) revert JobDeadlinePassed();
         if (deliveryHash == bytes32(0)) revert ZeroHash();
 
         j.deliveryHash = deliveryHash;
@@ -762,10 +808,10 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
         _refund(jobId, j);
     }
 
-    /// @dev The customer gets the price minus the early release. A release is written off on
-    ///      both records; it cuts the operator's rate only when it was at least
-    ///      MIN_CREDIT_PRINCIPAL, but always comes off its headroom for good. Never reads the
-    ///      registry.
+    /// @dev The customer gets the price minus the early release. A release of any size is
+    ///      written off on both records, counts in writtenOffJobs and comes off the operator's
+    ///      headroom for good. Only a release of at least MIN_CREDIT_PRINCIPAL also counts in
+    ///      penaltyJobs, which cuts the operator's rate. Never reads the registry.
     function _refund(bytes32 jobId, Job storage j) private {
         uint256 op = j.operatorId;
         uint256 released = advances[jobId].released;
@@ -779,17 +825,18 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
 
         if (released > 0) {
             uint256 cust = j.customerId;
-            bool rateCut = released >= MIN_CREDIT_PRINCIPAL;
+            bool penalty = released >= MIN_CREDIT_PRINCIPAL;
             idOutstanding[op] -= released;
             totalOutstanding -= released;
             totalWrittenOff += released;
             writtenOffPrincipal[op] += released;
-            if (rateCut) writtenOffJobs[op] += 1;
+            writtenOffJobs[op] += 1;
+            if (penalty) penaltyJobs[op] += 1;
             customerSideWriteOffJobs[cust] += 1;
             customerSideWriteOffPrincipal[cust] += released;
-            emit AdvanceWrittenOff(jobId, op, cust, released, rateCut);
+            emit AdvanceWrittenOff(jobId, op, cust, released, penalty);
             emit CustomerSideWriteOffRecorded(jobId, cust, released);
-            if (rateCut) emit RateChanged(op, advanceRate(op));
+            if (penalty) emit RateChanged(op, advanceRate(op));
         }
 
         asset.safeTransfer(j.customer, restitution);
@@ -813,14 +860,16 @@ contract JobVault is AgentIdGate, ReentrancyGuard {
     // Credit: pure functions of the Agent ID's on-chain history
     // ─────────────────────────────────────────────────────────────────────
 
-    /// @notice clamp(5000 + 500·credited − 1500·writeOffs, 3000, 8500), saturating at the floor.
-    ///         writeOffs counts only write-offs of at least 1 USDT.
+    /// @notice max(3000, min(8500, 5000 + 500·credited) − 1500·penalties), saturating. Growth is
+    ///         capped before penalties are subtracted, so a penalty always lowers a rate that is
+    ///         above the floor. penalties counts only write-offs of at least 1 USDT
+    ///         (penaltyJobs).
     function advanceRate(uint256 agentId) public view returns (uint16) {
-        uint256 base = uint256(BASE_BPS) + uint256(GROWTH_BPS) * uint256(acceptedJobs[agentId]);
-        uint256 penalty = uint256(PENALTY_BPS) * uint256(writtenOffJobs[agentId]);
-        uint256 r = penalty >= base ? 0 : base - penalty;
+        uint256 grown = uint256(BASE_BPS) + uint256(GROWTH_BPS) * uint256(acceptedJobs[agentId]);
+        if (grown > CAP_BPS) grown = CAP_BPS;
+        uint256 penalty = uint256(PENALTY_BPS) * uint256(penaltyJobs[agentId]);
+        uint256 r = penalty >= grown ? 0 : grown - penalty;
         if (r < FLOOR_BPS) r = FLOOR_BPS;
-        if (r > CAP_BPS) r = CAP_BPS;
         return SafeCast.toUint16(r);
     }
 

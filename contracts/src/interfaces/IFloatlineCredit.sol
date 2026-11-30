@@ -20,7 +20,7 @@ interface IFloatlineCredit {
         uint256 grossLimit;         // limit on released amounts, before usage
         uint256 headroom;           // grossLimit - outstanding - lostPrincipal, floored at 0
         uint32 creditedRepayments;  // credited settlements (see acceptedJobs)
-        uint32 writeOffs;           // write-offs of at least 1 USDT against this ID as the operator
+        uint32 writeOffs;           // write-offs, any size, against this ID as the operator
         uint256 outstanding;        // released early on this ID's jobs that have not ended
         uint256 lostPrincipal;      // lifetime released amounts written off, any size
     }
@@ -31,7 +31,8 @@ interface IFloatlineCredit {
     /// All of the account's credit fields in one call, looked up through its current Agent ID.
     function creditOf(address account) external view returns (Credit memory);
 
-    /// clamp(5000 + 500 * credited - 1500 * writeOffs, 3000, 8500).
+    /// max(3000, min(8500, 5000 + 500 * credited) - 1500 * penalties), saturating. A penalty is
+    /// a write-off of at least 1 USDT (JobVault.penaltyJobs); smaller write-offs do not move it.
     function advanceRate(uint256 agentId) external view returns (uint16);
 
     /// min(10, 1.8 + 0.5 * credited) USDT.
@@ -47,7 +48,7 @@ interface IFloatlineCredit {
     /// Every settlement of a job with an early release, credited or not.
     function repaidJobs(uint256 agentId) external view returns (uint32);
 
-    /// Write-offs of at least 1 USDT against this ID as the operator.
+    /// Write-offs, any size, against this ID as the operator.
     function writtenOffJobs(uint256 agentId) external view returns (uint32);
 
     /// Lifetime released amounts written off against this ID as the operator, any size.
