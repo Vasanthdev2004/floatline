@@ -45,8 +45,11 @@ bugs.
     refunding it to the customer, which writes off any early release. This is not independent
     arbitration, and the contract sets no deadline for a ruling.
   - The Safe can pause new jobs, new asks and new releases, and set the per-job cap between 2
-    and 20 USDT. It cannot release, ask or decline for anyone, move escrow, change payouts, edit
-    credit records, upgrade the contract, or change the token or the registry.
+    and 20 USDT. After a job's deadline it can refund an undelivered job to its customer (which
+    writes off any early release) and withdraw an unclaimed posted job to its customer. It cannot
+    release, ask or decline for anyone, send escrow anywhere but to that job's own customer or
+    operator, change payouts, edit credit records, upgrade the contract, or change the token or
+    the registry.
   - The Safe never receives tokens, unless the Safe is itself a party to the job.
 
 ## Known limits
