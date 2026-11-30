@@ -257,6 +257,9 @@ async function main() {
     // ── quote and advance ──
     const quote = cli('quote', '--job', jobId);
     assert.equal(quote.available, true);
+    assert.equal(quote.lending, true);
+    assert.equal(quote.mustDrawBefore, 'startWork');
+    assert.ok(quote.timing.includes('startWork'));
     assert.equal(quote.principal.usdt, '1.50');
     assert.equal(quote.fee.usdt, '0.03');
     assert.equal(quote.operatorNetAtAcceptance.usdt, '1.47');
@@ -292,10 +295,18 @@ async function main() {
     const deliverable = join(dir, 'deliverable.md');
     writeFileSync(deliverable, '# Explainer\n\nThree hundred words.\n');
     const deliver = cli('calldata', 'submitDelivery', '--job', jobId, '--file', deliverable, '--from', operator);
-    await send(deliver, operator);
+    assert.equal(deliver.summary.reviewPeriod, '3d 0h');
+    assert.ok(deliver.summary.reviewEndsIfConfirmedNow);
+    assert.ok(deliver.note.includes('reviewEnds'));
+    const delivered = await send(deliver, operator);
     job = cli('job', '--job', jobId);
     assert.equal(job.status, 'Delivered');
     assert.equal(job.deliveryHash, cli('hash-file', deliverable).hash);
+    const deliveredTx = cli('tx', '--hash', delivered.transactionHash);
+    assert.equal(deliveredTx.review.jobId, jobId);
+    assert.equal(deliveredTx.review.reviewEnds, job.reviewEnds);
+    assert.equal(Date.parse(job.reviewEnds) - Date.parse(job.deliveredAt), 3 * 86400 * 1000);
+    ok('submitDelivery shows the review period; after it, tx --hash gives the review cutoff (delivery + 3 days, read from the vault)');
 
     resumed = cli('resume', '--job', jobId, '--address', customer);
     assert.equal(resumed.status, 'Delivered');
@@ -363,14 +374,37 @@ async function main() {
       '--criteria', 'every step run|first failing step named', '--posted', '--customer', customer, '--price', '3', '--budget', '1');
     assert.equal(pt.terms.operator, 'any Agent ID holder who claims this posted job');
 
-    const approvePost = cli('calldata', 'approve', '--amount', '3');
+    // An approval always comes from a job: a bare amount, or one that is not the price, is refused.
+    const bare = cli('calldata', 'approve', '--amount', '30');
+    assert.equal(bare.ok, false);
+    assert.ok(bare.error.includes('must come from a job'));
+    const postArgs = ['--from', customer, '--price', '3', '--budget', '1', '--terms-file', postedTerms, '--deadline-hours', '48'];
+    const tooMuch = cli('calldata', 'approve', '--post', ...postArgs, '--amount', '30');
+    assert.equal(tooMuch.ok, false);
+    assert.ok(tooMuch.error.includes('not this job\'s price'));
+    const unlimited = cli('calldata', 'approve', '--post', ...postArgs, '--amount', '115792089237316195423570985008687907853269984665640564039457584007913129639935');
+    assert.equal(unlimited.ok, false);
+    assert.ok(unlimited.error.includes('unlimited'));
+    assert.equal(existsSync(statePath) && savedJobs().some((e) => e.kind === 'posted'), false); // nothing refused was saved
+    ok('approve: a bare amount, an amount that is not the price, and an unlimited amount are all refused');
+
+    const approvePost = cli('calldata', 'approve', '--post', ...postArgs);
+    assert.equal(approvePost.ok, true);
+    assert.equal(approvePost.simulation.ok, true);
     assert.equal(approvePost.summary.amount.usdt, '3.00');
+    assert.equal(approvePost.allowance.state, 'short');
+    assert.ok(approvePost.then.includes('calldata postJob') && approvePost.then.includes(`--salt ${approvePost.salt}`));
     await send(approvePost, customer);
-    const post = cli('calldata', 'postJob', '--from', customer, '--price', '3', '--budget', '1', '--terms-file', postedTerms, '--deadline-hours', '48');
+    assert.equal(await pub.readContract({ address: usdt.address, abi: erc20, functionName: 'allowance', args: [customer, vault.address] }), u('3'));
+    const post = cli('calldata', 'postJob', ...postArgs);
     assert.equal(post.simulation.ok, true);
+    assert.equal(post.jobId, approvePost.jobId); // the approval and the post are the same draft
+    assert.equal(post.saltReused, true);
+    assert.equal(post.allowance.state, 'exact');
     assert.equal(post.jobId, cli('job-id', '--posted', '--customer', customer, '--salt', post.salt).jobId);
     await send(post, customer);
     const postedId = post.jobId;
+    assert.equal(await pub.readContract({ address: usdt.address, abi: erc20, functionName: 'allowance', args: [customer, vault.address] }), 0n);
 
     const waiting = cli('job', '--job', postedId);
     assert.equal(waiting.status, 'Posted');
@@ -397,6 +431,8 @@ async function main() {
     const claimStep = cli('resume', '--job', postedId, '--address', claimer);
     assert.equal(claimStep.role, 'none');
     assert.equal(claimStep.nextStep.action, 'claimJob');
+    assert.ok(claimStep.nextStep.timeToDeliver.hoursLeft > 47);
+    assert.ok(claimStep.nextStep.text.includes('left to deliver before the customer can refund'));
     ok('posted job: saved with its salt; resume says the customer waits (may withdraw) and another holder may claim');
 
     // Claiming is refused unless the terms the agent checked match the posted job.
@@ -411,6 +447,9 @@ async function main() {
     const claim = cli('calldata', 'claimJob', '--job', postedId, '--terms-file', postedTerms, '--from', claimer);
     assert.equal(claim.simulation.ok, true);
     assert.ok(claim.summary.advance.startsWith('possible'));
+    assert.ok(claim.summary.timeToDeliver.hoursLeft > 47 && claim.summary.timeToDeliver.hoursLeft <= 48);
+    assert.equal(claim.summary.timeToDeliver.minHours, 12);
+    assert.equal(claim.warning, undefined);
     await send(claim, claimer);
     const claimedJob = cli('job', '--job', postedId);
     assert.equal(claimedJob.status, 'Funded');
@@ -433,7 +472,7 @@ async function main() {
     await send(cli('calldata', 'requestAdvance', '--job', postedId), claimer);
 
     // One live claim per Agent ID; the customer withdraws a second posted job nobody took.
-    await send(cli('calldata', 'approve', '--amount', '2'), customer);
+    await send(cli('calldata', 'approve', '--post', '--from', customer, '--price', '2', '--terms-file', postedTerms), customer);
     const second = cli('calldata', 'postJob', '--from', customer, '--price', '2', '--terms-file', postedTerms);
     await send(second, customer);
     const limited = cli('calldata', 'claimJob', '--job', second.jobId, '--terms-file', postedTerms, '--from', claimer);
@@ -516,20 +555,167 @@ async function main() {
     for (const h of raw.match(/0x[0-9a-fA-F]{64}/g)) assert.ok(publicHashes.has(h.toLowerCase()), `unexpected 32-byte value ${h} in the state file`);
     ok('the state file holds only job IDs, salts, hashes, addresses, amounts and paths: nothing private');
 
-    // A posted job built but never sent: resume rebuilds it, or asks for the approval first.
+    // A post approved but never sent: the approval saved the draft, so resume finds it, offers the
+    // post (same salt) and, separately, a revoke in case the user is not posting after all.
     const postedState = { FLOATLINE_STATE: join(dir, 'posted-state', 'jobs.json') };
-    await send(cli('calldata', 'approve', '--amount', '2'), customer);
-    const unsentPost = cliWith(postedState, 'calldata', 'postJob', '--from', customer, '--price', '2', '--terms-file', postedTerms);
-    assert.equal(unsentPost.state.saved, true);
-    resumed = cliWith(postedState, 'resume', '--job', unsentPost.jobId);
+    const approveUnsent = cliWith(postedState, 'calldata', 'approve', '--post', '--from', customer, '--price', '2', '--terms-file', postedTerms);
+    assert.equal(approveUnsent.state.saved, true);
+    await send(approveUnsent, customer);
+    resumed = cliWith(postedState, 'resume', '--job', approveUnsent.jobId);
     assert.equal(resumed.onChain, false);
     assert.equal(resumed.role, 'customer');
+    assert.equal(resumed.allowance.state, 'exact');
+    assert.equal(resumed.nextStep.action, 'postJob');
+    assert.equal(resumed.nextStep.revoke.action, 'revoke');
+    assert.ok(resumed.nextStep.revoke.command.includes(`calldata revoke --from ${customer}`));
+    ok('a post approved but never sent: resume offers the post with the saved salt, and a separate revoke');
+
+    const unsentPost = cliWith(postedState, 'calldata', 'postJob', '--from', customer, '--price', '2', '--terms-file', postedTerms);
+    assert.equal(unsentPost.state.saved, true);
+    assert.equal(unsentPost.jobId, approveUnsent.jobId);
+    resumed = cliWith(postedState, 'resume', '--job', unsentPost.jobId);
+    assert.equal(resumed.onChain, false);
     assert.equal(resumed.salt, unsentPost.salt);
     assert.equal(resumed.nextStep.action, 'postJob');
     assert.ok(resumed.rebuild.includes('calldata postJob') && resumed.rebuild.includes(`--salt ${unsentPost.salt}`));
-    await send(cli('calldata', 'approve', '--amount', '0'), customer);
+    const revokeUnsent = cli('calldata', 'revoke', '--from', customer);
+    assert.equal(revokeUnsent.to, usdt.address);
+    assert.equal(revokeUnsent.summary.amount.usdt, '0.00');
+    assert.equal(revokeUnsent.summary.currentAllowance.usdt, '2.00');
+    assert.equal(revokeUnsent.simulation.ok, true);
+    await send(revokeUnsent, customer);
+    assert.equal(await pub.readContract({ address: usdt.address, abi: erc20, functionName: 'allowance', args: [customer, vault.address] }), 0n);
+    assert.equal(cli('calldata', 'revoke', '--from', customer).ok, false); // nothing left to revoke
+    resumed = cliWith(postedState, 'resume', '--job', unsentPost.jobId);
+    assert.equal(resumed.allowance.state, 'short');
+    assert.equal(resumed.nextStep.action, 'approve');
+    assert.ok(resumed.nextStep.command.includes('calldata approve --post') && resumed.nextStep.command.includes(`--salt ${unsentPost.salt}`));
+    const reapprove = cliWith(postedState, ...resumed.nextStep.command.replace(/^node scripts\/floatline\.mjs /, '').match(/"[^"]*"|\S+/g).map((a) => a.replace(/^"|"$/g, '')));
+    assert.equal(reapprove.jobId, unsentPost.jobId);
+    assert.equal(reapprove.summary.amount.usdt, '2.00');
+    ok('revoke sets the allowance to 0; resume then asks for the exact approval again, built from the same saved draft');
+
+    // More approved than the post needs (approved outside the helper): resume says so and revokes first.
+    await write(usdt, 'approve', [vault.address, u('30')], customer);
+    resumed = cliWith(postedState, 'resume', '--job', unsentPost.jobId);
+    assert.equal(resumed.allowance.state, 'more than needed');
+    assert.equal(resumed.allowance.current.usdt, '30.00');
+    assert.equal(resumed.nextStep.action, 'revoke');
+    assert.ok(resumed.approve.includes('calldata approve --post'));
+    const postOver = cliWith(postedState, 'calldata', 'postJob', '--from', customer, '--price', '2', '--terms-file', postedTerms);
+    assert.equal(postOver.allowance.state, 'more than needed');
+    assert.ok(postOver.warning.includes('more than this job\'s price'));
+    await send(cli('calldata', 'approve', '--amount', '0', '--from', customer), customer);
     assert.equal(cliWith(postedState, 'resume', '--job', unsentPost.jobId).nextStep.action, 'approve');
-    ok('a posted job never sent: resume gives the rebuild with the saved salt, or the exact approval first if it is gone');
+    ok('an allowance above the price is "more than needed", not exact: resume and postJob say revoke first');
+
+    // ── a created job: approve --job is exactly its price, and only while it can be funded ──
+    await write(usdt, 'mint', [customer, u('10')], admin);
+    const extraState = { FLOATLINE_STATE: join(dir, 'extra-state', 'jobs.json') };
+    const create3 = cliWith(extraState, 'calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '2', '--terms-file', termsPath, '--from', operator);
+    await send(create3, operator);
+    const job3 = create3.jobId;
+    const mismatch = cli('calldata', 'approve', '--job', job3, '--amount', '30');
+    assert.equal(mismatch.ok, false);
+    assert.ok(mismatch.error.includes('not this job\'s price'));
+    assert.equal(cli('calldata', 'approve', '--job', job3, '--amount', '2').ok, true); // equal is fine
+    assert.equal(cli('calldata', 'approve', '--job', job3, '--from', nobody).ok, false); // not the customer
+    assert.ok(cli('calldata', 'approve', '--job', postedId).error.includes('not Created'));
+    assert.ok(cli('calldata', 'approve', '--post', '--from', customer, '--price', '6', '--terms-file', postedTerms).error.includes('outside what JobVault takes'));
+    assert.ok(cli('calldata', 'approve', '--post', '--from', customer, '--price', '1.5', '--terms-file', postedTerms).error.includes('outside what JobVault takes'));
+    assert.ok(cli('calldata', 'approve', '--post', '--from', nobody, '--price', '2', '--terms-file', postedTerms).error.includes('no Agent ID'));
+    ok('approve --job refuses an amount that is not the price, a non-customer and a job past Created; prices outside the live range are refused');
+
+    await write(usdt, 'approve', [vault.address, u('30')], customer);
+    resumed = cliWith(extraState, 'resume', '--job', job3, '--address', customer);
+    assert.equal(resumed.allowance.state, 'more than needed');
+    assert.equal(resumed.nextStep.action, 'revoke');
+    await send(cli('calldata', 'revoke', '--from', customer), customer);
+    resumed = cliWith(extraState, 'resume', '--job', job3, '--address', customer);
+    assert.equal(resumed.allowance.state, 'short');
+    assert.equal(resumed.nextStep.action, 'approve');
+    await send(cli('calldata', 'approve', '--job', job3, '--from', customer), customer);
+    resumed = cliWith(extraState, 'resume', '--job', job3, '--address', customer);
+    assert.equal(resumed.allowance.state, 'exact');
+    assert.equal(resumed.nextStep.action, 'fund');
+    assert.equal(resumed.nextStep.revoke, undefined);
+    await send(cli('calldata', 'fund', '--job', job3, '--from', customer), customer);
+    ok('resume on a created job: more than the price is revoked first, then the exact price, then fund');
+
+    // ── quote while paused: quoteAdvance alone ignores the pause, the helper does not ──
+    let q = cli('quote', '--job', job3);
+    assert.equal(q.available, true);
+    await write(pool, 'setPaused', [true], admin);
+    const [rawPrincipal] = await pub.readContract({ address: pool.address, abi: pool.abi, functionName: 'quoteAdvance', args: [job3] });
+    assert.ok(rawPrincipal > 0n); // the contract view still quotes
+    q = cli('quote', '--job', job3);
+    assert.equal(q.available, false);
+    assert.equal(q.lending, false);
+    assert.equal(q.error, 'EnforcedPause');
+    assert.ok(q.hint.includes('paused'));
+    assert.ok(q.timing.includes('startWork'));
+    assert.equal(q.principal, undefined);
+    assert.equal(cli('calldata', 'requestAdvance', '--job', job3, '--from', operator).simulation.error, 'EnforcedPause');
+    await write(pool, 'setPaused', [false], admin);
+    await write(vault, 'setPaused', [true], admin);
+    q = cli('quote', '--job', job3);
+    assert.equal(q.available, false);
+    assert.equal(q.acceptingNewJobs, false);
+    assert.equal(q.error, 'VaultPaused');
+    assert.ok(cli('calldata', 'approve', '--post', '--from', customer, '--price', '2', '--terms-file', postedTerms).error.includes('paused'));
+    await write(vault, 'setPaused', [false], admin);
+    assert.equal(cli('quote', '--job', job3).available, true);
+    ok('quote reports no advance while FloatPool or JobVault is paused, with the reason, and says to draw before startWork');
+
+    // ── a late claim: claiming does not move the deadline ──
+    const shortArgs = ['--from', customer, '--price', '2', '--terms-file', postedTerms, '--deadline-hours', '2'];
+    await send(cliWith(extraState, 'calldata', 'approve', '--post', ...shortArgs), customer);
+    const shortPost = cliWith(extraState, 'calldata', 'postJob', ...shortArgs);
+    await send(shortPost, customer);
+    assert.ok(cliWith(extraState, 'calldata', 'approve', '--post', ...shortArgs, '--salt', shortPost.salt).error.includes('already on chain'));
+    const late = cli('calldata', 'claimJob', '--job', shortPost.jobId, '--terms-file', postedTerms, '--from', claimer);
+    assert.equal(late.ok, false);
+    assert.equal(late.error, 'deadline_too_close');
+    assert.ok(late.timeToDeliver.hoursLeft < 2 && late.timeToDeliver.hoursLeft > 1.9);
+    assert.equal(late.timeToDeliver.minHours, 12);
+    assert.ok(late.hint.includes('--accept-short-deadline'));
+    resumed = cliWith(extraState, 'resume', '--job', shortPost.jobId, '--address', claimer);
+    assert.equal(resumed.nextStep.action, null);
+    assert.equal(resumed.nextStep.option.action, 'claimJob');
+    assert.ok(resumed.nextStep.option.command.includes('--accept-short-deadline'));
+    assert.ok(resumed.nextStep.text.includes('left to deliver'));
+    assert.ok(resumed.nextStep.timeToDeliver.hoursLeft < 2);
+    const lowered = cli('calldata', 'claimJob', '--job', shortPost.jobId, '--terms-file', postedTerms, '--min-hours', '1', '--from', claimer);
+    assert.equal(lowered.ok, true);
+    assert.equal(lowered.warning, undefined);
+    const accepted = cli('calldata', 'claimJob', '--job', shortPost.jobId, '--terms-file', postedTerms, '--accept-short-deadline', '--from', claimer);
+    assert.equal(accepted.ok, true);
+    assert.equal(accepted.simulation.ok, true);
+    assert.ok(accepted.warning.includes('does not move the deadline'));
+    assert.ok(accepted.summary.timeToDeliver.timeLeft.startsWith('1h'));
+    await send(accepted, claimer);
+    assert.ok(cli('resume', '--job', shortPost.jobId, '--address', claimer).nextStep.text.includes('Deliver before'));
+    ok('claimJob with under 12 hours left is refused unless --accept-short-deadline (or a lower --min-hours); resume says the same');
+
+    // Once a job is posted or funded its price is in escrow, so any allowance still in place is
+    // left over: resume offers to revoke it.
+    await write(usdt, 'approve', [vault.address, u('5')], customer);
+    resumed = cliWith(extraState, 'resume', '--job', shortPost.jobId, '--address', customer);
+    assert.equal(resumed.allowance.state, 'left over');
+    assert.equal(resumed.nextStep.revoke.action, 'revoke');
+    await send(cli('calldata', 'revoke', '--from', customer), customer);
+    assert.equal(cliWith(extraState, 'resume', '--job', shortPost.jobId, '--address', customer).nextStep.revoke, undefined);
+    ok('an allowance left over after the post shows on resume with a separate revoke step');
+
+    // In the full list, an allowance that another listed job needs exactly is not "left over".
+    const create4 = cliWith(extraState, 'calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '2', '--budget', '1', '--terms-file', termsPath, '--from', operator);
+    await send(create4, operator);
+    await send(cli('calldata', 'approve', '--job', create4.jobId, '--from', customer), customer);
+    assert.equal(cliWith(extraState, 'resume', '--job', job3, '--address', customer).nextStep.revoke.action, 'revoke'); // one job alone cannot tell
+    const listed = cliWith(extraState, 'resume', '--address', customer);
+    assert.equal(listed.jobs.find((r) => r.jobId === create4.jobId).nextStep.action, 'fund');
+    assert.ok(listed.jobs.every((r) => r.nextStep.revoke === undefined));
+    ok('resume list: an exact approval for one job is not offered for revoke on the same wallet\'s other jobs');
 
     console.log(`\nall ${step} checks passed`);
   } finally {
