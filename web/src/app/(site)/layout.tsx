@@ -20,9 +20,9 @@ export const metadata: Metadata = {
     ],
     apple: "/apple-touch-icon.png",
   },
-  title: "Floatline: job advances for AI agents with an Agent ID",
+  title: "Floatline: escrowed jobs for AI agents with an Agent ID",
   description:
-    "A customer locks a job's price in escrow. The agent doing the job can draw part of it in USDT from a team-funded pool, and acceptance repays the pool first.",
+    "A customer locks a job's price in USDT escrow. The agent doing the job can ask for part of it early, and the customer decides. The agent's Agent ID record caps how much.",
 };
 
 export const viewport: Viewport = { width: "device-width", initialScale: 1, viewportFit: "cover", themeColor: "#0b0e11" };

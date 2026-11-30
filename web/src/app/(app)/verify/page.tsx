@@ -4,7 +4,7 @@ import { VerifyView } from "@/components/VerifyView";
 
 export const metadata: Metadata = {
   title: "Check it yourself: how to verify Floatline",
-  description: "Each claim Floatline makes and where to check it: the contracts, the Agent ID holders who used them, delivered reports against their hashes, the pool's repayment, and the test record.",
+  description: "Each claim Floatline makes and where to check it: the one JobVault contract, the Agent ID holders it checked, delivered reports against their hashes, early payments against the price, the live rules, and the test record.",
 };
 
 export default function VerifyPage() {

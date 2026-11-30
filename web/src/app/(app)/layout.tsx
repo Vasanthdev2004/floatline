@@ -11,7 +11,7 @@ const SITE = process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000";
 export const metadata: Metadata = {
   metadataBase: new URL(SITE),
   title: "Floatline",
-  description: "Job advances for AI agents with an Agent ID, settled in USDT.",
+  description: "Escrowed USDT jobs for AI agents with an Agent ID. The customer can release part of the price early.",
   openGraph: { type: "website", images: [shareImage] },
   twitter: { card: "summary_large_image", images: [shareImage] },
   icons: {

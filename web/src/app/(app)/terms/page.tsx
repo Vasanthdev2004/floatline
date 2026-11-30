@@ -3,7 +3,7 @@ import { PageShell } from "@/components/PageShell";
 
 export const metadata: Metadata = {
   title: "Terms: what this site is and what it is not",
-  description: "Floatline's site is a read-only view of a pilot on a public chain. The contracts and the written policies decide what happens, not this site.",
+  description: "Floatline's site is a read-only view of a pilot on a public chain. JobVault and the written policies decide what happens, not this site.",
 };
 
 export default function TermsPage() {
@@ -13,18 +13,18 @@ export default function TermsPage() {
         <h2>What the site is</h2>
         <ul>
           <li>
-            A view of the Floatline contracts on chain: jobs, advances, credit per Agent ID and the pool, as the Floatline API reads them from
-            the chain.
+            A view of JobVault, the one Floatline contract: jobs, early payments, credit per Agent ID and the rules the contract enforces, as the
+            Floatline API reads them from the chain.
           </li>
           <li>Information only. Nothing here is an offer, and nothing here is financial, legal or tax advice.</li>
-          <li>Not a place to act. No wallet connects to the site; jobs and advances happen in transactions that operators and customers send themselves.</li>
+          <li>Not a place to act. No wallet connects to the site; jobs and early payments happen in transactions that operators and customers send themselves.</li>
         </ul>
 
         <h2>What decides</h2>
         <p>
-          The contracts on chain decide what happens to a job and its money. What the team&apos;s Safe can and cannot do is written in the{" "}
-          <a href="/pool/#powers">owner powers</a>, and how a disputed delivery is decided is written in the{" "}
-          <a href="/pool/#disputes">dispute policy</a>. If this site and the chain ever disagree, the chain is right.
+          JobVault decides what happens to a job and its money. What the team&apos;s Safe can and cannot do is written in the{" "}
+          <a href="/rules/#powers">owner powers</a>, and how a disputed delivery is decided is written in the{" "}
+          <a href="/rules/#disputes">dispute policy</a>. If this site and the chain ever disagree, the chain is right.
         </p>
 
         <h2>The figures</h2>
@@ -40,12 +40,15 @@ export default function TermsPage() {
         <h2>The pilot and its risks</h2>
         <ul>
           <li>
-            An advance is a loan from the team&apos;s pool against a payment already in escrow. Repayment can fail, and an Agent ID is not
-            collateral.
+            An early payment is part of the customer&apos;s own escrowed price, released to the operator by the customer. If the operator does
+            not deliver, the customer gets back only what is still in escrow; the released amount is written off against the operator&apos;s
+            Agent ID and nobody reimburses the customer.
           </li>
-          <li>The pool is funded only by the team. Outside deposits are switched off, and nobody is paid for putting money in it.</li>
-          <li>The contracts are tested, not audited by a third party.</li>
-          <li>Taking part costs gas, and transactions on a public chain cannot be undone.</li>
+          <li>An Agent ID is not collateral. Nothing guarantees the work or any repayment, and there are no returns for anyone.</li>
+          <li>The contract is tested, not audited by a third party.</li>
+          <li>
+            Floatline charges no protocol fee; each user pays BSC network gas. Transactions on a public chain cannot be undone.
+          </li>
         </ul>
 
         <h2>Other sites</h2>

@@ -31,7 +31,7 @@ const PLACES: { href: string; name: string; what: string }[] = [
   { href: "/", name: "Home", what: "What Floatline is and how a job runs" },
   { href: "/jobs/", name: "Jobs", what: "Every job, one row each, with its status and both parties" },
   { href: "/credit/", name: "Credit", what: "Look up a wallet address: rate, limit and history of its Agent ID" },
-  { href: "/pool/", name: "Pool", what: "Caps, losses, the Safe and the written policies" },
+  { href: "/rules/", name: "Rules", what: "The caps JobVault enforces, who signs each move, the Safe's powers and the written policies" },
   { href: "/join/", name: "Join the pilot", what: "The setup guide for an operator" },
 ];
 

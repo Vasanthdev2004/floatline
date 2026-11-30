@@ -9,19 +9,20 @@ import { cn } from "@/lib/utils";
 // as written; nothing is added to it. The output is set in the design system's .doc-prose column
 // (globals.css): 760px, list markers in faint grey, identifiers only break inside code.
 
-// Links between the two documents point at their sections on /pool. A link whose text is the bare
+// Links between the two documents point at their sections on /rules. A link whose text is the bare
 // file name ("PERMISSIONS.md") reads as the section's name instead; other link text is kept.
 const LINKS: Record<string, [href: string, name: string]> = {
-  "PERMISSIONS.md": ["/pool/#powers", "Owner powers"],
-  "DISPUTE-POLICY.md": ["/pool/#disputes", "Dispute policy"],
+  "PERMISSIONS.md": ["/rules/#powers", "Owner powers"],
+  "DISPUTE-POLICY.md": ["/rules/#disputes", "Dispute policy"],
 };
 
-// Column widths for the documents' one table shape (power | function | limit): at lg the column is
-// about 726px, and 38% (276px) holds the longest function name, revokeAdvanceEligibleCustomer.
-const WIDTHS: Record<number, string[]> = { 3: ["w-[24%]", "w-[38%]", "w-[38%]"] };
+// Column widths for the documents' two table shapes (power | function | limit, and move | signed by |
+// money): at lg the column is about 726px; 30% (218px) holds the longest function name,
+// JobVault.setMaxJobPayment, and the last column carries the long limits.
+const WIDTHS: Record<number, string[]> = { 3: ["w-[26%]", "w-[30%]", "w-[44%]"] };
 
 /**
- * Inline code with a break opportunity after each dot: `FloatPool.` then `setCaps`. A wrapped
+ * Inline code with a break opportunity after each dot: `JobVault.` then `setPaused`. A wrapped
  * identifier keeps its chip on both lines (box-decoration-break). In table cells (`cell`) it breaks
  * only at that dot, never mid-word; in running text it may still break anywhere (.doc-prose code).
  */
