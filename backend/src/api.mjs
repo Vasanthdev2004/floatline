@@ -9,7 +9,8 @@ import { HttpError } from './merchant.mjs';
 import { rowAdvanceStatus, ZERO_ADDRESS } from './indexer.mjs';
 
 const STATUSES = ['Created', 'Funded', 'InProgress', 'Delivered', 'Accepted', 'Refunded', 'Cancelled', 'Posted'];
-const ADVANCE_STATUSES = ['None', 'Asked', 'Declined', 'Released', 'Settled', 'WrittenOff', 'Lapsed', 'NoRelease'];
+const ADVANCE_STATUSES = ['None', 'Asked', 'Declined', 'Withdrawn', 'Released', 'Settled', 'WrittenOff', 'Lapsed', 'NoRelease'];
+const REFUND_REASONS = ['operator', 'idleClaim', 'timeout', 'ruling'];
 const LIVE = new Set(['Posted', 'Funded', 'InProgress', 'Delivered']); // escrow still held
 const ASKING = new Set(['Funded', 'InProgress']); // the asking window; also, not yet delivered
 const HOLDER_TTL_S = 600;
@@ -148,9 +149,11 @@ export function createApi({ cfg, db, client, indexer, documents }) {
               credited: r.credited === 1,
             }
           : null,
+      // reason: operator, idleClaim (the customer, on a claim left idle an hour), timeout (the
+      // customer or the Safe after the deadline) or ruling (the Safe's dispute ruling).
       refund:
         r.status === 'Refunded'
-          ? { customerAmount: money(BigInt(r.price) - released), writtenOff: money(released), penalty: r.advance_penalty === 1 }
+          ? { customerAmount: money(BigInt(r.price) - released), writtenOff: money(released), penalty: r.advance_penalty === 1, reason: r.refund_reason ?? null }
           : null,
     };
   }
@@ -320,8 +323,9 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     };
   }
 
-  /// Every ask, decline and release on the job, in chain order, with its hash-checked note, plus
-  /// system lines for funding, start, delivery, dispute, settlement, refund and write-off.
+  /// Every ask, decline, release and withdrawal on the job, in chain order, with its hash-checked
+  /// note, plus system lines for funding, start, delivery, dispute, settlement, refund and
+  /// write-off.
   async function threadOf(r, events, now) {
     const moves = db.all('SELECT * FROM advance_moves WHERE job_id = ? ORDER BY block, log_index', r.job_id);
     const askAmount = new Map(moves.filter((m) => m.kind === 'ask').map((m) => [m.ask_no, BigInt(m.amount)]));
@@ -335,9 +339,9 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         kind: m.kind,
         askNo: m.ask_no,
         actor,
-        role: m.kind === 'ask' ? 'operator' : 'customer',
+        role: m.kind === 'ask' || m.kind === 'withdraw' ? 'operator' : 'customer',
         amount: money(m.amount),
-        cap: m.cap ? money(m.cap) : null, // a decline carries no cap or rate
+        cap: m.cap ? money(m.cap) : null, // a decline or a withdrawal carries no cap or rate
         rateBps: m.rate_bps ?? null,
         note: documents ? documents.noteFor(m) : { status: m.note_hash ? 'not_published' : 'none', hash: m.note_hash, url: null, text: null },
         at: iso(m.ts),
@@ -356,6 +360,10 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         const suggested = m.suggested && BigInt(m.suggested) > 0n ? BigInt(m.suggested) : null;
         lastSuggestion = suggested;
         out.push({ ...base, asked: money(m.amount), suggested: suggested === null ? null : money(suggested), label: suggested === null ? 'Declined' : `Suggested ${money(suggested).usdt}` });
+      } else if (m.kind === 'withdraw') {
+        // The operator took back its own open ask; it still counts toward the 3 asks.
+        out.push({ ...base, asked: money(m.amount), label: 'Withdrawn' });
+        lastSuggestion = null;
       } else {
         const asked = askAmount.get(m.ask_no) ?? BigInt(m.amount);
         const full = BigInt(m.amount) === asked;
@@ -370,7 +378,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       DeliveryDisputed: () => ({ kind: 'disputed' }),
       DisputeResolved: (a) => ({ kind: 'ruling', refunded: a.refunded }),
       JobSettled: (a) => ({ kind: 'settled', releasedEarly: money(a.releasedEarly), operatorNet: money(a.operatorNet) }),
-      JobRefunded: (a) => ({ kind: 'refunded', customerAmount: money(a.customerAmount) }),
+      JobRefunded: (a) => ({ kind: 'refunded', customerAmount: money(a.customerAmount), reason: r.refund_reason ?? null }),
       AdvanceWrittenOff: (a) => ({ kind: 'writtenOff', amount: money(a.amount), penalty: a.penalty }),
     };
     for (const e of events) {
@@ -381,6 +389,12 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     out.sort((x, y) => x.block - y.block || x.logIndex - y.logIndex);
     return out;
   }
+
+  /// How many of this operator Agent ID's claimed posted jobs ended in an idle-claim refund: the
+  /// customer took the full price back because the operator had not started work, and nothing
+  /// was released, an hour after claiming. Counted from the index (no contract keeps this).
+  const droppedClaims = (id) =>
+    db.get("SELECT COUNT(*) AS n FROM jobs WHERE operator_id = ? AND posted = 1 AND refund_reason = 'idleClaim'", String(id)).n;
 
   /// The operator's Agent ID record, by the ID snapshotted on the job (the one the cap uses).
   async function operatorRecord(id) {
@@ -411,6 +425,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       settledJobs: Number(settled),
       writeOffs: Number(writeOffs),
       penalties: Number(penalties),
+      droppedClaims: droppedClaims(id),
     };
   }
 
@@ -494,6 +509,42 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     return { reviewEndsAt: iso(reviewEnds), reviewOpen, disputed, inEscrow: money(held), moves, line };
   }
 
+  /// The customer's refund of a claim left idle (spec 19, A15), on a claimed posted job before
+  /// delivery. JobVault lets the customer refund the full price before the deadline when the job
+  /// is still Funded (the operator never called startWork), nothing was released, and
+  /// CLAIM_START_GRACE has passed since the claim. `possibleFrom` is claimedAt + CLAIM_START_GRACE
+  /// read from JobVault; `possibleNow` and `secondsLeft` use the chain's clock. Once work starts,
+  /// or after a release, the customer has the usual remedies only.
+  async function idleClaimRefund(r, now) {
+    if (r.posted !== 1 || r.operator === ZERO_ADDRESS || !ASKING.has(r.status)) return null;
+    const price = `${money(r.price).usdt} USDT`;
+    const remedies =
+      'If nothing is delivered by the deadline, the customer can refund then; if a delivery is junk, the customer can dispute it within 3 days of delivery.';
+    const shut = (line) => ({ by: 'customer', call: 'refund', possibleFrom: null, possibleNow: false, secondsLeft: null, line });
+    if (r.status === 'InProgress') return shut(`Work has started, so the idle-claim refund is no longer possible. ${remedies}`);
+    if (BigInt(r.advance_released) > 0n) return shut(`An amount was released early, so the idle-claim refund is not possible. ${remedies}`);
+    let from;
+    try {
+      const [claimed, k] = await Promise.all([cache(`claimed-at:${r.job_id}`, () => readVault('claimedAt', [r.job_id])), constants()]);
+      from = Number(claimed) + Number(k.CLAIM_START_GRACE);
+    } catch {
+      return shut('JobVault could not be read just now, so when the customer can take an idle-claim refund is unknown.');
+    }
+    const possibleNow = now >= from;
+    let line;
+    if (now >= r.deadline) line = `The deadline has passed with nothing delivered, so the customer can refund now and get the full ${price} back.`;
+    else if (possibleNow) {
+      line =
+        `The operator claimed this job over an hour ago, has not started work, and nothing was released, so the customer can refund now ` +
+        `and get the full ${price} back. Nothing is written off.`;
+    } else {
+      line =
+        'The operator claimed this job and has not started work yet. If work has still not started and nothing is released one hour after ' +
+        `the claim, the customer can refund and get the full ${price} back.`;
+    }
+    return { by: 'customer', call: 'refund', possibleFrom: iso(from), possibleNow, secondsLeft: Math.max(0, from - now), line };
+  }
+
   async function jobDetail(jobId) {
     if (typeof jobId !== 'string' || !isHex(jobId) || jobId.length !== 66) throw new HttpError(400, 'bad_job_id', 'A job ID is 0x + 64 hex characters.');
     const r = db.get('SELECT * FROM jobs WHERE job_id = ?', jobId.toLowerCase());
@@ -537,19 +588,24 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       receipt = { kind, tx: r.ended_tx, txUrl: explorerTx(r.ended_tx), at: iso(r.ended_ts), transfers, steps, paidOut: money(paidOut), addsUpToPrice: paidOut === price };
     }
 
-    const [releasable, operatorRec, customerRec, thread] = await Promise.all([
+    const [releasable, operatorRec, customerRec, thread, idleRefund] = await Promise.all([
       releasableNow(r.job_id),
       operatorRecord(r.operator_id),
       customerRecord(r.customer_id),
       threadOf(r, events, now),
+      idleClaimRefund(r, now),
     ]);
     const live = LIVE.has(r.status);
+    const open = BigInt(r.advance_open_ask) > 0n;
     const negotiation = {
       status: view.advance.status,
       asks: r.advance_asks,
       maxAsks: MAX_ASKS,
       openAsk: money(r.advance_open_ask),
-      openAskNo: BigInt(r.advance_open_ask) > 0n ? r.advance_asks : null,
+      openAskNo: open ? r.advance_asks : null,
+      // withdrawAsk: the operator can take back its own open ask while the job is Funded or
+      // InProgress, also past the deadline. The ask still counts toward the 3.
+      canWithdraw: open && ASKING.has(r.status),
       released: money(released),
       inEscrow: money(live ? price - released : 0n),
       // What each side would end with if the operator walked away now. Only before delivery: a
@@ -557,6 +613,8 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       ifWalkAway: ASKING.has(r.status) ? { customerRecovers: money(price - released), keptByOperator: money(released) } : null,
       // How a delivered job can end, and who can sign each step.
       exits: r.status === 'Delivered' ? deliveredExits(r, now) : null,
+      // A claimed posted job before delivery: the customer's refund of a claim left idle.
+      idleClaimRefund: idleRefund,
       releasableNow: releasable,
       thread,
     };
@@ -721,6 +779,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       settledJobs: Number(settled),
       writeOffs: Number(c.writeOffs),
       penalties: Number(penalties),
+      droppedClaims: droppedClaims(id),
       writeOffsAsCustomer: asCustomer.writeOffs,
       asCustomer,
       rateHistory: history,
@@ -736,6 +795,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     'STARTER_LIMIT', 'LIMIT_STEP', 'MAX_ID_LIMIT', 'MIN_ADVANCE', 'MIN_CREDIT_PRINCIPAL', 'PAIR_CREDIT_CAP',
     'BASE_BPS', 'GROWTH_BPS', 'PENALTY_BPS', 'FLOOR_BPS', 'CAP_BPS', 'MAX_ASKS', 'MIN_RELEASE_BPS', 'MAX_CREDITS_GRANTED',
     'MIN_JOB_PAYMENT', 'MAX_JOB_PAYMENT', 'MIN_DEADLINE_DELAY', 'MAX_DEADLINE_DELAY', 'REVIEW_PERIOD', 'ADMIN_TRANSFER_DELAY', 'MAX_ACTIVE_CLAIMS',
+    'CLAIM_START_GRACE',
   ];
   let constantsOnce = null;
   function constants() {
@@ -772,6 +832,9 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         reviewPeriodSeconds: Number(k.REVIEW_PERIOD),
         adminTransferDelaySeconds: Number(k.ADMIN_TRANSFER_DELAY),
         maxActiveClaims: Number(k.MAX_ACTIVE_CLAIMS),
+        // A claimed posted job the operator has not started, with nothing released, can be
+        // refunded in full by the customer this long after the claim.
+        claimStartGraceSeconds: Number(k.CLAIM_START_GRACE),
       },
       perId: {
         starterLimit: money(k.STARTER_LIMIT),
@@ -792,6 +855,8 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         minReleaseBps: Number(k.MIN_RELEASE_BPS),
         minAdvance: money(k.MIN_ADVANCE),
         releasesPerJob: 1,
+        operatorCanWithdraw: true,
+        withdraw: `The operator can withdraw its own open ask (withdrawAsk) while the job is Funded or InProgress, also after the deadline. No money moves, and the withdrawn ask still counts toward the ${Number(k.MAX_ASKS)} asks a job allows.`,
       },
       formulas: {
         rate: 'max(floorBps, min(capBps, startingRateBps + stepBps × credited settlements) − penaltyBps × penalties)',
@@ -809,23 +874,29 @@ export function createApi({ cfg, db, client, indexer, documents }) {
           { function: 'setPaused', limit: 'Pausing blocks only new risk: new jobs, funding, claims, asks and releases. Every exit and every decline stays open. Unpausing needs the job cap set.' },
           { function: 'setMaxJobPayment', limit: `The per-job price cap, within ${usd(k.MIN_JOB_PAYMENT)} to ${usd(k.MAX_JOB_PAYMENT)} USDT. Applies at once.` },
           { function: 'transferAdmin / acceptAdmin', limit: `Two steps; the new admin can accept only after ${Number(k.ADMIN_TRANSFER_DELAY) / 86400} days. Transferring to the current admin cancels.` },
-          { function: 'resolveDispute', limit: 'Only on a disputed delivery, and only two outcomes: settle the remaining escrow to the operator with no credit, or refund it to the customer and write off any release. It cannot change amounts or payees.' },
+          { function: 'resolveDispute', limit: 'Only on a disputed delivery, and only two outcomes: settle the remaining escrow to the operator with no credit, or refund it to the customer and write off any release. It cannot change amounts or payees, and it cannot rule on a job where the Safe is itself the customer or the operator.' },
           { function: 'refund', limit: 'Only after the deadline and only if the work was never delivered. The money goes only to the customer.' },
           { function: 'cancel / cancelPosted', limit: 'cancel: a job that was never funded; no money moves. cancelPosted: an unclaimed posted job, only after its deadline; the money goes only to the customer.' },
         ],
         cannot: [
-          'ask for, decline or release an early payment',
+          'ask for, decline, release or withdraw an early payment',
           'change a job’s amounts or payees',
           'edit any Agent ID record',
+          'rule on a dispute in a job it is itself a party to, as the customer or the operator',
           'receive tokens from JobVault, unless it is itself a party to a job',
         ],
+        // resolveDispute reverts NotAuthorized when the caller is the job's customer or operator.
+        canRuleAsParty: false,
       },
       signers: {
         release: 'customer',
+        withdraw: 'operator, its own open ask',
         accept: 'customer',
         finalize: 'operator, after the review period passes with no dispute',
-        disputeRuling: 'Safe',
-        refund: 'operator at any time; customer or Safe after the deadline if undelivered',
+        disputeRuling: 'Safe, never on a job where the Safe is the customer or the operator',
+        refund:
+          `operator at any time; customer or Safe after the deadline if undelivered; customer also on a claimed posted job the operator has not started, ` +
+          `with nothing released, ${Number(k.CLAIM_START_GRACE) / 3600} ${Number(k.CLAIM_START_GRACE) === 3600 ? 'hour' : 'hours'} after the claim`,
         cancel: 'customer, operator or Safe, on a job never funded',
         cancelPosted: 'customer at any time; the Safe after the deadline, for an unclaimed post',
       },
@@ -850,7 +921,8 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   /// current-time registry lookup and no cache in the count: an ID that lapses later still
   /// counted when it acted. A call through another contract (a Safe, a smart wallet, a relayer)
   /// has that contract as To and never counts; neither do calls that check no Agent ID (accept,
-  /// decline, refund, dispute, cancel, admin calls).
+  /// decline, withdrawAsk, refund including the idle-claim refund, dispute, cancel, admin calls):
+  /// AdvanceWithdrawn and JobRefunded are not in the list above.
   async function gate() {
     const direct = `SELECT tx_hash, sender, block, ts FROM txs WHERE to_addr = ? AND status = 1 AND ts >= ? AND ts <= ?`;
     const rows = db.all(
@@ -927,8 +999,8 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         "job's customer, AdvanceRequested with that wallet as the job's operator, or AdvanceReleased with that wallet as the job's customer. Each of " +
         'those calls checks the Agent ID registry for that wallet in the same transaction and reverts without an Agent ID, so the contract proved the ' +
         'wallet held an Agent ID at that block. Nothing is looked up now and nothing is cached: an ID that lapses later still counts. Each wallet counts ' +
-        'once, by its first such transaction. Not counted: calls that check no Agent ID (accept, finalize, decline, dispute, refund, cancel, admin ' +
-        'calls), calls that reach JobVault through a Safe, a relayer, a smart-contract wallet or any other contract (the To is then that contract), and ' +
+        'once, by its first such transaction. Not counted: calls that check no Agent ID (accept, finalize, decline, withdraw an ask, dispute, refund, ' +
+        'cancel, admin calls), calls that reach JobVault through a Safe, a relayer, a smart-contract wallet or any other contract (the To is then that contract), and ' +
         'reverted transactions. The handle shown next to an address is read now, for display only.',
       ...indexer.state(),
     };
@@ -942,6 +1014,10 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     for (const r of db.all('SELECT status, COUNT(*) AS n FROM jobs GROUP BY status')) byStatus[r.status] = r.n;
     const byAdvanceStatus = Object.fromEntries(ADVANCE_STATUSES.map((s) => [s, 0]));
     for (const r of db.all('SELECT * FROM jobs')) byAdvanceStatus[rowAdvanceStatus(r, now)] += 1;
+    const byRefundReason = Object.fromEntries(REFUND_REASONS.map((s) => [s, 0]));
+    for (const r of db.all("SELECT refund_reason AS reason, COUNT(*) AS n FROM jobs WHERE status = 'Refunded' GROUP BY refund_reason")) {
+      if (r.reason in byRefundReason) byRefundReason[r.reason] = r.n;
+    }
     const sum = (name, field) =>
       db.all('SELECT args FROM events WHERE name = ?', name).reduce((acc, e) => acc + BigInt(JSON.parse(e.args)[field]), 0n);
     const n = (sql, ...p) => db.get(sql, ...p).n;
@@ -955,7 +1031,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     ]);
     const [paused, escrowed, outstanding, writtenOff] = live;
     return {
-      jobs: { total: Object.values(byStatus).reduce((a, b) => a + b, 0), byStatus, byAdvanceStatus },
+      jobs: { total: Object.values(byStatus).reduce((a, b) => a + b, 0), byStatus, byAdvanceStatus, byRefundReason },
       holdersInteracted: g.count,
       gate: { count: g.count, target: g.target, reached: g.reached },
       advances: {
@@ -963,6 +1039,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         asks: n("SELECT COUNT(*) AS n FROM events WHERE name = 'AdvanceRequested'"),
         declines: n("SELECT COUNT(*) AS n FROM events WHERE name = 'AdvanceDeclined'"),
         declinesWithSuggestion: n("SELECT COUNT(*) AS n FROM events WHERE name = 'AdvanceDeclined' AND json_extract(args, '$.suggested') != '0'"),
+        withdrawals: n("SELECT COUNT(*) AS n FROM events WHERE name = 'AdvanceWithdrawn'"),
         releases: n("SELECT COUNT(*) AS n FROM events WHERE name = 'AdvanceReleased'"),
         releasesInFull: n(
           `SELECT COUNT(*) AS n FROM advance_moves r JOIN advance_moves a

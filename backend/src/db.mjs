@@ -19,7 +19,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-export const SCHEMA_VERSION = '3-jobvault';
+// 4: withdrawn asks (advance_moves kind 'withdraw') and the reason of each refund.
+export const SCHEMA_VERSION = '4-jobvault';
 
 // Rebuilt from the chain whenever the schema version changes.
 const CHAIN_TABLES = ['events', 'jobs', 'advance_moves', 'txs', 'holders'];
@@ -84,6 +85,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   credited INTEGER,
   ended_ts INTEGER,
   ended_tx TEXT,
+  -- Set on a Refunded job: operator, idleClaim, timeout or ruling (see refundReason in indexer.mjs).
+  refund_reason TEXT,
   posted INTEGER NOT NULL DEFAULT 0,
   claimed_ts INTEGER,
   claimed_tx TEXT
@@ -94,15 +97,16 @@ CREATE INDEX IF NOT EXISTS jobs_operator_id ON jobs (operator_id);
 CREATE INDEX IF NOT EXISTS jobs_customer_id ON jobs (customer_id);
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs (created_block DESC);
 
--- The negotiation: one row per ask, decline or release, in chain order. actor is the job's
--- operator (ask) or customer (decline, release); the contract allows no one else. amount is the
--- ask, the declined ask, or the released amount. cap and rate_bps are what the event carried
--- (a decline carries none). outcome, on an ask only: replaced, declined or released once
--- answered; NULL while open (the API shows an unanswered ask past its window as lapsed).
+-- The negotiation: one row per ask, decline, release or withdrawal, in chain order. actor is the
+-- job's operator (ask, withdraw) or customer (decline, release); the contract allows no one else.
+-- amount is the ask, the declined or withdrawn ask, or the released amount. cap and rate_bps are
+-- what the event carried (a decline or a withdrawal carries none). outcome, on an ask only:
+-- replaced, declined, released or withdrawn once closed; NULL while open (the API shows an
+-- unanswered ask past its window as lapsed).
 CREATE TABLE IF NOT EXISTS advance_moves (
   job_id TEXT NOT NULL,
   ask_no INTEGER NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('ask', 'decline', 'release')),
+  kind TEXT NOT NULL CHECK (kind IN ('ask', 'decline', 'release', 'withdraw')),
   actor TEXT NOT NULL,
   amount TEXT NOT NULL,
   suggested TEXT,

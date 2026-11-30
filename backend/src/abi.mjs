@@ -10,6 +10,7 @@ export const VAULT_ABI = parseAbi([
   'function advances(bytes32 jobId) view returns (uint128 openAsk, uint128 released, uint8 asks)',
   'function releasable(bytes32 jobId) view returns ((uint256 cap, uint256 byRate, uint256 headroom, uint256 budget, uint16 rateBps, uint8 asks, uint256 openAsk, uint256 released, uint256 minRelease, uint256 maxRelease, uint8 askBlocker, uint8 releaseBlocker))',
   'function activeClaims(uint256 agentId) view returns (uint256)',
+  'function claimedAt(bytes32 jobId) view returns (uint64)',
   'function agentIdOf(address account) view returns (uint256)',
   // ── vault state and admin ──
   'function paused() view returns (bool)',
@@ -44,6 +45,7 @@ export const VAULT_ABI = parseAbi([
   'function REVIEW_PERIOD() view returns (uint256)',
   'function ADMIN_TRANSFER_DELAY() view returns (uint256)',
   'function MAX_ACTIVE_CLAIMS() view returns (uint256)',
+  'function CLAIM_START_GRACE() view returns (uint256)',
   'function BASE_BPS() view returns (uint16)',
   'function GROWTH_BPS() view returns (uint16)',
   'function PENALTY_BPS() view returns (uint16)',
@@ -76,6 +78,7 @@ export const VAULT_ABI = parseAbi([
   // ── events: the early release and credit ──
   'event AdvanceRequested(bytes32 indexed jobId, uint256 indexed operatorId, uint8 askNo, uint256 amount, uint256 cap, uint16 rateBps, bytes32 noteHash)',
   'event AdvanceDeclined(bytes32 indexed jobId, uint256 indexed customerId, uint8 askNo, uint256 asked, uint256 suggested, bytes32 noteHash)',
+  'event AdvanceWithdrawn(bytes32 indexed jobId, uint256 indexed operatorId, uint8 askNo, uint256 amount)',
   'event AdvanceReleased(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, uint8 askNo, uint256 amount, uint256 cap, uint16 rateBps, bytes32 noteHash)',
   'event AdvanceSettled(bytes32 indexed jobId, uint256 indexed operatorId, uint256 amount)',
   'event AdvanceWrittenOff(bytes32 indexed jobId, uint256 indexed operatorId, uint256 indexed customerId, uint256 amount, bool penalty)',

@@ -10,8 +10,12 @@
 // checks that the merchant's receipt hash equals the one the skill's helper CLI computes.
 // Then: claimable is false while paused or above the job cap; a wallet contract releases on two
 // jobs and settles both in single transactions, and each job's receipt and rate change are its
-// own; delivered jobs show their exits, not walk-away numbers; the index stops at a finalized
-// block when asked to, and drops a block that a reorg removed.
+// own; delivered jobs show their exits, not walk-away numbers. Round 2 of the contract: the
+// operator withdraws its own ask and asks again, a claim left idle is refunded by the customer
+// (also through a wallet contract) and counts as a dropped claim, every refund carries its
+// reason, and neither a withdrawal nor a refund qualifies a sender for the gate. Last, the index
+// stops at a finalized block when asked to, and drops blocks that a reorg removed, including a
+// withdrawal.
 //
 // Needs `forge build` in ../contracts, `npm install` in ../skills/floatline, and anvil and
 // forge (foundry).
@@ -470,7 +474,7 @@ async function main() {
     await write(vault, 'refund', [job2], operator);
     d2 = await job(job2);
     assert.equal(d2.advance.status, 'WrittenOff');
-    assert.deepEqual([d2.refund.customerAmount.usdt, d2.refund.writtenOff.usdt, d2.refund.penalty], ['1.80', '1.20', true]);
+    assert.deepEqual([d2.refund.customerAmount.usdt, d2.refund.writtenOff.usdt, d2.refund.penalty, d2.refund.reason], ['1.80', '1.20', true, 'operator']);
     assert.deepEqual(
       d2.negotiation.thread.map((t) => (t.type === 'move' ? t.label : t.kind)),
       ['funded', 'Replaced', 'Ask #2', 'Released part', 'refunded', 'writtenOff'],
@@ -545,7 +549,8 @@ async function main() {
     await write(vault, 'refund', [job4], customer); // undelivered after the deadline: the customer takes the escrow back
     d4 = await job(job4);
     assert.equal(d4.advance.status, 'NoRelease');
-    assert.deepEqual([d4.refund.customerAmount.usdt, d4.refund.writtenOff.usdt], ['2.00', '0.00']);
+    assert.deepEqual([d4.refund.customerAmount.usdt, d4.refund.writtenOff.usdt, d4.refund.reason], ['2.00', '0.00', 'timeout']);
+    assert.equal(d4.negotiation.thread.find((t) => t.kind === 'refunded').reason, 'timeout');
     ok('display status: Lapsed at the deadline (release refused), a decline still works, then NoRelease');
 
     // ── posted jobs: the customer posts and escrows in one step, another holder claims ──
@@ -757,8 +762,10 @@ async function main() {
       [stats.jobs.byStatus.Accepted, stats.jobs.byStatus.Refunded, stats.jobs.byStatus.Cancelled, stats.jobs.byStatus.Funded, stats.jobs.byStatus.Posted],
       [6, 2, 2, 1, 0],
     );
-    assert.deepEqual(stats.jobs.byAdvanceStatus, { None: 4, Asked: 0, Declined: 0, Released: 0, Settled: 3, WrittenOff: 1, Lapsed: 0, NoRelease: 3 });
+    assert.deepEqual(stats.jobs.byAdvanceStatus, { None: 4, Asked: 0, Declined: 0, Withdrawn: 0, Released: 0, Settled: 3, WrittenOff: 1, Lapsed: 0, NoRelease: 3 });
+    assert.deepEqual(stats.jobs.byRefundReason, { operator: 1, idleClaim: 0, timeout: 1, ruling: 0 });
     const a = stats.advances;
+    assert.equal(a.withdrawals, 0);
     assert.deepEqual(
       [a.jobsWithAsk, a.asks, a.declines, a.declinesWithSuggestion, a.releases, a.releasesInFull, a.settled, a.writtenOff, a.penalties],
       [7, 10, 4, 1, 4, 3, 3, 1, 1],
@@ -830,6 +837,17 @@ async function main() {
     assert.deepEqual([rules.negotiation.maxAsks, rules.negotiation.minReleaseBps, rules.negotiation.releasesPerJob], [3, 2500, 1]);
     assert.deepEqual(rules.safe.powers.map((p) => p.function), ['setPaused', 'setMaxJobPayment', 'transferAdmin / acceptAdmin', 'resolveDispute', 'refund', 'cancel / cancelPosted']);
     assert.equal(rules.fees, 'Floatline charges no protocol fee; each user pays BSC network gas.');
+    // Round 2 (spec 19, A15 to A17): the claim start grace read from JobVault, the operator's
+    // withdrawal of its own ask, and no ruling by a Safe that is a party to the job.
+    assert.equal(rules.jobVault.claimStartGraceSeconds, Number(await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'CLAIM_START_GRACE' })));
+    assert.equal(rules.jobVault.claimStartGraceSeconds, 3600);
+    assert.deepEqual([rules.negotiation.operatorCanWithdraw, rules.signers.withdraw], [true, 'operator, its own open ask']);
+    assert.match(rules.negotiation.withdraw, /^The operator can withdraw its own open ask \(withdrawAsk\) while the job is Funded or InProgress, also after the deadline\..*counts toward the 3 asks/);
+    assert.match(rules.signers.refund, /customer also on a claimed posted job the operator has not started, with nothing released, 1 hour after the claim$/);
+    assert.equal(rules.safe.canRuleAsParty, false);
+    assert.ok(rules.safe.cannot.includes('rule on a dispute in a job it is itself a party to, as the customer or the operator'));
+    assert.match(rules.safe.powers.find((p) => p.function === 'resolveDispute').limit, /cannot rule on a job where the Safe is itself the customer or the operator\.$/);
+    assert.equal(rules.signers.disputeRuling, 'Safe, never on a job where the Safe is the customer or the operator');
     const moved = await fetch(`${BASE}/api/pool`, { redirect: 'manual' });
     assert.equal(moved.status, 301);
     assert.equal(new URL(moved.headers.get('location'), BASE).pathname, '/api/rules');
@@ -936,6 +954,176 @@ async function main() {
     assert.deepEqual([(await job(quiet)).status, (await job(quiet)).negotiation.exits], ['Accepted', null]);
     ok('delivered jobs: no walk-away numbers; accept, dispute in the review period, finalize after 3 silent days, and a dispute holds the escrow');
 
+    // ── round 2: the operator withdraws its own ask (spec 19, A16) ──
+    await write(usdt, 'mint', [customer, u('20')], admin);
+    const moveLabels = (d) => d.negotiation.thread.map((t) => (t.type === 'move' ? t.label : t.kind));
+    const { id: wd } = await fundedJob(60, operator, customer, '3');
+    await ask(wd, '1');
+    let dwd = await job(wd);
+    assert.deepEqual([dwd.advance.status, dwd.negotiation.openAskNo, dwd.negotiation.canWithdraw], ['Asked', 1, true]);
+    const withdrawTx = await write(vault, 'withdrawAsk', [wd, 1], operator);
+    dwd = await job(wd);
+    assert.deepEqual(
+      [dwd.advance.status, dwd.negotiation.status, dwd.advance.asks, dwd.negotiation.openAsk.usdt, dwd.negotiation.openAskNo, dwd.negotiation.canWithdraw],
+      ['Withdrawn', 'Withdrawn', 1, '0.00', null, false],
+    );
+    assert.deepEqual([dwd.negotiation.releasableNow.askBlocker, dwd.negotiation.releasableNow.releaseBlocker], [0, 8]);
+    assert.deepEqual(moveLabels(dwd), ['funded', 'Ask #1', 'Withdrawn']);
+    const [wAsk, wMove] = dwd.negotiation.thread.filter((t) => t.type === 'move');
+    assert.equal(wAsk.outcome, 'withdrawn');
+    assert.deepEqual(
+      [wMove.kind, wMove.role, wMove.actor.address, wMove.actor.agentId, wMove.askNo, wMove.amount.usdt, wMove.asked.usdt, wMove.cap, wMove.rateBps, wMove.note.status, wMove.tx],
+      ['withdraw', 'operator', operator, 'alice.ai', 1, '1.00', '1.00', null, null, 'none', withdrawTx.transactionHash],
+    );
+    assert.deepEqual(dwd.timeline.map((e) => e.event).slice(-2), ['AdvanceRequested', 'AdvanceWithdrawn']);
+    assert.deepEqual((await get('/api/jobs?advance=withdrawn')).body.jobs.map((j) => j.jobId), [wd]);
+    await assert.rejects(simulate(vault, 'releaseAdvance', [wd, 1, u('1'), ZERO_HASH], customer), /NoOpenAsk/);
+    ok('withdraw: the operator takes back its open ask; status Withdrawn, a withdraw move in the thread, nothing left to release');
+
+    // Asked again after the withdrawal: declined with a suggestion, asked a third time, released.
+    await ask(wd, '0.8');
+    dwd = await job(wd);
+    assert.deepEqual([dwd.advance.status, dwd.negotiation.openAskNo, dwd.negotiation.canWithdraw], ['Asked', 2, true]);
+    await decline(wd, 2, '0.6');
+    assert.equal((await job(wd)).advance.status, 'Declined'); // the last move is the customer's decline
+    await ask(wd, '0.6');
+    await release(wd, 3, '0.6');
+    dwd = await job(wd);
+    assert.equal(dwd.advance.status, 'Released');
+    assert.deepEqual(moveLabels(dwd), ['funded', 'Ask #1', 'Withdrawn', 'Ask #2', 'Suggested 0.60', 'Accepted the suggestion', 'Released all']);
+    assert.deepEqual(dwd.negotiation.thread.filter((t) => t.kind === 'ask').map((t) => t.outcome), ['withdrawn', 'declined', 'released']);
+    // A decline, then the next ask withdrawn: Withdrawn, the last move. withdrawAsk has no
+    // deadline check, so an ask that lapsed at the deadline can still be withdrawn.
+    const { id: wd2 } = await fundedJob(61, operator, customer, '3', '3', await deadlineIn(3600 + 60));
+    await ask(wd2, '0.5');
+    await decline(wd2, 1, '0');
+    assert.equal((await job(wd2)).advance.status, 'Declined');
+    await ask(wd2, '0.5');
+    await write(vault, 'withdrawAsk', [wd2, 2], operator);
+    assert.equal((await job(wd2)).advance.status, 'Withdrawn');
+    await ask(wd2, '0.4');
+    await skip(3700);
+    let dwd2 = await job(wd2);
+    assert.deepEqual([dwd2.advance.status, dwd2.negotiation.canWithdraw, dwd2.negotiation.releasableNow.askBlocker], ['Lapsed', true, 3]);
+    await write(vault, 'withdrawAsk', [wd2, 3], operator);
+    dwd2 = await job(wd2);
+    assert.deepEqual([dwd2.advance.status, dwd2.advance.asks, dwd2.negotiation.canWithdraw], ['Withdrawn', 3, false]);
+    assert.deepEqual(dwd2.negotiation.thread.filter((t) => t.kind === 'ask').map((t) => t.outcome), ['declined', 'withdrawn', 'withdrawn']);
+    ok('withdraw: asked again after a withdrawal and released; Declined and Withdrawn follow the last move; a lapsed ask can still be withdrawn');
+
+    // ── round 2: a claim left idle (spec 19, A15) ──
+    // erin claims carol's posted job and asks, but never starts work. An hour after the claim
+    // the customer can take the full price back.
+    const claimedAtOf = async (id) => Number(await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'claimedAt', args: [id] }));
+    const idle = await postedIdOf(customer, salt(62));
+    await write(usdt, 'approve', [vault.address, u('3')], customer);
+    await write(vault, 'postJob', [salt(62), u('3'), u('3'), terms, await deadlineIn(86400)], customer);
+    const idleClaimed = await write(vault, 'claimJob', [idle, terms], claimer);
+    const claimTs = Number((await pub.getBlock({ blockNumber: idleClaimed.blockNumber })).timestamp);
+    assert.equal(await claimedAtOf(idle), claimTs);
+    const graceEnds = new Date((claimTs + 3600) * 1000).toISOString();
+    await ask(idle, '1', ZERO_HASH, claimer);
+    let di = await job(idle);
+    let ir = di.negotiation.idleClaimRefund;
+    assert.deepEqual([ir.by, ir.call, ir.possibleFrom, ir.possibleNow], ['customer', 'refund', graceEnds, false]);
+    assert.ok(ir.secondsLeft > 3500 && ir.secondsLeft <= 3600, `secondsLeft ${ir.secondsLeft}`);
+    assert.match(ir.line, /If work has still not started and nothing is released one hour after the claim, the customer can refund and get the full 3\.00 USDT back\.$/);
+    assert.equal(di.negotiation.canWithdraw, true);
+    await assert.rejects(simulate(vault, 'refund', [idle], customer), /NotAuthorized/); // JobVault agrees: not yet
+    await skip(3600);
+    ir = (await job(idle)).negotiation.idleClaimRefund;
+    assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.secondsLeft], [graceEnds, true, 0]);
+    assert.match(ir.line, /the customer can refund now and get the full 3\.00 USDT back\. Nothing is written off\.$/);
+    await simulate(vault, 'refund', [idle], customer); // and now it would pass
+
+    // The operator withdraws its ask, then the customer refunds. Neither call reads the registry,
+    // so a window holding only these two transactions counts nobody (A7).
+    await skip(10); // the last transaction before these two is at least 10 seconds older
+    const idleWithdrawn = await write(vault, 'withdrawAsk', [idle, 1], claimer);
+    const idleRefunded = await write(vault, 'refund', [idle], customer);
+    const tsOf = async (receipt) => Number((await pub.getBlock({ blockNumber: receipt.blockNumber })).timestamp);
+    const [windowFrom, windowTo] = [await tsOf(idleWithdrawn), await tsOf(idleRefunded)];
+    di = await job(idle);
+    assert.deepEqual(
+      [di.status, di.refund.reason, di.refund.customerAmount.usdt, di.refund.writtenOff.usdt, di.refund.penalty, di.advance.status],
+      ['Refunded', 'idleClaim', '3.00', '0.00', false, 'NoRelease'],
+    );
+    assert.equal(di.negotiation.idleClaimRefund, null);
+    assert.deepEqual(moveLabels(di), ['funded', 'Ask #1', 'Withdrawn', 'refunded']);
+    assert.equal(di.negotiation.thread.at(-1).reason, 'idleClaim');
+    assert.equal(di.records.operator.droppedClaims, 1);
+    assert.equal((await get(`/api/credit/${claimer}`)).body.droppedClaims, 1);
+    assert.equal((await get(`/api/credit/${operator}`)).body.droppedClaims, 0);
+    ok('idle claim: refundable from claimedAt + 1 hour by the chain clock, refunded in full by the customer, reason idleClaim, one dropped claim');
+
+    const inWindow = await createApi({ cfg: { ...cfg, windowStart: windowFrom, windowEnd: windowTo }, db: built.db, client: built.client, indexer: built.indexer, documents: built.documents }).gate();
+    assert.deepEqual([inWindow.count, inWindow.sendersNotCounted, inWindow.holders], [0, 2, []]); // erin withdrew, carol refunded
+    assert.match(inWindow.method, /decline, withdraw an ask, dispute, refund/);
+    ok('gate: withdrawing an ask and refunding an idle claim never read the registry, so neither qualifies its sender');
+
+    // Claimed again (the refund freed erin's one claim slot) and started at once: from then on
+    // there is no idle-claim refund, only the deadline and a dispute.
+    const busy = await postedIdOf(customer, salt(63));
+    await write(usdt, 'approve', [vault.address, u('3')], customer);
+    await write(vault, 'postJob', [salt(63), u('3'), u('3'), terms, await deadlineIn(86400)], customer);
+    await write(vault, 'claimJob', [busy, terms], claimer);
+    ir = (await job(busy)).negotiation.idleClaimRefund;
+    assert.deepEqual([ir.possibleFrom, ir.possibleNow], [new Date(((await claimedAtOf(busy)) + 3600) * 1000).toISOString(), false]);
+    await write(vault, 'startWork', [busy], claimer);
+    await skip(3600);
+    ir = (await job(busy)).negotiation.idleClaimRefund;
+    assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.secondsLeft], [null, false, null]);
+    assert.equal(
+      ir.line,
+      'Work has started, so the idle-claim refund is no longer possible. If nothing is delivered by the deadline, the customer can refund then; ' +
+        'if a delivery is junk, the customer can dispute it within 3 days of delivery.',
+    );
+    await assert.rejects(simulate(vault, 'refund', [busy], customer), /NotAuthorized/);
+    await write(vault, 'refund', [busy], claimer); // erin gives the job back herself
+    const dbusy = await job(busy);
+    assert.deepEqual([dbusy.refund.reason, dbusy.records.operator.droppedClaims], ['operator', 1]);
+
+    // frank claims, has 1.00 released and does nothing: a release closes the idle-claim refund
+    // too. After the deadline the Safe refunds: a timeout, and the release is written off.
+    const paid = await postedIdOf(customer, salt(64));
+    await write(usdt, 'approve', [vault.address, u('3')], customer);
+    await write(vault, 'postJob', [salt(64), u('3'), u('3'), terms, await deadlineIn(2 * 3600 + 60)], customer);
+    await write(vault, 'claimJob', [paid, terms], frank);
+    await ask(paid, '1', ZERO_HASH, frank);
+    await release(paid, 1, '1');
+    await skip(3600);
+    ir = (await job(paid)).negotiation.idleClaimRefund;
+    assert.deepEqual([ir.possibleFrom, ir.possibleNow], [null, false]);
+    assert.match(ir.line, /^An amount was released early, so the idle-claim refund is not possible\. If nothing is delivered by the deadline/);
+    await assert.rejects(simulate(vault, 'refund', [paid], customer), /NotAuthorized/);
+    await skip(3800);
+    await write(vault, 'refund', [paid], admin);
+    const dpaid = await job(paid);
+    assert.deepEqual([dpaid.refund.reason, dpaid.refund.writtenOff.usdt, dpaid.records.operator.droppedClaims], ['timeout', '1.00', 0]);
+
+    // A customer that is a wallet contract: the refund's From is whoever relays the batch, but
+    // JobVault sees the wallet, which is the customer. dora's claim sat idle.
+    await write(usdt, 'mint', [bw.address, u('2')], admin);
+    const viaWallet = await postedIdOf(bw.address, salt(65));
+    await batch([approveCall('2'), vaultCall('postJob', [salt(65), u('2'), u('2'), terms, await deadlineIn(86400)])]);
+    await write(vault, 'claimJob', [viaWallet, terms], dora);
+    await skip(3600);
+    const walletRefund = await batch([vaultCall('refund', [viaWallet])]);
+    assert.equal(getAddress((await pub.getTransaction({ hash: walletRefund.transactionHash })).from), relayer);
+    const dvw = await job(viaWallet);
+    assert.deepEqual([dvw.refund.reason, dvw.refund.customerAmount.usdt, dvw.records.operator.droppedClaims], ['idleClaim', '2.00', 1]);
+
+    // The Safe rules on the disputed delivery from above.
+    await write(vault, 'resolveDispute', [fought, true], admin);
+    const dfought = await job(fought);
+    assert.deepEqual([dfought.refund.reason, dfought.negotiation.thread.find((t) => t.kind === 'refunded').reason], ['ruling', 'ruling']);
+
+    const s2 = (await get('/api/stats')).body;
+    assert.deepEqual(s2.jobs.byRefundReason, { operator: 2, idleClaim: 2, timeout: 2, ruling: 1 });
+    assert.equal(s2.advances.withdrawals, 4);
+    assert.equal(s2.jobs.byAdvanceStatus.Withdrawn, 1); // wd2
+    ok('idle claim gone once work starts or after a release; refund reasons: operator, idleClaim (also via a wallet contract), timeout by the Safe, ruling');
+
     // ── before deployment: merchant works, API says so ──
     const bareConfig = join(dir, 'bare.json');
     writeFileSync(bareConfig, JSON.stringify({ ...fileConfig, jobVault: '0x0000000000000000000000000000000000000000' }));
@@ -1013,6 +1201,30 @@ async function main() {
     await settleSync();
     assert.deepEqual(rowsOf([], []), intact);
     ok('an interrupted sync: rows past the saved block are dropped and their blocks read again');
+
+    // A reorg that removes a withdrawal. The ask it closed sits more than REORG_WINDOW blocks
+    // back, outside the rows that are deleted, so the job and its negotiation must be rebuilt
+    // from the events that remain: the ask is open again, exactly as before the withdrawal.
+    const { id: rw } = await fundedJob(70, operator, customer, '3');
+    await ask(rw, '0.5');
+    await mine(Number(REORG_WINDOW) + 6);
+    await settleSync();
+    const beforeWithdraw = rowsOf([], []);
+    const snapW = await rpc('evm_snapshot');
+    const lostWithdraw = await write(vault, 'withdrawAsk', [rw, 1], operator);
+    await settleSync();
+    assert.equal((await get(`/api/jobs/${rw}`)).body.advance.status, 'Withdrawn');
+    assert.equal(await rpc('evm_revert', [snapW]), true);
+    const fillId = await jobIdOf(operator, salt(71));
+    const fillTx = await write(vault, 'createJob', [salt(71), customer, operator, u('2'), u('2'), terms, await deadlineIn(86400)], operator);
+    assert.equal(fillTx.blockNumber, lostWithdraw.blockNumber);
+    await settleSync();
+    const drw = (await get(`/api/jobs/${rw}`)).body;
+    assert.deepEqual([drw.advance.status, drw.negotiation.openAskNo, drw.negotiation.canWithdraw], ['Asked', 1, true]);
+    assert.deepEqual(drw.negotiation.thread.filter((t) => t.type === 'move').map((t) => [t.kind, t.outcome]), [['ask', 'open']]);
+    assert.equal(built.db.get("SELECT COUNT(*) AS n FROM advance_moves WHERE kind = 'withdraw' AND job_id = ?", rw.toLowerCase()).n, 0);
+    assert.deepEqual(rowsOf([fillId.toLowerCase()], [fillTx.transactionHash]), beforeWithdraw);
+    ok('reorg: a withdrawal that left the chain is undone; the ask it closed is open again and every row is rebuilt as it was');
 
     console.log(`\nall ${step} checks passed`);
   } finally {

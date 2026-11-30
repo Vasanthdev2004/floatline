@@ -169,16 +169,18 @@ export const QUESTIONS = {
 
   negotiation: {
     title: 'How do asks for an early release end?',
-    deliverable: 'Every ask so far and how it ended: released in full, released in part, declined (with or without a suggestion), replaced, or still open.',
-    criteria: ['every AdvanceRequested event is listed', 'each ask matched to the decline or release that answered it'],
+    deliverable:
+      'Every ask so far and how it ended: released in full, released in part, declined (with or without a suggestion), withdrawn by the operator, replaced, or still open.',
+    criteria: ['every AdvanceRequested event is listed', 'each ask matched to the decline, release or withdrawal that closed it'],
     async answer(c) {
       const asks = c.of('AdvanceRequested');
       const key = (e) => `${e.args.jobId}:${e.args.askNo}`;
       const declined = new Map(c.of('AdvanceDeclined').map((e) => [key(e), e]));
       const released = new Map(c.of('AdvanceReleased').map((e) => [key(e), e]));
+      const withdrawn = new Set(c.of('AdvanceWithdrawn').map(key));
       const next = new Map();
       for (const e of asks) next.set(`${e.args.jobId}:${e.args.askNo - 1}`, e);
-      const counts = { full: 0, part: 0, suggest: 0, plain: 0, replaced: 0, open: 0 };
+      const counts = { full: 0, part: 0, suggest: 0, plain: 0, withdrawn: 0, replaced: 0, open: 0 };
       const rows = asks.map((e) => {
         const r = released.get(key(e));
         const d = declined.get(key(e));
@@ -191,6 +193,10 @@ export const QUESTIONS = {
           const s = BigInt(d.args.suggested);
           counts[s > 0n ? 'suggest' : 'plain']++;
           end = s > 0n ? `declined, suggested ${usd(s)}` : 'declined';
+        } else if (withdrawn.has(key(e))) {
+          // checked before the next ask: an operator can withdraw an ask and then ask again
+          counts.withdrawn++;
+          end = 'withdrawn by the operator';
         } else if (next.has(key(e))) {
           counts.replaced++;
           end = 'replaced by a new ask';
@@ -204,9 +210,12 @@ export const QUESTIONS = {
         answer:
           asks.length === 0
             ? 'No operator has asked for an early release yet.'
-            : `${plural(asks.length, 'ask')} so far. Customers released ${counts.full} in full and ${counts.part} in part, declined ${counts.suggest + counts.plain} (${counts.suggest} with a lower figure they would release), ${counts.replaced} ${counts.replaced === 1 ? 'was' : 'were'} replaced by a new ask, and ${counts.open} ${counts.open === 1 ? 'was' : 'were'} not answered. Every ask was within the cap JobVault computed at that block.`,
+            : `${plural(asks.length, 'ask')} so far. Customers released ${counts.full} in full and ${counts.part} in part, declined ${counts.suggest + counts.plain} (${counts.suggest} with a lower figure they would release), operators withdrew ${counts.withdrawn}, ${counts.replaced} ${counts.replaced === 1 ? 'was' : 'were'} replaced by a new ask, and ${counts.open} ${counts.open === 1 ? 'was' : 'were'} not answered. Every ask was within the cap JobVault computed at that block.`,
         data: table(['Job', 'Ask', 'Amount', 'Cap then', 'Rate then', 'How it ended'], rows),
-        method: ['Listed every `AdvanceRequested` event with its cap and rate.', 'Matched each to the `AdvanceDeclined` or `AdvanceReleased` with the same job and ask number, or to the next ask on the job.'],
+        method: [
+          'Listed every `AdvanceRequested` event with its cap and rate.',
+          'Matched each to the `AdvanceDeclined`, `AdvanceReleased` or `AdvanceWithdrawn` with the same job and ask number, or to the next ask on the job.',
+        ],
         limits: ['An unanswered ask lapses at delivery or at the deadline; this table does not tell those apart.'],
       };
     },

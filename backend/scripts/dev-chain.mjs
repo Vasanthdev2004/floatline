@@ -75,9 +75,10 @@ const skip = async (seconds) => {
 // period), then the live jobs. op and cust name accounts from main(). A posted job is posted by
 // its customer with the price escrowed, and op is whoever claims it (none: nobody has yet).
 //
-// talk is the negotiation, run right after the job is funded or claimed: the operator asks, and
-// the customer declines (plain, or with a lower figure) or releases all or part of the ask. Each
-// move may carry a note; publish: false leaves a note's hash on chain with the file unpublished.
+// talk is the negotiation, run right after the job is funded or claimed: the operator asks (and
+// may withdraw its open ask), and the customer declines (plain, or with a lower figure) or
+// releases all or part of the ask. An ask, decline or release may carry a note; publish: false
+// leaves a note's hash on chain with the file unpublished. A withdrawal carries no note.
 // Every operator starts at a 50% rate and a 1.80 USDT limit; the comments give the cap at the ask.
 const PLAN = [
   // tidewright: released in full, then accepted. Credited (first settlement with harborlane): 50% to 55%.
@@ -170,12 +171,35 @@ const PLAN = [
   { posted: true, op: 'opC', cust: 'custB', price: '3', budget: '1', end: 'funded' }, // claimed by quillbyte
   { posted: true, cust: 'custA', price: '4', budget: '1.5', end: 'created' }, // open to claim
   { posted: true, cust: 'custC', price: '2.5', end: 'created' }, // open to claim
+  // ── the latest moves ──
+  // ledgerfox asks, then withdraws its own ask, asks again for less, has that released, and is
+  // accepted. Not credited: the release is under 1 USDT.
+  {
+    op: 'opB', cust: 'custC', price: '3', expense: '0.2', end: 'accepted', // cap 1.50
+    talk: [
+      { ask: '1.40', note: 'Asking 1.40 for two data pulls before I start.' },
+      { withdraw: true }, // the second pull turned out to be free
+      { ask: '0.90', note: 'One paid pull is enough after all: 0.90.' },
+      { release: '0.90', note: 'Released in full.' },
+    ],
+  },
+  // ledgerfox claims harborlane's posted job and never starts work. More than an hour after the
+  // claim, harborlane takes the full price back: an idle-claim refund, nothing written off, and
+  // one dropped claim on ledgerfox's record.
+  { posted: true, op: 'opB', cust: 'custA', price: '2.5', end: 'idle-refund' },
+  // northpier claims maplequay's posted job last of all and has not started: the hour after
+  // which maplequay could take the price back is still running (see TAIL below).
+  { posted: true, op: 'opD', cust: 'custB', price: '3', budget: '1.5', end: 'funded' },
 ];
+// How long the clock runs on after the last step, so the claim just above is part way into its
+// hour: the API's idleClaimRefund on that job shows about 40 minutes to go.
+const TAIL = 20 * 60;
 
 // The question each job's customer asks (demo-reports.mjs), in plan order. A delivered job's
 // report is worked out from the chain at the moment it is delivered, so later answers see more.
 const QUESTION = ['rules', 'settled', 'releases', 'writeoffs', 'negotiation', 'rates', 'writeoffs', 'timing', 'settled', 'escrow', 'posted',
-  'negotiation', 'escrow', 'timing', 'releases', 'rates', 'rules', 'settled', 'posted', 'releases', 'escrow'];
+  'negotiation', 'escrow', 'timing', 'releases', 'rates', 'rules', 'settled', 'posted', 'releases', 'escrow',
+  'negotiation', 'posted', 'timing'];
 PLAN.forEach((spec, i) => (spec.q = QUESTION[i]));
 
 // The steps a job takes to reach its end state, in order. The negotiation (talk) runs after
@@ -193,13 +217,14 @@ const STEPS = {
   finalized: [...WORK, 'finalize'],
   disputed: [...WORK, 'dispute'],
   'disputed-refund': [...WORK, 'dispute', 'rule'],
+  'idle-refund': ['create', 'fund', 'idle-refund'], // posted: post, claim, then the customer's refund
 };
 const stepsOf = (spec) =>
   STEPS[spec.end]
     .flatMap((s) => (spec.posted && s === 'create' ? ['post'] : spec.posted && s === 'fund' ? ['claim'] : [s]))
     .filter((s) => s !== 'expense' || spec.expense)
     .flatMap((s) => (s === 'fund' || s === 'claim' ? [s, ...(spec.talk ?? []).map((m) => ({ move: m }))] : [s]));
-const kindOf = (m) => (m.ask ? 'ask' : m.decline ? 'decline' : 'release');
+const kindOf = (m) => (m.ask ? 'ask' : m.decline ? 'decline' : m.withdraw ? 'withdraw' : 'release');
 
 // How long before each step, in seconds, so a job page's timeline reads like real work: funded a
 // few minutes after it was posted, an ask soon after, an answer some minutes later, delivered an
@@ -216,6 +241,7 @@ function pause(step, i) {
     case 'expense': return spread(600, 1200, 97);
     case 'deliver': return spread(2400, 3600, 389);
     case 'finalize': return 3 * 86400 + 60; // the review period has to run out first
+    case 'idle-refund': return 3600 + spread(300, 1200, 97); // JobVault.CLAIM_START_GRACE has to pass first
     case 'rule': return spread(7200, 3600, 263);
     default: return spread(900, 2700, 211); // accept, refund, dispute, cancel
   }
@@ -223,8 +249,8 @@ function pause(step, i) {
 
 async function main() {
   // Start the chain in the past by every pause the plan takes, so after the demo moves the clock
-  // forward every job is dated before now, the last step about an hour ago.
-  const planned = PLAN.reduce((t, spec, i) => t + stepsOf(spec).reduce((a, s) => a + pause(s, i), 0), 0);
+  // forward every job is dated before now, the last step about an hour and TAIL ago.
+  const planned = PLAN.reduce((t, spec, i) => t + stepsOf(spec).reduce((a, s) => a + pause(s, i), 0), 0) + TAIL;
   const genesis = Math.floor(Date.now() / 1000) - planned - 3600;
   const anvil = spawn(findAnvil(), ['--port', String(ANVIL_PORT), '--silent', '--timestamp', String(genesis)], { stdio: 'ignore' });
   const stop = () => {
@@ -264,7 +290,7 @@ async function main() {
   const iso = async () => new Date((await now()) * 1000).toISOString();
 
   const who = { opA, opB, opC, opD, custA, custB, custC };
-  const tally = { asks: 0, declines: 0, suggestions: 0, releases: 0, notes: 0, unpublished: 0 };
+  const tally = { asks: 0, declines: 0, suggestions: 0, releases: 0, withdrawals: 0, notes: 0, unpublished: 0 };
 
   /// Run one job of the plan through its steps, the clock moved forward before each one.
   async function job(spec, i) {
@@ -283,6 +309,12 @@ async function main() {
         // One negotiation move, with its note file hashed into the event.
         const m = step.move;
         const move = kindOf(m);
+        if (move === 'withdraw') {
+          // The operator takes back its own open ask. AdvanceWithdrawn carries no note.
+          await write(vault, 'withdrawAsk', [id, askNo], op);
+          tally.withdrawals++;
+          continue;
+        }
         if (move === 'ask') {
           askNo += 1;
           asked = m.ask;
@@ -351,6 +383,7 @@ async function main() {
         case 'accept': await write(vault, 'acceptDelivery', [id], cust); break;
         case 'finalize': await write(vault, 'finalizeDelivery', [id], op); break;
         case 'refund': await write(vault, 'refund', [id], op); break;
+        case 'idle-refund': await write(vault, 'refund', [id], cust); break; // the customer, on a claim left idle
         case 'dispute': await write(vault, 'dispute', [id], cust); break;
         case 'rule': await write(vault, 'resolveDispute', [id, spec.end === 'disputed-refund'], admin); break;
       }
@@ -363,6 +396,7 @@ async function main() {
     const id = await job(spec, i);
     if (spec.posted && spec.end === 'created') lastPosted = id;
   }
+  await skip(TAIL);
   // A wallet with no Agent ID tries and fails to create a job and to claim one; it must not
   // appear anywhere.
   const junk = keccak256(toBytes('no-agent-id-terms'));
@@ -404,7 +438,7 @@ async function main() {
 
   const ends = PLAN.reduce((m, s) => ((m[s.end] = (m[s.end] ?? 0) + 1), m), {});
   const settled = (ends.accepted ?? 0) + (ends.finalized ?? 0);
-  const refunded = (ends['walked-away'] ?? 0) + (ends['disputed-refund'] ?? 0);
+  const refunded = (ends['walked-away'] ?? 0) + (ends['disputed-refund'] ?? 0) + (ends['idle-refund'] ?? 0);
   const ended = settled + refunded + (ends.cancelled ?? 0) + (ends.withdrawn ?? 0);
   console.log(`\nFloatline local demo is running. Nothing here is on a real network.\n`);
   console.log(`  API        http://localhost:${API_PORT}   (try /api/stats, /api/jobs, /api/rules, /api/gate, /api/reports, /catalog)`);
@@ -414,10 +448,11 @@ async function main() {
   console.log(`  customers  ${custA} (harborlane.ai), ${custB} (maplequay.ai), ${custC} (saltmarsh.ai)`);
   console.log(`  no Agent ID ${stranger}`);
   console.log(
-    `\n  ${PLAN.length} jobs: ${settled} settled, ${refunded} refunded, ${(ends.cancelled ?? 0) + (ends.withdrawn ?? 0)} cancelled (one a withdrawn posted job), and ${PLAN.length - ended} live.` +
+    `\n  ${PLAN.length} jobs: ${settled} settled, ${refunded} refunded (one an idle claim the customer took back), ${(ends.cancelled ?? 0) + (ends.withdrawn ?? 0)} cancelled (one a withdrawn posted job), and ${PLAN.length - ended} live.` +
       `\n  ${tally.asks} asks for an early release: ${tally.releases} released (in full, in part, after a suggestion), ${tally.declines} declined` +
-      `\n  (${tally.suggestions} with a suggestion), one walked away from and written off, one lapsed at delivery, one lapsed at` +
-      `\n  its deadline, and one replaced and still open. ${tally.notes} notes published, ${tally.unpublished} left unpublished.` +
+      `\n  (${tally.suggestions} with a suggestion), ${tally.withdrawals} withdrawn by the operator and asked again, one walked away from and written off,` +
+      `\n  one lapsed at delivery, one lapsed at its deadline, and one replaced and still open. One posted job was claimed` +
+      `\n  ${Math.round(TAIL / 60)} minutes ago (chain time) and not started. ${tally.notes} notes published, ${tally.unpublished} left unpublished.` +
       `\n  Every job has a published brief, and every delivered job a report worked out from this chain.\n  Ctrl+C to stop.`,
   );
 }

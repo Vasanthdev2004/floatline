@@ -38,7 +38,8 @@ const ENDED = new Set(['Accepted', 'Refunded', 'Cancelled']);
  *   delivery closes the asking window. An ended job with an open ask has asks > 0, so it
  *   matches NoRelease above before it gets here;
  * - Asked: openAsk > 0 (the job is Funded or InProgress and before its deadline);
- * - Declined: the last move was a decline;
+ * - Declined or Withdrawn, one slot: no ask is open and the last move was a decline by the
+ *   customer (Declined) or a withdrawal by the operator of its own ask (Withdrawn);
  * - None.
  *
  * `now` is the chain's clock in seconds; without it the deadline is not considered.
@@ -55,6 +56,7 @@ export function advanceStatus({ status, asks, openAsk, released, lastMove, deadl
     return delivered || ended || pastDeadline ? 'Lapsed' : 'Asked';
   }
   if (asks > 0 && lastMove === 'decline') return 'Declined';
+  if (asks > 0 && lastMove === 'withdraw') return 'Withdrawn';
   return 'None';
 }
 
@@ -94,6 +96,50 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
   }
 
   const noteOrNull = (h) => (h && h !== ZERO_HASH ? lower(h) : null);
+
+  const txOf = db.raw.prepare('SELECT sender, to_addr FROM txs WHERE tx_hash = ?');
+  const vaultAddress = lower(cfg.jobVault);
+
+  /// Who called JobVault in a transaction, as far as the index can tell: the sender when the
+  /// transaction went to JobVault directly, else the contract it called (a Safe or a smart
+  /// wallet that then called JobVault). Each transaction's receipt is stored before its events
+  /// are folded, and a rebuild keeps the receipts of the blocks it keeps.
+  function callerOf(txHash) {
+    const t = txOf.get(txHash);
+    if (!t) return null;
+    return t.to_addr === vaultAddress ? t.sender : t.to_addr;
+  }
+
+  /// Why a job was refunded. JobRefunded carries no sender, so the reason comes from the events
+  /// and the transaction around it, by JobVault's own rules for refund():
+  /// - ruling: the Safe's resolveDispute, which emits DisputeResolved(jobId, true) just before
+  ///   the refund in the same call;
+  /// - operator: the job's operator called refund. Only the operator can refund a delivered job,
+  ///   so a delivered job's refund is the operator's whoever sent it;
+  /// - timeout: the customer or the Safe, at or after the deadline, on undelivered work;
+  /// - idleClaim: the customer before the deadline (spec 19, A15). JobVault allows that only on a
+  ///   claimed posted job still Funded (no WorkStarted) with nothing released, at least
+  ///   CLAIM_START_GRACE after the claim, so nothing else needs checking.
+  /// A refund before the deadline whose caller is neither party by callerOf (a call routed
+  /// through more than one contract) is counted as the operator's: the index never marks an idle
+  /// claim against an operator without seeing the customer call.
+  /// Runs before the JobRefunded fold changes the row, so `status` is the one the refund ended.
+  function refundReason(e) {
+    const r = db.get('SELECT status, operator, customer, deadline FROM jobs WHERE job_id = ?', e.jobId);
+    if (!r) return null;
+    const ruled = db.get(
+      `SELECT 1 AS x FROM events WHERE tx_hash = ? AND job_id = ? AND name = 'DisputeResolved'
+         AND json_extract(args, '$.refunded') = 1 AND block = ? AND log_index < ?`,
+      e.txHash, e.jobId, e.block, e.logIndex,
+    );
+    if (ruled) return 'ruling';
+    if (r.status === 'Delivered') return 'operator';
+    const caller = callerOf(e.txHash);
+    if (caller === r.operator) return 'operator';
+    if (e.ts >= r.deadline) return 'timeout';
+    if (caller === r.customer) return 'idleClaim';
+    return 'operator';
+  }
 
   /// Recompute the stored display status after anything that can change it.
   function restatus(id) {
@@ -157,7 +203,10 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
         db.run('UPDATE jobs SET explicit_acceptance = ? WHERE job_id = ?', a.explicitCustomerAcceptance ? 1 : 0, id);
         break;
       case 'JobRefunded':
-        db.run("UPDATE jobs SET status = 'Refunded', ended_ts = ?, ended_tx = ? WHERE job_id = ?", e.ts, e.txHash, id);
+        db.run(
+          "UPDATE jobs SET status = 'Refunded', ended_ts = ?, ended_tx = ?, refund_reason = ? WHERE job_id = ?",
+          e.ts, e.txHash, refundReason(e), id,
+        );
         restatus(id);
         break;
       case 'JobCancelled':
@@ -182,6 +231,16 @@ export function createIndexer({ cfg, db, client, logsClient = client, log = () =
         insertMove.run(id, Number(a.askNo), 'decline', j?.customer ?? ZERO_ADDRESS, a.asked, a.suggested, null, null, noteOrNull(a.noteHash), e.txHash, e.block, e.logIndex, e.ts);
         closeAsk.run('declined', id, Number(a.askNo));
         db.run("UPDATE jobs SET advance_open_ask = '0', advance_last_move = 'decline' WHERE job_id = ?", id);
+        restatus(id);
+        break;
+      }
+      case 'AdvanceWithdrawn': {
+        // The operator takes back its own open ask. No money moves, and the ask still counts
+        // toward the 3 a job allows. A move in the thread, like a decline, but the operator's.
+        const j = job();
+        insertMove.run(id, Number(a.askNo), 'withdraw', j?.operator ?? ZERO_ADDRESS, a.amount, null, null, null, null, e.txHash, e.block, e.logIndex, e.ts);
+        closeAsk.run('withdrawn', id, Number(a.askNo));
+        db.run("UPDATE jobs SET advance_open_ask = '0', advance_last_move = 'withdraw' WHERE job_id = ?", id);
         restatus(id);
         break;
       }

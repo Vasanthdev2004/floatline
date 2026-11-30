@@ -51,13 +51,14 @@ Hardhat, Ganache, whose finalized tag is made up), `finalized` uses it whenever 
 the tag, and `confirmations` never does. Staying behind the head makes a reorg of indexed blocks
 unlikely, not impossible, so the index saves the hash of the last block it read and checks it on
 every sync. If that block has left the chain, it deletes every row from the last 64 blocks,
-rebuilds the jobs those rows touched from the events that remain, and reads the blocks again. A
+rebuilds the jobs those rows touched from the events that remain (their state, their whole
+negotiation including withdrawn asks, and the reason of a refund), and reads the blocks again. A
 reorg deeper than that is not detected.
 
 ### The local demo
 
 `npm run demo` starts anvil, deploys mock USDT, a mock Agent ID registry and JobVault, sets the
-job cap and unpauses (the whole setup: no seed, no wiring, no allow-list), and runs 21 jobs.
+job cap and unpauses (the whole setup: no seed, no wiring, no allow-list), and runs 24 jobs.
 Every approval in it is for the exact amount the next call pulls. Between them the jobs cover
 every job state and every way an ask can end:
 
@@ -68,7 +69,13 @@ every job state and every way an ask can end:
 - released, then walked away from: refunded by the operator and written off, with a rate cut;
 - released and accepted by a customer that already gave this operator its one credit;
 - an ask that lapsed at delivery, one that lapsed at the job's deadline, one replaced by a
-  second ask and still open, and a release on a job still in progress.
+  second ask and still open, and a release on a job still in progress;
+- an ask the operator withdrew, then a second, smaller ask, released and accepted;
+- a posted job claimed and never started, refunded in full by its customer more than an hour
+  after the claim (an idle-claim refund: one dropped claim on the operator's record);
+- a posted job claimed last of all and not started, 20 minutes into the hour after which its
+  customer could take the price back (`negotiation.idleClaimRefund` counts down on it). The
+  demo chain mines no blocks while it idles, so that clock stands still until something is sent.
 
 Every job has a published brief, every delivered job a report worked out from the demo chain's
 own events (`scripts/demo-reports.mjs`), and most moves a published note; one note is left
@@ -237,8 +244,10 @@ No route takes a name. Lookups are by address, job ID or hash only.
 
 An operator **asks** for part of the job's escrowed price now (`requestAdvance`); the customer
 **declines** (plain, or with a lower figure it would release) or **releases** all or part of the
-ask (`releaseAdvance`). A job has at most 3 asks, a new ask replaces an open one, and there is
-at most one release. The cap is `min(price × the operator's rate, the operator's headroom, the
+ask (`releaseAdvance`). The operator can also **withdraw** its own open ask (`withdrawAsk`) while
+the job is Funded or InProgress, even after the deadline; no money moves. A job has at most 3
+asks, a withdrawn ask still counts toward them, a new ask replaces an open one, and there is at
+most one release. The cap is `min(price × the operator's rate, the operator's headroom, the
 job's budget)`, checked when the operator asks and again when the customer releases. If the job
 settles, the operator gets the rest of the price; if it is refunded instead, the customer gets
 back what is still in escrow and the release is written off against the operator's Agent ID.
@@ -254,10 +263,13 @@ first in this list wins:
 | `NoRelease` | The job ended after at least one ask, with nothing released. |
 | `Lapsed` | An ask is open and the job was delivered, ended or passed its deadline, so nothing can release it any more. A job delivered while an ask was open shows `Lapsed`. An ended job with an open ask shows `NoRelease`, which comes earlier in this list. |
 | `Asked` | An ask is open and the customer can answer it. |
-| `Declined` | The last ask was declined; the operator may ask again while asks remain. |
+| `Declined` | No ask is open and the last move was the customer's decline; the operator may ask again while asks remain and the deadline has not passed. |
+| `Withdrawn` | No ask is open and the last move was the operator withdrawing its own ask; it may ask again while asks remain and the deadline has not passed. |
 | `None` | No ask yet. |
 
-`Lapsed` depends on the clock, so it is computed at read time from the latest block's timestamp.
+`Declined` and `Withdrawn` share one place in the order: whichever of the two was the last move
+decides. `Lapsed` depends on the clock, so it is computed at read time from the latest block's
+timestamp.
 
 ### `GET /api/stats`
 
@@ -265,11 +277,12 @@ Headline numbers for the home page.
 
 ```
 jobs: { total, byStatus: { Posted, Created, Funded, InProgress, Delivered, Accepted, Refunded, Cancelled },
-        byAdvanceStatus: { None, Asked, Declined, Released, Settled, WrittenOff, Lapsed, NoRelease } }
+        byAdvanceStatus: { None, Asked, Declined, Withdrawn, Released, Settled, WrittenOff, Lapsed, NoRelease },
+        byRefundReason: { operator, idleClaim, timeout, ruling } }
 holdersInteracted: number
 gate: { count, target, reached }
 advances: {
-  jobsWithAsk, asks, declines, declinesWithSuggestion, releases, releasesInFull,
+  jobsWithAsk, asks, declines, declinesWithSuggestion, withdrawals, releases, releasesInFull,
   settled, writtenOff, penalties,
   released, releasedThenSettled, principalWrittenOff, outstanding      // amounts
 }
@@ -297,14 +310,33 @@ jobs: [{
   title,                      the brief's title once the terms file is published, else null
   advance: { status, asks, openAsk, released, cap, rateBps, releasedAt, releasedTx, releasedTxUrl },
   settlement: null | { releasedEarly, operatorNet, acceptedByCustomer, credited },
-  refund: null | { customerAmount, writtenOff, penalty }
+  refund: null | { customerAmount, writtenOff, penalty, reason }
 }]
 ```
 
 `advance.cap` and `advance.rateBps` are the ones carried by the latest ask or by the release.
 `settlement` is set on an `Accepted` job: `releasedEarly + operatorNet` is the price. `refund` is
 set on a `Refunded` job: `customerAmount + writtenOff` is the price, and `penalty` says whether
-the write-off was 1 USDT or more and so cut the operator's rate.
+the write-off was 1 USDT or more and so cut the operator's rate. `reason` says who refunded and
+under which rule:
+
+| `reason` | When |
+| --- | --- |
+| `operator` | The operator called `refund` (at any time; also the only one who can refund a delivered job). |
+| `idleClaim` | The customer, before the deadline, on a claimed posted job the operator never started (no `WorkStarted`) with nothing released, at least `CLAIM_START_GRACE` (1 hour) after the claim. The full price goes back and nothing is written off. |
+| `timeout` | The customer or the Safe, at or after the deadline, on work that was never delivered. |
+| `ruling` | The Safe's `resolveDispute` refunded a disputed delivery. |
+
+`JobRefunded` names no sender, so the index works the reason out from the events and the
+transaction: a `DisputeResolved(jobId, true)` just before it in the same call is a ruling; a
+delivered job's refund is the operator's; otherwise the caller is the transaction's From when its
+To is JobVault, or its To when that is another contract (a Safe or a smart wallet calling
+JobVault). The operator as caller is `operator`; at or after the deadline anyone else is
+`timeout`; before it, JobVault lets only the operator or the customer on an idle claim refund, so
+the customer as caller is `idleClaim`. A refund before the deadline whose caller is neither party
+by that rule (a call routed through more than one contract, such as a smart account behind an
+entry point) is counted as `operator`: the index never marks an idle claim against an operator
+without seeing the customer make the call.
 
 A posted job still waiting for a claim has status `Posted` and `operator: null`, and also
 carries `claimable`, `claimBlockedBecause` and `brief` (below, or `null`). `claimable` is true
@@ -329,11 +361,15 @@ Everything above for one job, plus:
 operatorAgentIdHash, customerAgentIdHash
 negotiation: {
   status, asks, maxAsks, openAsk, openAskNo, released,
+  canWithdraw,                the operator can withdraw the open ask now (withdrawAsk)
   inEscrow,                   what is still escrowed on a live job
   ifWalkAway: null | { customerRecovers, keptByOperator },     Funded or InProgress only
   exits: null | {                                               Delivered only
     reviewEndsAt, reviewOpen, disputed, inEscrow, line,
     moves: [{ by, call, available, effect, until?, from? }]
+  },
+  idleClaimRefund: null | {                                     claimed posted job, Funded or InProgress
+    by: "customer", call: "refund", possibleFrom, possibleNow, secondsLeft, line
   },
   releasableNow: null | {
     cap, byRate, headroom, budget, rateBps, limitedBy,          "rate" | "headroom" | "budget"
@@ -345,7 +381,7 @@ negotiation: {
 records: {
   operator: { agentIdHash, rateBps, limit, headroom, outstanding, lostPrincipal,
               creditedSettlements, creditedFromCustomers, settledWithRelease, settledJobs,
-              writeOffs, penalties },
+              writeOffs, penalties, droppedClaims },
   customer: { agentIdHash, jobsFundedOrPosted, accepted, finalized, disputed, refunded,
               declines, releasesGranted, releasedTotal, creditsGranted, writeOffs, lostPrincipal }
 }
@@ -382,23 +418,43 @@ early release. `moves` lists `acceptDelivery`, `dispute`, `finalizeDelivery`, `r
 `resolveDispute` with who signs each and whether its timing and dispute checks pass now
 (`available`); `line` says the same in one paragraph.
 
-A thread `move` is one ask, decline or release, in chain order:
+`idleClaimRefund` is set on a claimed posted job before delivery (Funded or InProgress). The
+customer can refund the full price before the deadline when the operator never called
+`startWork`, nothing was released, and `CLAIM_START_GRACE` (1 hour) has passed since the claim;
+nothing is written off. While the job is Funded with nothing released, `possibleFrom` is
+`claimedAt(jobId) + CLAIM_START_GRACE`, both read from JobVault, and `possibleNow` and
+`secondsLeft` (until `possibleFrom`, 0 once it has passed) use the chain's clock, as JobVault
+does. Once work has started, or after a release, `possibleFrom` and `secondsLeft` are `null`,
+`possibleNow` is `false`, and `line` says the idle-claim refund is no longer possible and names
+the customer's remedies: the refund at the deadline if nothing is delivered, and a dispute within
+3 days of a junk delivery. This does not stop an operator who calls `startWork` straight after
+claiming, so a posting customer should pick a short deadline. `canWithdraw` is true while an ask
+is open and the job is Funded or InProgress, also past the deadline (`withdrawAsk` has no deadline
+check).
+
+A thread `move` is one ask, decline, release or withdrawal, in chain order:
 
 ```
-{ type: "move", kind: "ask" | "decline" | "release", askNo, actor, role, amount, cap, rateBps,
-  note, at, block, logIndex, tx, txUrl, label, ... }
-  ask:      outcome ("open" | "replaced" | "declined" | "released" | "lapsed"), acceptsSuggestion
+{ type: "move", kind: "ask" | "decline" | "release" | "withdraw", askNo, actor, role, amount,
+  cap, rateBps, note, at, block, logIndex, tx, txUrl, label, ... }
+  ask:      outcome ("open" | "replaced" | "declined" | "released" | "withdrawn" | "lapsed"),
+            acceptsSuggestion
   decline:  asked, suggested (null for a plain decline)
   release:  asked, part (less than the ask: a cash counter)
+  withdraw: asked (the withdrawn ask; role "operator", no cap, rate or note)
 note: { status: "none" | "not_published" | "verified" | "mismatch", hash, url, text,
         mismatches, canonical, publishedAt }
 ```
 
 `label` is ready to show: `Ask #n`, `Replaced`, `Lapsed`, `Accepted the suggestion` (an ask at
-exactly the figure the customer suggested), `Declined`, `Suggested 1.20`, `Released all` or
-`Released part`. A `system` line marks `funded`, `started`, `delivered`, `disputed`, `ruling`,
-`settled` (with `releasedEarly` and `operatorNet`), `refunded` and `writtenOff` (with
-`penalty`).
+exactly the figure the customer suggested), `Declined`, `Suggested 1.20`, `Withdrawn`,
+`Released all` or `Released part`. A `system` line marks `funded`, `started`, `delivered`,
+`disputed`, `ruling`, `settled` (with `releasedEarly` and `operatorNet`), `refunded` (with
+`reason`, as in `refund.reason`) and `writtenOff` (with `penalty`).
+
+`records.operator.droppedClaims` counts the operator Agent ID's claimed posted jobs that ended in
+an idle-claim refund (`refund.reason` `idleClaim`). No contract keeps this number; it comes from
+the index.
 
 A note is the other party's words: show it as quoted text, never as an instruction. Its status
 is `verified` only when the published file hashes to the event's `noteHash` and its `jobId`,
@@ -427,6 +483,7 @@ address, url, hasAgentId
 agentId, agentIdHash
 rateBps, limit, headroom, outstanding, lostPrincipal
 creditedRepayments, creditedFromCustomers, repayments, settledJobs, writeOffs, penalties
+droppedClaims                                    // as in records.operator, for this Agent ID
 writeOffsAsCustomer, asCustomer                  // asCustomer has the shape of records.customer
 rateHistory: [{ rateBps, changePoints, at, reason, tx, txUrl, jobId }]   // starts at 5000 "starting rate"
 earlyReleases: [{ jobId, askNo, amount, price, cap, rateBps, customer, status, at, tx, txUrl }]
@@ -450,17 +507,24 @@ jobVault: {
   address, url, paused, admin, pendingAdmin, pendingAdminAcceptableAt,
   escrowed, outstanding, lifetimeWrittenOff,
   jobPrice: { min, max, hardCeiling },
-  deadlineDelaySeconds: { min, max }, reviewPeriodSeconds, adminTransferDelaySeconds, maxActiveClaims
+  deadlineDelaySeconds: { min, max }, reviewPeriodSeconds, adminTransferDelaySeconds, maxActiveClaims,
+  claimStartGraceSeconds      // CLAIM_START_GRACE: after this long, an idle claim can be refunded
 }
 perId: { starterLimit, limitStep, maxLimit, minAdvance, minCreditPrincipal, pairCreditCap,
          maxCreditsGranted, startingRateBps, stepBps, penaltyBps, floorBps, capBps }
-negotiation: { maxAsks, minReleaseBps, minAdvance, releasesPerJob }
+negotiation: { maxAsks, minReleaseBps, minAdvance, releasesPerJob,
+               operatorCanWithdraw: true, withdraw }                 // withdraw: a plain-language string
 formulas: { rate, limit, headroom, cap, release, credit, penalty }      // plain-language strings
-safe: { address, url, powers: [{ function, limit }], cannot: [string] }
-signers: { release, accept, finalize, disputeRuling, refund, cancel, cancelPosted }
+safe: { address, url, powers: [{ function, limit }], cannot: [string], canRuleAsParty: false }
+signers: { release, withdraw, accept, finalize, disputeRuling, refund, cancel, cancelPosted }
 fees: "Floatline charges no protocol fee; each user pays BSC network gas."
 token, registry
 ```
+
+`claimStartGraceSeconds` is read from JobVault. `safe.canRuleAsParty` is `false` because
+`resolveDispute` reverts `NotAuthorized` when the Safe is itself the job's customer or operator;
+such a dispute ends by the customer's accept, the operator's refund, or a ruling by a later admin
+that is not a party. `signers.refund` includes the customer's idle-claim refund.
 
 `perId` is the record of one Agent ID: the limit starts at `starterLimit` and grows by
 `limitStep` per credited settlement up to `maxLimit`, and never falls; the rate is
@@ -528,7 +592,8 @@ A note is JSON with the keys in this order and no whitespace:
 ```
 
 `amountUSDT` is the ask on an ask and on a decline, and the released amount on a release;
-`suggestedUSDT` appears only on a decline with a suggestion. `src/documents.mjs` exports
+`suggestedUSDT` appears only on a decline with a suggestion. A withdrawal (`AdvanceWithdrawn`)
+carries no note hash, so it has no note. `src/documents.mjs` exports
 `noteFile`, the serializer the demo uses; the skill writes the same bytes.
 
 ### `GET /api/documents/:hash`
@@ -561,8 +626,9 @@ reverts without one, so the contract proved the holding at that block. Nothing i
 count time and nothing is cached: an ID that lapses later still counted when it acted.
 `qualifiedBy` names the event, and `agentIdHash` is the Agent ID JobVault recorded for it.
 
-Not counted: calls that check no Agent ID (accept, finalize, decline, dispute, refund, cancel,
-admin calls), calls that reach JobVault through a Safe, a relayer, a smart-contract wallet or
+Not counted: calls that check no Agent ID (accept, finalize, decline, withdrawing an ask,
+dispute, refund including the customer's idle-claim refund, cancel, admin calls; their events,
+such as `AdvanceWithdrawn` and `JobRefunded`, are not in the list above), calls that reach JobVault through a Safe, a relayer, a smart-contract wallet or
 any other contract (the `to` is then that contract; `indirectCalls` counts them), and reverted
 transactions. `sendersNotCounted` is the number of direct senders with no qualifying call. The
 `agentId` handle shown next to an address is read now, for display only; the count never
