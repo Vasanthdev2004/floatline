@@ -8,9 +8,9 @@ any line, run the same command.
 
 | | |
 | --- | --- |
-| Date | 30 November 2026. The integration runs: between 22:31 and 23:08 IST (UTC+5:30). The long fuzz and invariant runs: logs written between 21:12 and 21:24 IST, by a separate verification pass (below). |
+| Date | 30 November 2026. The integration runs: between 22:31 and 23:08 IST (UTC+5:30). The earlier long fuzz and invariant runs: logs written between 21:12 and 21:24 IST, by a separate verification pass (below). The contract re-measurement on `9639b39` (`forge test`, the 20,000-run fuzz pass, `forge coverage` and the invariant runs with seeds 301 and 401): between 23:18 and 23:36 IST. |
 | OS | Windows 11 Pro, version 10.0.26300.9974, commands run in Git Bash |
-| Code | JobVault with the round 2 changes (the idle-claim refund, `withdrawAsk`, no ruling by a Safe that is a party), plus the backend, website, skill and docs that follow them. The integration runs used the commit that adds this file. The long fuzz and invariant runs used `ef8f3a1`; `git diff ef8f3a1` on `contracts/` is empty for this commit, so they ran on the same contract and tests. Floatline is one contract, `JobVault`. |
+| Code | JobVault with the round 2 changes (the idle-claim refund, `withdrawAsk`, no ruling by a Safe that is a party), plus the backend, website, skill and docs that follow them. Floatline is one contract, `JobVault`. The integration runs used `3528113`. The earlier long fuzz and invariant runs used `ef8f3a1`, whose `contracts/` is the same as `3528113`'s. The contract re-measurement used `9639b39`, which adds one Freeze test (`test_A15_claimJustBeforeDeadline_timeoutRefundStillOpens`), makes one check in the invariant handler stricter (the junk-registry check, below) and changes only NatSpec comments in `src/AgentIdGate.sol`; `git diff 9639b39` on `contracts/` is empty for the commit that records it. The `forge build` rows, the BSC fork tests, Slither and everything outside `contracts/` were not run again on `9639b39`. |
 | Foundry | forge 1.8.3 and anvil 1.8.3 (commit `cae51ad`) |
 | Solidity | solc 0.8.26, optimizer on, 200 runs (`contracts/foundry.toml`) |
 | Node | 24.19.0, npm 11.17.0 |
@@ -28,8 +28,8 @@ All commands run in `contracts/`.
 | --- | --- | --- |
 | `forge build --sizes` | 0 | Sizes below. |
 | `forge build --force` | 0 | `Compiling 54 files with Solc 0.8.26`, `Compiler run successful!`. forge's built-in lint printed 24 warnings: 11 in `src/` (7 unsafe-typecast, 2 missing-events-access-control, 1 block-timestamp, 1 uninitialized-local) and 13 in tests (environment-read-across-mutation). Each `src/` warning is explained in [SECURITY.md](SECURITY.md#static-analysis). |
-| `forge test` (no `BSC_RPC_URL`) | 0 | `Ran 16 test suites in 63.84s (129.66s CPU time): 208 tests passed, 0 failed, 4 skipped (212 total tests)`. The 4 skipped are the BSC fork tests, which skip without an RPC. Per suite below. |
-| `forge coverage --report summary --no-match-coverage "(test\|script\|examples)"` | 0 | `Ran 16 test suites in 179.90s (361.70s CPU time): 208 tests passed, 0 failed, 4 skipped (212 total tests)`. Coverage table below. `--ir-minimum` was not needed. |
+| `forge test` (no `BSC_RPC_URL`), on `9639b39` | 0 | `Ran 16 test suites in 68.85s (137.79s CPU time): 209 tests passed, 0 failed, 4 skipped (213 total tests)`. The 4 skipped are the BSC fork tests, which skip without an RPC. Per suite below. On `3528113` it printed `208 tests passed, 0 failed, 4 skipped (212 total tests)`; the one new test is in `test/Freeze.t.sol`. |
+| `forge coverage --report summary --no-match-coverage "(test\|script\|examples)"`, on `9639b39` | 0 | `Ran 16 test suites in 194.13s (394.56s CPU time): 209 tests passed, 0 failed, 4 skipped (213 total tests)`. Coverage table below. `--ir-minimum` was not needed. |
 | `BSC_RPC_URL=https://bsc-rpc.publicnode.com forge test --match-contract BscForkTest -vv` | 0 | `Suite result: ok. 4 passed; 0 failed; 0 skipped`: `test_fork_fullJob_releaseThenSettle_creditRises`, `test_fork_nonHolder_cannotCreateJob`, `test_fork_realRegistryAndToken` and `test_fork_refundAfterRelease_writeOffOnAgentId`. With no `BSC_FORK_BLOCK` the suite forks the latest block. Real Agent ID registry `0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F` and real USDT `0x55d398326f99059fF775485246999027B3197955`, with the two default holder wallets in `test/BscFork.t.sol`. |
 
 ### Per suite, from `forge test`
@@ -41,7 +41,7 @@ All commands run in `contracts/`.
 | `test/Credit.t.sol` | 15 | 0 | 0 |
 | `test/DeployScript.t.sol` | 3 | 0 | 0 |
 | `test/Exits.t.sol` | 12 | 0 | 0 |
-| `test/Freeze.t.sol` | 26 | 0 | 0 |
+| `test/Freeze.t.sol` | 27 | 0 | 0 |
 | `test/FullPath.t.sol` | 7 | 0 | 0 |
 | `test/Identity.t.sol` | 24 | 0 | 0 |
 | `test/Integration.t.sol` | 15 | 0 | 0 |
@@ -72,7 +72,7 @@ MockSafe, MockUSDT, SixDecimalToken), which are never deployed.
 `contracts/foundry.toml` sets no fuzz or invariant options, so forge's defaults apply except
 where a test sets its own.
 
-In the plain `forge test` above:
+In the plain `forge test` above (on `9639b39`):
 
 - The 6 fuzz tests ran 256 runs each, as printed: `test_A15_fuzz_graceBoundary` in
   `test/Freeze.t.sol`, and `testFuzz_headroom_matchesReference`,
@@ -84,29 +84,51 @@ In the plain `forge test` above:
   `InvariantsTest invariants (runs: 64, calls: 6400, reverts: 0)` and
   `InvariantsWideCapTest invariants (runs: 64, calls: 6400, reverts: 0)`.
 
-The verification pass ran longer campaigns on `ef8f3a1` (same contract and tests):
+Longer campaigns. The 20,000-run fuzz pass and the invariant runs with seeds 301 and 401 ran on
+`9639b39`. The invariant runs with seeds 101 to 104 and 201 to 204 are the earlier verification
+pass on `ef8f3a1`. Every invariant run below raised the inline config for the run to 250 runs and
+depth 200.
 
 | Command | Exit | Result |
 | --- | --- | --- |
-| `forge test --fuzz-runs 20000 --no-match-contract Invariants` | 0 | `Ran 14 test suites in 13.96s (125.14s CPU time): 204 tests passed, 0 failed, 4 skipped (208 total tests)`. Each of the 6 fuzz tests printed `runs: 20000`. |
-| `forge test --match-contract '^InvariantsTest$' --fuzz-seed <seed>`, seeds 101, 102, 103 and 104, with the inline config raised for the run to 250 runs and depth 200 | 0 each | Each printed `InvariantsTest invariants (runs: 250, calls: 50000, reverts: 0)` and `Suite result: ok. 2 passed; 0 failed; 0 skipped`, finishing in 925.82 s to 947.94 s. In all: 1,000 runs and 200,000 calls. |
-| `forge test --match-contract '^InvariantsWideCapTest$' --fuzz-seed <seed>`, seeds 201, 202, 203 and 204, same raised config | 0 each | Each printed `InvariantsWideCapTest invariants (runs: 250, calls: 50000, reverts: 0)` and `Suite result: ok. 2 passed; 0 failed; 0 skipped`, finishing in 927.87 s to 972.43 s. In all: 1,000 runs and 200,000 calls. |
+| `forge test --fuzz-runs 20000 --no-match-contract Invariants`, on `9639b39` | 0 | `Ran 14 test suites in 10.44s (107.02s CPU time): 205 tests passed, 0 failed, 4 skipped (209 total tests)`. Each of the 6 fuzz tests printed `runs: 20000`. On `ef8f3a1` it printed `204 tests passed, 0 failed, 4 skipped (208 total tests)`. |
+| `forge test --match-contract '^InvariantsTest$' --fuzz-seed <seed>`, seeds 101, 102, 103 and 104, on `ef8f3a1` | 0 each | Each printed `InvariantsTest invariants (runs: 250, calls: 50000, reverts: 0)` and `Suite result: ok. 2 passed; 0 failed; 0 skipped`, finishing in 925.82 s to 947.94 s. In all: 1,000 runs and 200,000 calls. |
+| `forge test --match-contract '^InvariantsWideCapTest$' --fuzz-seed <seed>`, seeds 201, 202, 203 and 204, on `ef8f3a1` | 0 each | Each printed `InvariantsWideCapTest invariants (runs: 250, calls: 50000, reverts: 0)` and `Suite result: ok. 2 passed; 0 failed; 0 skipped`, finishing in 927.87 s to 972.43 s. In all: 1,000 runs and 200,000 calls. |
+| `forge test --match-contract '^InvariantsTest$' --fuzz-seed 301`, on `9639b39` | 0 | `InvariantsTest invariants (runs: 250, calls: 50000, reverts: 0)` and `Suite result: ok. 2 passed; 0 failed; 0 skipped; finished in 744.50s (744.59s CPU time)`. |
+| `forge test --match-contract '^InvariantsWideCapTest$' --fuzz-seed 401`, on `9639b39` | 0 | `InvariantsWideCapTest invariants (runs: 250, calls: 50000, reverts: 0)` and `Suite result: ok. 2 passed; 0 failed; 0 skipped; finished in 728.05s (728.13s CPU time)`. |
 
-All 18 invariants and `test_handlerExercisesMoneyPaths` passed in every one of the 8 runs. The
+The 1,000-run campaigns (seeds 101 to 104 and 201 to 204) ran on the invariant handler before
+its junk-registry check was tightened. When the vault was not paused and the registry answered
+bytes that do not decode, that handler checked only that `createJob` and `postJob` failed.
+Since `9639b39` it also checks that they fail at the identity check (empty revert data,
+`Panic(0x41)` or `AgentIdRequired`), and any other error fails
+`invariant_stressedExitsStayOpen`. The seed 301 and 401 runs use the tightened handler: one
+seed per suite, 250 runs and 50,000 calls each, against 1,000 runs per suite before. The
+handler action `stressedExit`, one of several that put the vault into these stopped states,
+was called 1,698 times with seed 301 and 1,707 times with seed 401; the runs print no count of
+the junk-registry case itself.
+
+All 18 invariants and `test_handlerExercisesMoneyPaths` passed in every one of the 10 runs. The
 handler reached the round 2 moves: with seed 101 it called `idleClaim` 1,627 times, `withdraw`
-1,695 times and `partyRuling` 1,767 times. The inline config was put back to 64 runs and depth
-100 afterwards; it is what is committed.
+1,695 times and `partyRuling` 1,767 times; with seed 301, 1,687, 1,624 and 1,667 times. The
+inline config was put back to 64 runs and depth 100 after each pass (`git diff` on
+`contracts/test/Invariants.t.sol` empty); it is what is committed.
 
 ### Coverage of `src/`
 
-From `forge coverage`. forge turns the optimizer off for coverage. Interface files hold no code
-and do not appear.
+From `forge coverage` on `9639b39`. forge turns the optimizer off for coverage. Interface files
+hold no code and do not appear.
 
 | File | Lines | Statements | Branches | Functions |
 | --- | --- | --- | --- | --- |
 | src/AgentIdGate.sol | 85.19% (23/27) | 88.00% (22/25) | 76.92% (10/13) | 100.00% (3/3) |
-| src/JobVault.sol | 100.00% (419/419) | 96.91% (564/582) | 88.00% (132/150) | 100.00% (42/42) |
-| Total | 99.10% (442/446) | 96.54% (586/607) | 87.12% (142/163) | 100.00% (45/45) |
+| src/JobVault.sol | 100.00% (419/419) | 97.25% (566/582) | 89.33% (134/150) | 100.00% (42/42) |
+| Total | 99.10% (442/446) | 96.87% (588/607) | 88.34% (144/163) | 100.00% (45/45) |
+
+On `3528113` the JobVault.sol row was 96.91% (564/582) of statements and 88.00% (132/150) of
+branches, and the total 96.54% (586/607) and 87.12% (142/163); lines and functions were the
+same. Neither run set `--fuzz-seed`, so their fuzz and invariant inputs differ, and the two
+runs do not show which test reached the 2 extra statements and 2 extra branches.
 
 ## Static analysis
 
@@ -185,5 +207,10 @@ were cut at 390 px. After the fixes the only text still cut with an ellipsis is 
 with a copy button and one compact status line in the jobs table at 390 px.
 
 The "Check it yourself" page (`/verify`) showed the previous run's numbers (180 of 184 contract
-tests, 99.07% line coverage). It now shows this run's: 208 of 212 passed and 99.10% (442 of 446
-lines; JobVault.sol 419 of 419). Its screenshots were taken again after the change.
+tests, 99.07% line coverage). It was changed to 208 of 212 passed and 99.10% (442 of 446
+lines; JobVault.sol 419 of 419), and its screenshots were taken again after that change.
+
+After the re-measurement on `9639b39` it shows 209 of 213 passed; line coverage stayed at
+99.10% (442 of 446 lines; JobVault.sol 419 of 419). That change to the test count in
+`web/src/components/VerifyView.tsx` came after the website commands and screenshots above,
+which were not run again for it.

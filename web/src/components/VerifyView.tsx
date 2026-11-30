@@ -329,7 +329,7 @@ export function VerifyView() {
           }
         >
           <div className="grid gap-5">
-            <Meter label="Contract tests" value="208 of 212 passed" k={208 / 212} rest="hatch" note="0 failed. The 4 skipped are the BSC fork tests, which need an RPC." />
+            <Meter label="Contract tests" value="209 of 213 passed" k={209 / 213} rest="hatch" note="0 failed. The 4 skipped are the BSC fork tests, which need an RPC." />
             <Meter label="Line coverage of src/" value="99.10%" k={0.991} rest="empty" note="442 of 446 lines. JobVault.sol: 419 of 419." />
           </div>
           <dl className="mt-5 grid grid-cols-2 gap-4">
