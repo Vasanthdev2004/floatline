@@ -34,7 +34,7 @@ export function ClaimClock({
       key: "grace",
       title: `First ${span(grace)}`,
       bar: "bg-info/60",
-      text: `The operator starts work. If it has not, and nothing was released, from ${span(grace)} after the claim the customer can refund the full price. Nothing is written off.`,
+      text: `The operator starts work. If it has not, and nothing was released, from ${span(grace)} after the claim the customer can refund the full price. Nothing is written off. If the deadline comes first, the customer can refund from then if nothing is delivered.`,
     },
     {
       key: "work",

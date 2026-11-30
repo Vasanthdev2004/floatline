@@ -79,7 +79,8 @@ export function Leader({ label, children, className }: { label: ReactNode; child
     <div className={cn("flex items-baseline gap-3 py-2", className)}>
       <span className="t-small shrink-0 text-muted">{label}</span>
       <span aria-hidden className="min-w-4 flex-1 translate-y-[-3px] border-b border-dotted border-line-strong" />
-      <span className="shrink-0 text-right text-[14px] text-ink">{children}</span>
+      {/* may wrap at phone width instead of running past the panel's edge */}
+      <span className="min-w-0 text-balance text-right text-[14px] text-ink">{children}</span>
     </div>
   );
 }

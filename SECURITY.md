@@ -116,8 +116,12 @@ bugs.
   Agent ID and with it the old record, good or bad. Floatline cannot tell the two apart.
 - An Agent ID whose permanent capacity (its limit minus everything ever written off against it)
   is below 1 USDT can still take jobs and receive releases, but it can never gain credit again,
-  because a credit needs a release of at least 1 USDT. Headroom that is low only because of
-  releases still outstanding on live jobs is temporary: settling those jobs frees it.
+  because a credit needs a release of at least 1 USDT. Below 0.10 USDT of permanent capacity it
+  cannot receive any further early release at all, because every ask and every release must be
+  at least 0.10 USDT (`MIN_ADVANCE`), though it can still take jobs. For example, a starter ID
+  with a 1.80 USDT limit and 1.75 USDT written off has at most 0.05 USDT available. Headroom
+  that is low only because of releases still outstanding on live jobs is temporary: settling
+  those jobs frees it.
 - **Disputes have no adjudication deadline.** A disputed job keeps its escrow, and a claimed
   posted job keeps counting as the operator's one active claim, until the customer accepts, the
   operator concedes a refund, or the Safe rules (a Safe that is the job's customer or operator
@@ -180,7 +184,7 @@ source). 13 are `environment-read-across-mutation` in test files. The 11 on `src
   assignment. False positive.
 - `block-timestamp` (1): the admin timelock in `acceptAdmin`; see the timestamp row above. The
   other comparisons carry a `forge-lint` comment that marks them as intended.
-- `uninitialized-local` (1): `AgentIdGate.sol` line 35, the same case as Slither's.
+- `uninitialized-local` (1): `AgentIdGate.sol` line 36, the same case as Slither's.
 
 ## Reporting a problem
 

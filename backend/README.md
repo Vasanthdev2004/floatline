@@ -374,7 +374,9 @@ negotiation: {
     moves: [{ by, call, available, effect, until?, from?, because? }]
   },
   idleClaimRefund: null | {                     claimed posted job, Funded or InProgress, before its deadline
-    by: "customer", call: "refund", possibleFrom, possibleNow, secondsLeft, line
+    by: "customer", call: "refund", possibleFrom, possibleNow, secondsLeft,
+    rule,                                       "idleClaim" | "deadline" | null
+    line
   },
   releasableNow: null | {
     cap, byRate, headroom, budget, rateBps, limitedBy,          "rate" | "headroom" | "budget"
@@ -431,12 +433,18 @@ alone.
 `idleClaimRefund` is set on a claimed posted job before delivery (Funded or InProgress) and
 before its deadline. The customer can refund the full price when the operator never called
 `startWork`, nothing was released, and `CLAIM_START_GRACE` (1 hour) has passed since the claim;
-nothing is written off. While the job is Funded with nothing released, `possibleFrom` is the
-claim's block time from the index (the `JobClaimed` block, which is JobVault's `claimedAt(jobId)`)
-plus `CLAIM_START_GRACE`, so no live read can leave it unknown, and `possibleNow` and
-`secondsLeft` (until `possibleFrom`, 0 once it has passed) use the chain's clock, as JobVault
-does. From the deadline on it is `null`: the customer's refund is then the timeout refund
-(`refund.reason` `timeout`), whatever the claim did. Once work has started, or after a release, `possibleFrom` and `secondsLeft` are `null`,
+nothing is written off. JobVault also lets the customer refund any job not yet delivered from
+its deadline on, even if work has started, so the customer's earliest refund is the earlier of
+the two. While the job is Funded with nothing released, `possibleFrom` is that time:
+`min(claimedAt + CLAIM_START_GRACE, deadline)`, where `claimedAt` is the claim's block time from
+the index (the `JobClaimed` block, which is JobVault's `claimedAt(jobId)`), so no live read can
+leave it unknown. `rule` says which one gives it: `idleClaim`, or `deadline` for a claim made less
+than an hour before the deadline (a claim at 11:40 on a job due at 12:00 is refundable from
+12:00, not 12:40), and at an exact tie, where the idle-claim rule gives no earlier refund; `line`
+then says the deadline comes first. `possibleNow` and `secondsLeft` (until `possibleFrom`, 0 once
+it has passed) use the chain's clock, as JobVault does; `possibleNow` is only ever true under
+`idleClaim`. From the deadline on it is `null`: the customer's refund is then the timeout refund
+(`refund.reason` `timeout`), whatever the claim did. Once work has started, or after a release, `possibleFrom`, `secondsLeft` and `rule` are `null`,
 `possibleNow` is `false`, and `line` says the idle-claim refund is no longer possible and names
 the customer's remedies: the refund at the deadline if nothing is delivered, and a dispute within
 3 days of a junk delivery. This does not stop an operator who calls `startWork` straight after

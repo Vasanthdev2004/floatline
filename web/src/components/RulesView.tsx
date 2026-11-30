@@ -1194,7 +1194,9 @@ function ClaimSection({ c }: { c: Consts }) {
             </div>
             <p className="t-small text-faint lg:pt-2">
               The idle-claim refund needs all three: the job was posted and claimed, the operator never called startWork, and nothing was released. Only the customer can send it, and nothing is
-              written off. It frees the operator&apos;s claim, and it shows as a dropped claim on the operator&apos;s credit page.
+              written off. It frees the operator&apos;s claim, and it shows as a dropped claim on the operator&apos;s credit page. A claim made less than{" "}
+              {duration(j.claimStartGraceSeconds)} before the deadline gets no idle-claim refund before it: the deadline comes first, and from the deadline the customer can refund if
+              nothing is delivered, even if work has started.
             </p>
           </div>
         </Panel>
@@ -1544,7 +1546,7 @@ function SafeSection({ c, live }: { c: Consts; live: Rules | null }) {
       <Head
         id="safe-h"
         title="What the Safe can and cannot do"
-        lead="The team's Safe is JobVault's admin. These are all of its powers, each with the limit the contract puts on it. It does not choose whose jobs can carry an early payment, and it puts no money into any job: an early release comes only out of the customer's own escrow. Team wallets that post or take jobs are flagged on the proof page."
+        lead="The team's Safe is JobVault's admin. These are all of its powers, each with the limit the contract puts on it. It does not choose whose jobs can carry an early payment, and as admin it contributes no funds to another customer's job: an early release comes only out of that customer's own escrow. A team wallet, or the Safe itself when it holds an Agent ID, can post or take a job as an ordinary party with its own USDT; such jobs are named as team jobs. A post sent through the Safe is an indirect call, so the proof page does not count it."
         note={
           live ? (
             <span className="inline-flex flex-wrap items-center justify-end gap-x-2">

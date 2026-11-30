@@ -1029,14 +1029,14 @@ async function main() {
     await ask(idle, '1', ZERO_HASH, claimer);
     let di = await job(idle);
     let ir = di.negotiation.idleClaimRefund;
-    assert.deepEqual([ir.by, ir.call, ir.possibleFrom, ir.possibleNow], ['customer', 'refund', graceEnds, false]);
+    assert.deepEqual([ir.by, ir.call, ir.possibleFrom, ir.possibleNow, ir.rule], ['customer', 'refund', graceEnds, false, 'idleClaim']);
     assert.ok(ir.secondsLeft > 3500 && ir.secondsLeft <= 3600, `secondsLeft ${ir.secondsLeft}`);
     assert.match(ir.line, /If work has still not started and nothing is released one hour after the claim, the customer can refund and get the full 3\.00 USDT back\.$/);
     assert.equal(di.negotiation.canWithdraw, true);
     await assert.rejects(simulate(vault, 'refund', [idle], customer), /NotAuthorized/); // JobVault agrees: not yet
     await skip(3600);
     ir = (await job(idle)).negotiation.idleClaimRefund;
-    assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.secondsLeft], [graceEnds, true, 0]);
+    assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.secondsLeft, ir.rule], [graceEnds, true, 0, 'idleClaim']);
     assert.match(ir.line, /the customer can refund now and get the full 3\.00 USDT back\. Nothing is written off\.$/);
     await simulate(vault, 'refund', [idle], customer); // and now it would pass
     // The time comes from the index's claim, not a live read: with JobVault's claimedAt and
@@ -1127,22 +1127,57 @@ async function main() {
     const dvw = await job(viaWallet);
     assert.deepEqual([dvw.refund.reason, dvw.refund.customerAmount.usdt, dvw.records.operator.droppedClaims], ['idleClaim', '2.00', 1]);
 
-    // erin claims a minute before the deadline. Once it passes, the customer's refund is the
-    // timeout refund, open now: no idle-claim countdown runs on past the deadline.
+    // erin claims 20 minutes before the deadline. The deadline comes before the hour after the
+    // claim ends, so the customer's earliest refund is at the deadline, whether or not work has
+    // started: JobVault allows it from min(claimedAt + CLAIM_START_GRACE, deadline). Once the
+    // deadline passes, the customer's refund is the timeout refund, open now: no idle-claim
+    // countdown runs on past the deadline.
     const late = await postedIdOf(customer, salt(66));
     const lateDeadline = await deadlineIn(3700);
+    const deadlineIso = (d) => new Date(Number(d) * 1000).toISOString();
     await write(usdt, 'approve', [vault.address, u('3')], customer);
     await write(vault, 'postJob', [salt(66), u('3'), u('3'), terms, lateDeadline], customer);
-    await skip(Number(lateDeadline) - (await chainNow()) - 60);
-    await write(vault, 'claimJob', [late, terms], claimer);
-    assert.equal((await job(late)).negotiation.idleClaimRefund.possibleNow, false); // before the deadline: the hour runs
-    await skip(120);
-    assert.ok((await chainNow()) >= Number(lateDeadline));
+    await skip(Number(lateDeadline) - (await chainNow()) - 1200);
+    const lateClaimTs = await tsOf(await write(vault, 'claimJob', [late, terms], claimer));
+    assert.ok(Number(lateDeadline) - lateClaimTs > 1100 && Number(lateDeadline) - lateClaimTs <= 1200);
+    ir = (await job(late)).negotiation.idleClaimRefund;
+    assert.deepEqual([ir.possibleFrom, ir.rule, ir.possibleNow], [deadlineIso(lateDeadline), 'deadline', false]); // not claimedAt + 1 hour
+    assert.ok(ir.secondsLeft > 1100 && ir.secondsLeft <= 1200, `secondsLeft ${ir.secondsLeft}`);
+    assert.match(
+      ir.line,
+      /The deadline comes first: from the deadline the customer can refund if nothing is delivered, even if work has started\. The idle-claim refund would open only an hour after the claim, which is later\.$/,
+    );
+    await assert.rejects(simulate(vault, 'refund', [late], customer), /NotAuthorized/); // JobVault agrees: not before the deadline
+    await skip(Number(lateDeadline) - (await chainNow()) + 60);
+    assert.ok((await chainNow()) >= Number(lateDeadline) && (await chainNow()) < lateClaimTs + 3600); // past the deadline, inside the hour
     const dlate = await job(late);
     assert.deepEqual([dlate.status, dlate.negotiation.idleClaimRefund], ['Funded', null]);
-    await simulate(vault, 'refund', [late], customer); // the timeout refund passes now
+    await simulate(vault, 'refund', [late], customer); // the timeout refund passes now, 40 minutes before the idle-claim hour ends
     await write(vault, 'refund', [late], customer);
     assert.deepEqual([(await job(late)).refund.reason, (await get(`/api/credit/${claimer}`)).body.droppedClaims], ['timeout', 1]);
+
+    // erin claims exactly an hour before the deadline: the hour after the claim ends at the
+    // deadline itself, so the idle-claim rule gives no earlier refund. The API names the deadline,
+    // and the customer's refund at that second is a timeout refund, not a dropped claim.
+    const tie = await postedIdOf(customer, salt(69));
+    const tieDeadline = await deadlineIn(2 * 3600);
+    await write(usdt, 'approve', [vault.address, u('2')], customer);
+    await write(vault, 'postJob', [salt(69), u('2'), u('2'), terms, tieDeadline], customer);
+    await rpc('evm_setNextBlockTimestamp', [`0x${(tieDeadline - 3600n).toString(16)}`]);
+    await write(vault, 'claimJob', [tie, terms], claimer);
+    assert.equal(await claimedAtOf(tie), Number(tieDeadline) - 3600);
+    ir = (await job(tie)).negotiation.idleClaimRefund;
+    assert.deepEqual([ir.possibleFrom, ir.rule, ir.possibleNow], [deadlineIso(tieDeadline), 'deadline', false]);
+    assert.ok(ir.secondsLeft > 3500 && ir.secondsLeft <= 3600, `secondsLeft ${ir.secondsLeft}`);
+    assert.match(
+      ir.line,
+      /The hour after the claim ends exactly at the deadline, so the idle-claim rule gives no earlier refund: from the deadline the customer can refund if nothing is delivered, even if work has started\.$/,
+    );
+    await assert.rejects(simulate(vault, 'refund', [tie], customer), /NotAuthorized/);
+    await rpc('evm_setNextBlockTimestamp', [`0x${tieDeadline.toString(16)}`]);
+    await write(vault, 'refund', [tie], customer); // at the deadline: both rules allow it
+    assert.deepEqual([(await job(tie)).refund.reason, (await get(`/api/credit/${claimer}`)).body.droppedClaims], ['timeout', 1]);
+    ok('idle claim near the deadline: a claim 20 minutes before it, or exactly an hour before it, shows the deadline as the earliest refund, as JobVault allows');
 
     // The operator is a wallet contract too, and the customer's wallet forwards into it: the
     // transaction goes to the customer's wallet, but JobVault sees the operator. A minute after
@@ -1168,7 +1203,7 @@ async function main() {
     assert.deepEqual([dfought.refund.reason, dfought.negotiation.thread.find((t) => t.kind === 'refunded').reason], ['ruling', 'ruling']);
 
     const s2 = (await get('/api/stats')).body;
-    assert.deepEqual(s2.jobs.byRefundReason, { operator: 3, idleClaim: 2, timeout: 3, ruling: 1 });
+    assert.deepEqual(s2.jobs.byRefundReason, { operator: 3, idleClaim: 2, timeout: 4, ruling: 1 });
     assert.equal(s2.advances.withdrawals, 4);
     assert.equal(s2.jobs.byAdvanceStatus.Withdrawn, 1); // wd2
     ok('idle claim gone once work starts or after a release; refund reasons: operator, idleClaim (also via a wallet contract), timeout by the Safe, ruling');

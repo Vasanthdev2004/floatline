@@ -522,20 +522,45 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   /// The customer's refund of a claim left idle (spec 19, A15), on a claimed posted job before
   /// delivery and before its deadline. JobVault lets the customer refund the full price when the
   /// job is still Funded (the operator never called startWork), nothing was released, and
-  /// CLAIM_START_GRACE has passed since the claim. `possibleFrom` is the claim's block time from
-  /// the index (the JobClaimed block, which is JobVault's claimedAt) + CLAIM_START_GRACE, so no live
-  /// read is needed; `possibleNow` and `secondsLeft` use the chain's clock. Once work starts, or
-  /// after a release, the customer has the usual remedies only. From the deadline on, the
-  /// customer's refund is the timeout refund, whatever the claim did, so this is null.
+  /// CLAIM_START_GRACE has passed since the claim. It also lets the customer refund any job not yet
+  /// delivered from its deadline on, whatever the claim did. So the customer's earliest refund is
+  /// min(claimedAt + CLAIM_START_GRACE, deadline): `possibleFrom` is that time, and `rule` says
+  /// which one gives it, 'idleClaim' or 'deadline' (a claim made less than CLAIM_START_GRACE before
+  /// the deadline; at an exact tie the idle-claim rule gives no earlier refund, so 'deadline').
+  /// claimedAt is the claim's block time from the index (the JobClaimed block), so no live read is
+  /// needed; `possibleNow` and `secondsLeft` use the chain's clock. Once work starts, or after a
+  /// release, the customer has the usual remedies only. From the deadline on, the customer's
+  /// refund is the timeout refund, whatever the claim did, so this is null.
   function idleClaimRefund(r, now) {
     if (r.posted !== 1 || r.operator === ZERO_ADDRESS || !ASKING.has(r.status) || now >= r.deadline) return null;
     const price = `${money(r.price).usdt} USDT`;
     const remedies =
       'If nothing is delivered by the deadline, the customer can refund then; if a delivery is junk, the customer can dispute it within 3 days of delivery.';
-    const shut = (line) => ({ by: 'customer', call: 'refund', possibleFrom: null, possibleNow: false, secondsLeft: null, line });
+    const shut = (line) => ({ by: 'customer', call: 'refund', possibleFrom: null, possibleNow: false, secondsLeft: null, rule: null, line });
     if (r.status === 'InProgress') return shut(`Work has started, so the idle-claim refund is no longer possible. ${remedies}`);
     if (BigInt(r.advance_released) > 0n) return shut(`An amount was released early, so the idle-claim refund is not possible. ${remedies}`);
-    const from = Number(r.claimed_ts) + CLAIM_START_GRACE_S;
+    const graceEnds = Number(r.claimed_ts) + CLAIM_START_GRACE_S;
+    const deadline = Number(r.deadline);
+    if (graceEnds >= deadline) {
+      // Before the deadline here, so not possible yet.
+      const lead =
+        graceEnds === deadline
+          ? 'The hour after the claim ends exactly at the deadline, so the idle-claim rule gives no earlier refund: '
+          : 'The deadline comes first: ';
+      const tail = graceEnds === deadline ? '' : ' The idle-claim refund would open only an hour after the claim, which is later.';
+      return {
+        by: 'customer',
+        call: 'refund',
+        possibleFrom: iso(deadline),
+        possibleNow: false,
+        secondsLeft: Math.max(0, deadline - now),
+        rule: 'deadline',
+        line:
+          `The operator claimed this job and has not started work yet. ${lead}from the deadline the customer can refund if nothing is delivered, ` +
+          `even if work has started.${tail}`,
+      };
+    }
+    const from = graceEnds;
     const possibleNow = now >= from;
     let line;
     if (possibleNow) {
@@ -547,7 +572,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         'The operator claimed this job and has not started work yet. If work has still not started and nothing is released one hour after ' +
         `the claim, the customer can refund and get the full ${price} back.`;
     }
-    return { by: 'customer', call: 'refund', possibleFrom: iso(from), possibleNow, secondsLeft: Math.max(0, from - now), line };
+    return { by: 'customer', call: 'refund', possibleFrom: iso(from), possibleNow, secondsLeft: Math.max(0, from - now), rule: 'idleClaim', line };
   }
 
   async function jobDetail(jobId) {

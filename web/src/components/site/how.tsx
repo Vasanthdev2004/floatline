@@ -24,7 +24,7 @@ import type {
   WalkAway,
 } from "@/lib/api";
 import { amountFromWei, short, useApi, useDocument, whenParts } from "@/lib/api";
-import { isMove, limitedByTag, moveTitle, NOTE_HASH_MISMATCH, NOTE_STATUS, systemLine, walkAwaySentence } from "@/lib/negotiation";
+import { earliestRefund, isMove, limitedByTag, moveTitle, NOTE_HASH_MISMATCH, NOTE_STATUS, systemLine, walkAwaySentence, type EarliestRefundRule } from "@/lib/negotiation";
 import { cn } from "@/lib/utils";
 
 // Two sections of the home page, both about the early payment.
@@ -791,8 +791,8 @@ type Neg = {
   /** The cap the release (or else the latest ask) carried: what the record allowed at that block. */
   cap: { amount: Amount; rateBps: number; by: LimitedBy; byRate: Amount } | null;
   walk: WalkAway | null;
-  /** A claimed posted job not started yet: when the customer's idle-claim refund opens, and whether it has. */
-  idle?: { at: string; now: boolean } | null;
+  /** A claimed posted job not started yet: when the customer's earliest refund opens (the idle-claim hour or the deadline, whichever comes first), and whether it has. */
+  idle?: { at: string; now: boolean; rule: EarliestRefundRule; tie: boolean } | null;
   records: { operator: OperatorRecord | null; customer: CustomerRecord | null };
   thread: ThreadEntry[];
   receipt: { label: string; at: string | null; amount: Amount; to: string; early?: boolean; pending?: boolean; loss?: boolean }[];
@@ -816,7 +816,8 @@ function fromDetail(d: JobDetail): Neg | null {
         : { amount: n.inEscrow, kind: "escrow" as const };
   const opName = named(d.operator, "the operator");
   const cuName = named(d.customer, "the customer");
-  const idleAt = whenParts(n.idleClaimRefund?.possibleFrom);
+  const earliest = earliestRefund(n.idleClaimRefund, d);
+  const idleAt = whenParts(earliest?.at);
   const receipt: Neg["receipt"] = [];
   if (d.receipt?.steps?.length) {
     for (const st of d.receipt.steps) {
@@ -849,7 +850,7 @@ function fromDetail(d: JobDetail): Neg | null {
     rest,
     cap: capFrom ? { amount: capFrom.cap, rateBps: capFrom.rateBps, ...capTerms(d.price, d.budget, capFrom.cap, capFrom.rateBps) } : null,
     walk: n.ifWalkAway,
-    idle: idleAt ? { at: `${idleAt.day}, ${idleAt.time}`, now: Boolean(n.idleClaimRefund?.possibleNow) } : null,
+    idle: earliest && idleAt ? { at: `${idleAt.day}, ${idleAt.time}`, now: earliest.now, rule: earliest.rule, tie: earliest.tie } : null,
     records: d.records ?? { operator: null, customer: null },
     thread,
     receipt,

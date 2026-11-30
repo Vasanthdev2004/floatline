@@ -2,7 +2,7 @@
 
 import type { CSSProperties, ReactNode } from "react";
 import { amountFromWei, whenParts, type Amount, type JobDetail } from "@/lib/api";
-import { limitedByTag, refundTag } from "@/lib/negotiation";
+import { earliestRefund, limitedByTag, refundTag } from "@/lib/negotiation";
 import { Money } from "@/components/ds";
 import { cn } from "@/lib/utils";
 import { capWhen, isZero, shareOf, shown, weiOf, type CapWork } from "./amounts";
@@ -188,17 +188,23 @@ function EndsLine({ job, op, cust, late }: { job: JobDetail; op: string; cust: s
     );
   } else if ((job.status === "Funded" || job.status === "InProgress") && n.ifWalkAway) {
     const w = n.ifWalkAway;
-    // a claimed posted job not started yet: the idle-claim refund comes before the deadline (spec 19, A15)
-    const idle = n.idleClaimRefund;
-    const idleAt = whenParts(idle?.possibleFrom);
+    // a claimed posted job not started yet: the customer's earliest refund is the idle-claim hour or
+    // the deadline, whichever comes first (spec 19, A15)
+    const idle = earliestRefund(n.idleClaimRefund, job);
+    const idleAt = whenParts(idle?.at);
+    const idleWhen = idleAt ? `${idleAt.day.replace(/ \d{4}$/, "")}, ${idleAt.time}` : "";
     body = isZero(w.keptByOperator) ? (
       <>
         If <B>{op}</B> walks away now, <B>{cust}</B> can get back all <B>{shown(w.customerRecovers)}</B>{" "}
-        {idle?.possibleNow && idleAt ? (
+        {idle?.now && idleAt ? (
           "now, by refunding the idle claim"
+        ) : idle?.rule === "deadline" && idleAt ? (
+          <>
+            from <B>{idleWhen}</B>, the deadline, {idle.tie ? "when the idle-claim hour also ends" : "which comes before the idle-claim hour ends"}
+          </>
         ) : idleAt ? (
           <>
-            from <B>{`${idleAt.day.replace(/ \d{4}$/, "")}, ${idleAt.time}`}</B> if work has not started, otherwise after the deadline
+            from <B>{idleWhen}</B> if work has not started, otherwise after the deadline
           </>
         ) : (
           "after the deadline"

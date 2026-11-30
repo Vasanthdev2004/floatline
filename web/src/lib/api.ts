@@ -321,11 +321,15 @@ export type DeliveredExits = {
  * The customer's refund of a claim left idle (spec 19, A15), on a claimed posted job that is Funded or
  * InProgress, before its deadline. JobVault lets the customer refund the full price while the job is
  * still Funded (the operator never called startWork), nothing was released, and the claim start grace
- * has passed since the claim. `possibleFrom` is the claim's block time (JobVault's claimedAt) +
- * CLAIM_START_GRACE; `possibleNow` and `secondsLeft` use the chain's clock. After startWork or a release
- * `possibleFrom` is null, `possibleNow` false, and `line` names the remedies left (the deadline refund, a
- * dispute within the review period). From the deadline on the object is null: the customer's refund is
- * then the timeout refund.
+ * has passed since the claim. It also lets the customer refund any job not yet delivered from its
+ * deadline on, even if work has started. So `possibleFrom` is the earlier of the two: the claim's block
+ * time (JobVault's claimedAt) + CLAIM_START_GRACE, or the deadline; `rule` says which one gives it
+ * ("deadline" for a claim made less than CLAIM_START_GRACE before the deadline, and at an exact tie, where
+ * the idle-claim rule gives no earlier refund). `possibleNow` and `secondsLeft` use the chain's clock;
+ * `possibleNow` is only ever true under "idleClaim". After startWork or a release `possibleFrom` and
+ * `rule` are null, `possibleNow` false, and `line` names the remedies left (the deadline refund, a dispute
+ * within the review period). From the deadline on the object is null: the customer's refund is then the
+ * timeout refund.
  */
 export type IdleClaimRefund = {
   by: "customer";
@@ -333,6 +337,8 @@ export type IdleClaimRefund = {
   possibleFrom: string | null;
   possibleNow: boolean;
   secondsLeft: number | null;
+  /** Which rule gives `possibleFrom`: the idle-claim hour, or the deadline when it comes first. */
+  rule: "idleClaim" | "deadline" | null;
   line: string;
 };
 

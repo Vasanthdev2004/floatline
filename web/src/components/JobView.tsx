@@ -23,7 +23,7 @@ import {
   type TimelineEvent,
 } from "@/lib/api";
 import { cn, jobPriceMorph } from "@/lib/utils";
-import { REFUND_REASON, refundLine, refundTag } from "@/lib/negotiation";
+import { earliestRefund, REFUND_REASON, refundLine, refundTag } from "@/lib/negotiation";
 import { HashCheck } from "./DocText";
 import { Negotiation } from "./Negotiation";
 import { isZero, shown } from "./negotiation/amounts";
@@ -480,11 +480,20 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
   }
   if (job.status === "InProgress") return { tone: "live", icon: Hourglass, lead: "In progress.", body: <>{op} delivers next.{early}</> };
   if (job.status === "Funded") {
-    // a claimed posted job: the customer can take back a claim left idle (spec 19, A15)
+    // a claimed posted job: the customer can take back a claim left idle (spec 19, A15), or refund
+    // from the deadline when that comes first
     const idle = n.idleClaimRefund;
+    const earliest = earliestRefund(idle, job);
     const idleText =
       idle?.possibleFrom && idle.possibleNow ? (
         <> {c.op} has not started work an hour after claiming, so {c.cust} can refund the full price now.</>
+      ) : earliest?.rule === "deadline" ? (
+        <>
+          {" "}
+          {earliest.tie
+            ? `The idle-claim hour ends at the deadline, so it gives no earlier refund: from ${clockTime(earliest.at)}, ${c.cust} can refund if nothing is delivered, even if work has started.`
+            : `The deadline comes first: from ${clockTime(earliest.at)}, ${c.cust} can refund if nothing is delivered, even if work has started.`}
+        </>
       ) : idle?.possibleFrom ? (
         <>
           {" "}
@@ -679,9 +688,53 @@ function IdleClaimNotice({ c, grace, reviewSecs }: { c: Ctx; grace: number; revi
   }
 
   const left = Math.max(0, idle.secondsLeft ?? 0);
+  const claimed = clockTime(job.claimedAt);
+
+  // claimed less than the hour before the deadline: the deadline comes first, and from it the
+  // customer can refund undelivered work even if work has started (JobVault: the earlier of
+  // claimedAt + CLAIM_START_GRACE and the deadline). At an exact tie the hour gives nothing earlier.
+  const earliest = earliestRefund(idle, job, grace);
+  if (earliest?.rule === "deadline") {
+    const at = clockTime(earliest.at);
+    const claimedMs = job.claimedAt ? Date.parse(job.claimedAt) : NaN;
+    const span = Date.parse(job.deadline) - claimedMs; // from the claim to the deadline, ms
+    const share = Number.isFinite(span) && span > 0 ? Math.max(0, Math.min(1, 1 - (left * 1000) / span)) : 0;
+    const hourEnds = Number.isFinite(claimedMs) ? clockTime(new Date(claimedMs + grace * 1000).toISOString()) : "";
+    return (
+      <Notice label="If the claim sits idle" aside={<Chip tone="open">{duration(left * 1000)} to the deadline</Chip>}>
+        <p>
+          {c.op} claimed this job {earliest.tie ? `exactly ${period(grace)}` : `less than ${period(grace)}`} before the deadline and has not started work yet.{" "}
+          {earliest.tie ? (
+            <>
+              The idle-claim hour ends at the deadline, so it gives no earlier refund: from <span className={strong}>{at}</span>, {c.cust} can refund if nothing is delivered, even if work
+              has started.
+            </>
+          ) : (
+            <>
+              The deadline comes first: from <span className={strong}>{at}</span>, {c.cust} can refund if nothing is delivered, even if work has started.
+              {hourEnds ? ` The idle-claim refund would open only at ${hourEnds}, which is later.` : null}
+            </>
+          )}
+        </p>
+        <div className="mt-4" role="img" aria-label={`${duration(left * 1000)} from now to the deadline, by the chain's clock.`}>
+          <div className="relative h-2 rounded-full bg-raised-2">
+            <span className="absolute inset-y-0 left-0 rounded-full bg-info/70" style={{ width: `${share * 100}%` }} />
+            <span aria-hidden className="absolute -inset-y-1 right-0 w-0.5 rounded-full bg-ink" />
+          </div>
+          <div aria-hidden className="t-small mt-1.5 flex justify-between gap-3 text-faint">
+            <span>Claimed {claimed}</span>
+            <span className="text-right text-muted">Deadline, refund possible from {at}</span>
+          </div>
+        </div>
+        <p className="t-small mt-3 text-faint">
+          By the chain&apos;s clock. Starting work does not change this: if nothing is delivered by {at}, {c.cust} can refund what is still in escrow. A delivery can be disputed within {review} of it.
+        </p>
+      </Notice>
+    );
+  }
+
   const done = idle.possibleNow || left === 0;
   const share = done ? 1 : Math.max(0, Math.min(1, 1 - left / Math.max(1, grace)));
-  const claimed = clockTime(job.claimedAt);
   const from = clockTime(idle.possibleFrom);
   return (
     <Notice
@@ -1017,7 +1070,7 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
   // the deadline only governs a job until it is delivered; after that the review cutoff does
   const delivering = job.status === "Posted" || job.status === "Funded" || job.status === "InProgress";
   const clock = delivering ? deliverClock(job.deadline, now) : null;
-  const idle = job.negotiation?.idleClaimRefund ?? null;
+  const earliest = earliestRefund(job.negotiation?.idleClaimRefund, job);
   const reviewing = job.status === "Delivered" && !job.disputed;
   const adv = job.advance;
   return (
@@ -1074,10 +1127,21 @@ function Facts({ c, now, reviewEnd }: { c: Ctx; now: number; reviewEnd: Date | n
                 {clock?.short && !clock.passed ? <Chip tone="danger">Short on time</Chip> : null}
               </p>
               <p className="t-small text-faint">
-                {job.status === "Posted" && clock?.passed ? "Claims closed" : clock?.passed ? "Delivery closed; refund possible since" : idle?.possibleFrom ? "Delivery closes" : "Delivery closes and a refund is possible from"}{" "}
+                {job.status === "Posted" && clock?.passed
+                  ? "Claims closed"
+                  : clock?.passed
+                    ? "Delivery closed; refund possible since"
+                    : earliest?.rule === "idleClaim"
+                      ? "Delivery closes"
+                      : "Delivery closes and a refund is possible from"}{" "}
                 {when(job.deadline)}
-                {/* a claimed posted job not started yet: the customer's refund opens before the deadline (spec 19, A15) */}
-                {!clock?.passed && idle?.possibleFrom ? `; the idle-claim refund ${idle.possibleNow ? "has been open since" : "opens"} ${when(idle.possibleFrom)}` : null}
+                {/* a claimed posted job not started yet: the customer's refund opens at the idle-claim hour or the deadline, whichever comes first (spec 19, A15) */}
+                {!clock?.passed && earliest?.rule === "idleClaim" ? `; the idle-claim refund ${earliest.now ? "has been open since" : "opens"} ${when(earliest.at)}` : null}
+                {!clock?.passed && earliest?.rule === "deadline"
+                  ? earliest.tie
+                    ? ", even if work has started; the idle-claim hour ends then too, so it gives no earlier refund"
+                    : ", even if work has started; this comes before the idle-claim hour ends"
+                  : null}
               </p>
             </Fact>
           ) : reviewing ? (

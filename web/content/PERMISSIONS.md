@@ -16,8 +16,12 @@ cannot release, ask for or decline an early payment, withdraw anyone's ask, rule
 a job where it is itself the customer or the operator, move escrow anywhere but to a job's own
 customer or operator, change who gets paid or how much, erase or edit credit history, upgrade
 the contract, or change the token or the registry. It does not choose whose jobs can carry an
-early release, and it puts no money into any job: an early release comes only out of the
-customer's own escrow. Team wallets that post or take jobs are flagged on the proof page.
+early release, and as admin it contributes no funds to another customer's job: an early release
+comes only out of that customer's own escrow. A team wallet, or the Safe itself when it holds an
+Agent ID, can post or take a job as an ordinary party, with its own USDT; such jobs are named as
+team jobs. A post sent through the Safe or another contract is an indirect call and is not
+counted on the proof page, whose holder count counts only transactions sent directly to
+JobVault.
 
 The deployer key has no powers. JobVault is deployed with the Safe as admin.
 
@@ -106,10 +110,12 @@ None of these exist in the code:
 
 ## Conflict of interest
 
-The team controls the Safe that resolves disputes, and team wallets can also post, fund or take
-jobs; they are flagged on the proof page. This is not independent arbitration. A dispute that
-involves a team wallet is decided by the team, under the written
-[dispute policy](DISPUTE-POLICY.md), with the reason published. The Safe itself cannot rule on
+The team controls the Safe that resolves disputes, and team wallets, or the Safe itself when it
+holds an Agent ID, can also post, fund or take jobs as ordinary parties with their own USDT; such
+jobs are named as team jobs. A team wallet that calls JobVault directly is flagged on the proof
+page; a call sent through the Safe or another contract is not counted there. This is not
+independent arbitration. A dispute that involves a team wallet is decided by the team, under
+the written [dispute policy](DISPUTE-POLICY.md), with the reason published. The Safe itself cannot rule on
 a job where it is the customer or the operator: the contract refuses that ruling. The contract
 sets no deadline for a ruling; the dispute policy says what that means.
 

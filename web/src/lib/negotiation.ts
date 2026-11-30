@@ -6,6 +6,7 @@ import type {
   AdvanceStatus,
   Amount,
   AskBlocker,
+  IdleClaimRefund,
   LimitedBy,
   NoteMismatch,
   NoteStatus,
@@ -200,25 +201,57 @@ export function releaseNearDeadline(deadline: string | null | undefined, now: nu
   return Number.isFinite(left) && left > 0 && left < RELEASE_WARN_HOURS * 3600 * 1000;
 }
 
+/** Which JobVault rule gives a claimed posted job's customer the earliest refund (spec 19, A15). */
+export type EarliestRefundRule = "idleClaim" | "deadline";
+
+/**
+ * When the customer of a claimed posted job that has not started can first refund it, from the API's
+ * idleClaimRefund and the job's deadline. JobVault allows the refund from the earlier of claimedAt +
+ * CLAIM_START_GRACE (the idle-claim rule) and the deadline (the timeout refund, open even if work has
+ * started), so a claim made less than an hour before the deadline is refundable from the deadline.
+ * `rule` is "deadline" then, and at an exact tie (`tie`: the claim was exactly `grace` seconds
+ * before the deadline), where the idle-claim rule gives no earlier refund. The deadline check here
+ * also covers an API that predates `rule`. `grace` is JobVault's CLAIM_START_GRACE (1 hour). Null
+ * when the idle-claim refund is closed (work started, or something was released) or gone (past the
+ * deadline).
+ */
+export function earliestRefund(
+  idle: IdleClaimRefund | null | undefined,
+  job: { deadline: string; claimedAt: string | null },
+  grace = 3600,
+): { at: string; rule: EarliestRefundRule; now: boolean; tie: boolean } | null {
+  if (!idle?.possibleFrom) return null;
+  const from = Date.parse(idle.possibleFrom);
+  const end = Date.parse(job.deadline);
+  const claimed = job.claimedAt ? Date.parse(job.claimedAt) : NaN;
+  // when the hour after the claim ends; an API without `rule` gave it as possibleFrom
+  const hourEnds = Number.isFinite(claimed) ? claimed + grace * 1000 : idle.rule ? NaN : from;
+  if (idle.rule === "deadline" || (Number.isFinite(end) && from >= end)) return { at: job.deadline, rule: "deadline", now: false, tie: hourEnds === end };
+  return { at: idle.possibleFrom, rule: "idleClaim", now: idle.possibleNow, tie: false };
+}
+
 /**
  * The walk-away line: what each side ends with if the operator stops now. Names are what the page
- * shows for each party (a handle the chain returned, or a short address). `idle` is the idle-claim
- * refund on a claimed posted job that has not started (spec 19, A15): `at` is when it opens, already
- * formatted, and `now` whether it is open by the chain's clock. Without it the deadline is the way back.
+ * shows for each party (a handle the chain returned, or a short address). `idle` is the customer's
+ * earliest refund on a claimed posted job that has not started (spec 19, A15; see earliestRefund):
+ * `at` is when it opens, already formatted, `now` whether it is open by the chain's clock, and `rule`
+ * whether the idle-claim hour or the deadline gives it. Without it the deadline is the way back.
  */
 export function walkAwaySentence(
   operator: string,
   customer: string,
   w: WalkAway | null | undefined,
-  idle?: { at: string; now: boolean } | null,
+  idle?: { at: string; now: boolean; rule?: EarliestRefundRule; tie?: boolean } | null,
 ): string | null {
   if (!w) return null;
   if (isZero(w.keptByOperator)) {
     const when = idle?.now
       ? "now, by refunding the idle claim"
-      : idle
-        ? `from ${idle.at} if work has not started, otherwise after the deadline`
-        : "after the deadline";
+      : idle?.rule === "deadline"
+        ? `from ${idle.at}, the deadline, ${idle.tie ? "when the idle-claim hour also ends" : "which comes before the idle-claim hour ends"}`
+        : idle
+          ? `from ${idle.at} if work has not started, otherwise after the deadline`
+          : "after the deadline";
     return `If ${operator} walks away now, ${customer} can get back all ${w.customerRecovers.usdt} ${when}. Nothing has been released early.`;
   }
   return (
