@@ -8,7 +8,7 @@
 // Every command prints one JSON object on stdout. On failure it prints
 // {"ok": false, "error": "..."} and exits 1.
 
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
@@ -364,15 +364,118 @@ function decodeRevert(err) {
   return { error: 'call failed', args: [], hint: String(err?.message ?? err) };
 }
 
-async function getJob(cfg, jobId) {
+/// The job's on-chain record, or null when no job has this ID.
+async function getJobOrNull(cfg, jobId) {
   const j = await client(cfg).readContract({
     address: contractAddress(cfg, 'jobVault'),
     abi: VAULT_ABI,
     functionName: 'getJob',
     args: [jobId],
   });
-  if (j.customer === ZERO) throw new UserError(`unknown job ${jobId}`);
+  return j.customer === ZERO ? null : j;
+}
+
+async function getJob(cfg, jobId) {
+  const j = await getJobOrNull(cfg, jobId);
+  if (!j) throw new UserError(`unknown job ${jobId}`);
   return j;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// local job state: what this agent built, so a restart never loses a salt
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Each createJob / postJob built with --from is saved here, keyed by job ID. The file holds
+// only public values (addresses, hashes, amounts, the salt, a file path). The chain is always
+// the source of truth: `resume` re-reads every job and reports where the file disagrees.
+
+const STATE_VERSION = 1;
+
+function stateFile(cfg) {
+  return process.env.FLOATLINE_STATE ? resolve(process.env.FLOATLINE_STATE) : resolve(dirname(cfg._path), '.floatline', 'jobs.json');
+}
+
+function loadState(path) {
+  if (!existsSync(path)) return { version: STATE_VERSION, jobs: [] };
+  let state;
+  try {
+    state = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    throw new UserError(`the job state file ${path} is not valid JSON. Move it aside; every job that was sent is still on chain (jobs --mine <0x>).`);
+  }
+  if (!state || !Array.isArray(state.jobs)) throw new UserError(`the job state file ${path} has no "jobs" list`);
+  return state;
+}
+
+/// Write to a temp file in the same folder, then rename over the old file, so a crash
+/// mid-write never leaves a half-written state file.
+function saveState(path, state) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+function sameDeployment(cfg, e) {
+  return Number(e.chainId) === Number(cfg.chainId) && typeof e.jobVault === 'string' && e.jobVault.toLowerCase() === contractAddress(cfg, 'jobVault').toLowerCase();
+}
+
+const sameAddr = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+
+/// Upsert by job ID: building the same job again replaces its entry, never adds a second one.
+function recordJob(cfg, entry) {
+  const path = stateFile(cfg);
+  try {
+    const state = loadState(path);
+    const i = state.jobs.findIndex((e) => e.jobId === entry.jobId && sameDeployment(cfg, e));
+    if (i >= 0) state.jobs[i] = entry;
+    else state.jobs.push(entry);
+    state.version = STATE_VERSION;
+    saveState(path, state);
+    return { file: path, saved: true, updated: i >= 0 };
+  } catch (err) {
+    return {
+      file: path,
+      saved: false,
+      error: err?.message ?? String(err),
+      note: `The job could not be saved locally. Keep its salt (${entry.salt}) and terms file yourself: without the salt the same job ID cannot be rebuilt.`,
+    };
+  }
+}
+
+/// The salt of an earlier build of the same job (same builder, parties, terms, price, budget)
+/// that never reached the chain. Reusing it means a rebuilt transaction has the same job ID, so
+/// sending both can never create two jobs: the second one reverts with JobExists.
+async function reusableSalt(cfg, match) {
+  let state;
+  try {
+    state = loadState(stateFile(cfg));
+  } catch {
+    return null;
+  }
+  const candidates = state.jobs
+    .filter(
+      (e) =>
+        sameDeployment(cfg, e) &&
+        e.kind === match.kind &&
+        sameAddr(e.from, match.from) &&
+        sameAddr(e.customer, match.customer) &&
+        (match.operator === null ? e.operator === null : sameAddr(e.operator, match.operator)) &&
+        e.termsHash === match.termsHash &&
+        e.price === match.price &&
+        e.budget === match.budget,
+    )
+    .sort((a, b) => String(b.savedAt).localeCompare(String(a.savedAt)));
+  for (const e of candidates) {
+    if (!isHex(e.salt) || e.salt.length !== 66) continue;
+    if ((await getJobOrNull(cfg, e.jobId)) === null) return e.salt;
+  }
+  return null;
 }
 
 function jobView(jobId, j) {
@@ -407,6 +510,7 @@ async function cmdCalldata(cfg, fn, opt) {
   let abi;
   let args;
   let functionName = fn;
+  let record = null; // createJob / postJob: what to save locally once the build is for real use
   const extra = {};
   const summary = {};
 
@@ -421,13 +525,21 @@ async function cmdCalldata(cfg, fn, opt) {
       throw new UserError('--deadline-hours must be between 1.25 and 167 (the contract allows 1 hour to 7 days; a margin is kept for clock drift)');
     }
     if (budget > price) throw new UserError('--budget cannot exceed --price');
-    const salt = opt.salt ? bytes32(opt.salt, '--salt') : toHex(randomBytes(32));
+    const from = opt.from ? addr(opt.from, '--from') : null;
+    const match = { kind: 'created', from, customer, operator, termsHash, price: formatUnits(price, 18), budget: formatUnits(budget, 18) };
+    const reused = !opt.salt && from ? await reusableSalt(cfg, match) : null;
+    const salt = opt.salt ? bytes32(opt.salt, '--salt') : (reused ?? toHex(randomBytes(32)));
     const deadline = BigInt(Math.floor(Date.now() / 1000) + Math.round(hours * 3600));
     to = vault();
     abi = VAULT_ABI;
     args = [salt, customer, operator, price, budget, termsHash, deadline];
     extra.jobId = deriveJobId(cfg, operator, salt);
     extra.salt = salt;
+    if (reused) {
+      extra.saltReused = true;
+      extra.saltNote = 'Same salt as an earlier build of this job that is not on chain yet, so this is the same job ID: sending both can never create two jobs.';
+    }
+    record = { ...match, role: 'operator', salt, termsFile: opt['terms-file'] ? resolve(opt['terms-file']) : null, deadline: iso(deadline), deadlineHours: hours };
     Object.assign(summary, {
       customer,
       operator,
@@ -447,13 +559,20 @@ async function cmdCalldata(cfg, fn, opt) {
     }
     if (budget > price) throw new UserError('--budget cannot exceed --price');
     const customer = addr(need(opt, 'from'), '--from');
-    const salt = opt.salt ? bytes32(opt.salt, '--salt') : toHex(randomBytes(32));
+    const match = { kind: 'posted', from: customer, customer, operator: null, termsHash, price: formatUnits(price, 18), budget: formatUnits(budget, 18) };
+    const reused = opt.salt ? null : await reusableSalt(cfg, match);
+    const salt = opt.salt ? bytes32(opt.salt, '--salt') : (reused ?? toHex(randomBytes(32)));
     const deadline = BigInt(Math.floor(Date.now() / 1000) + Math.round(hours * 3600));
     to = vault();
     abi = VAULT_ABI;
     args = [salt, price, budget, termsHash, deadline];
     extra.jobId = derivePostedJobId(cfg, customer, salt);
     extra.salt = salt;
+    if (reused) {
+      extra.saltReused = true;
+      extra.saltNote = 'Same salt as an earlier build of this job that is not on chain yet, so this is the same job ID: sending both can never post it twice.';
+    }
+    record = { ...match, role: 'customer', salt, termsFile: opt['terms-file'] ? resolve(opt['terms-file']) : null, deadline: iso(deadline), deadlineHours: hours };
     extra.note = 'Approve exactly the price first (calldata approve --amount <price>). The price is escrowed when this is sent, and comes back with cancelPosted until someone claims the job.';
     Object.assign(summary, { customer, price: money(price), budget: money(budget), termsHash, deadline: iso(deadline), claimableBy: 'any other Agent ID holder' });
   } else if (fn === 'claimJob') {
@@ -547,6 +666,30 @@ async function cmdCalldata(cfg, fn, opt) {
       out.simulation = { ok: false, ...decodeRevert(err) };
     }
     out.bawPreview = `baw contract-call preview --binanceChainId ${cfg.chainId} --from ${from} --to ${to} --value 0 --inputData ${data} --json`;
+    // Save the job (salt included) before anything is sent, so a restart can pick it up with
+    // `resume`. A build that fails simulation is not saved: it must not be sent.
+    if (record) {
+      out.state = out.simulation.ok
+        ? recordJob(cfg, {
+            jobId: out.jobId,
+            kind: record.kind,
+            role: record.role,
+            from: record.from,
+            customer: record.customer,
+            operator: record.operator,
+            salt: record.salt,
+            termsFile: record.termsFile,
+            termsHash: record.termsHash,
+            price: record.price,
+            budget: record.budget,
+            deadline: record.deadline,
+            deadlineHours: record.deadlineHours,
+            chainId: cfg.chainId,
+            jobVault: to,
+            savedAt: new Date().toISOString(),
+          })
+        : { saved: false, note: 'Not saved: the simulation failed, so this must not be sent.' };
+    }
   }
   return out;
 }
@@ -629,10 +772,14 @@ async function cmdQuote(cfg, opt) {
 
 async function cmdJob(cfg, opt) {
   const jobId = bytes32(need(opt, 'job'), '--job');
+  return readJob(cfg, jobId, await getJob(cfg, jobId));
+}
+
+/// The full job view printed by `job --job J`, from an already-read job record.
+async function readJob(cfg, jobId, j) {
   const c = client(cfg);
   const vault = contractAddress(cfg, 'jobVault');
   const pool = contractAddress(cfg, 'floatPool');
-  const j = await getJob(cfg, jobId);
   const [deliveredAt, disputed, terminalAt, adv, review] = await Promise.all([
     c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'deliveredAt', args: [jobId] }),
     c.readContract({ address: vault, abi: VAULT_ABI, functionName: 'disputed', args: [jobId] }),
@@ -686,6 +833,268 @@ function nextSteps(view, out) {
     default:
       return ['This job is finished.'];
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// resume: pick saved jobs back up after a restart. The chain always wins over the file.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const CLI_PREFIX = 'node scripts/floatline.mjs';
+const quoteArg = (s) => (/[\s"']/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s);
+const CONFIRM_NOTE =
+  'Every step that sends a transaction still goes through the transaction pattern: build with --from, run bawPreview, show the preview, and get the user\'s explicit yes for that one transaction.';
+
+function roleOf(address, j) {
+  if (!address) return null;
+  if (sameAddr(address, j.customer)) return 'customer';
+  if (j.operator !== ZERO && sameAddr(address, j.operator)) return 'operator';
+  return 'none';
+}
+
+/// The one step `address` (in `role`) can take on the job right now. `action` is null when the
+/// role has nothing to send and must wait; `option` is a step it may take but need not.
+function roleStep(out, role, address, allowance) {
+  const J = out.jobId;
+  const calldata = (fn, more = '') => `${CLI_PREFIX} calldata ${fn} --job ${J}${more} --from ${address}`;
+  const step = (action, text, command = null, option = null) => ({ role, action, text, command, ...(option ? { option } : {}) });
+  const reviewOver = out.reviewEnds ? Date.parse(out.reviewEnds) <= Date.now() : false;
+
+  if (!LIVE.has(out.status)) return step(null, `This job is finished (${out.status}). Nothing to do.`);
+  if (!role) return step(null, 'Pass --address <0x> to get the next step for one party. nextSteps lists every party\'s options.');
+
+  switch (out.status) {
+    case 'Posted':
+      if (role === 'customer') {
+        return out.deadlinePassed
+          ? step('cancelPosted', 'The deadline passed and nobody claimed the job. Withdraw it to get the escrowed price back.', calldata('cancelPosted'))
+          : step(null, 'Waiting for another Agent ID holder to claim the job.', null, { action: 'cancelPosted', text: 'Withdraw it and get the price back, until someone claims it.', command: calldata('cancelPosted') });
+      }
+      return out.deadlinePassed
+        ? step(null, 'The deadline passed, so the job can no longer be claimed.')
+        : step('claimJob', 'Get the terms (brief --job J), check them against termsHash, and get the user\'s agreement to do the work. Then claim it.', calldata('claimJob', ' --terms-file <checked terms file>'));
+    case 'Created':
+      if (role === 'customer') {
+        if (out.deadlinePassed) return step('cancel', 'The deadline passed before funding. Cancel the job.', calldata('cancel'));
+        if (allowance !== null && allowance < BigInt(out.price.wei)) {
+          return step('approve', `Check the terms file against termsHash, then approve exactly the price (${out.price.usdt} USDT). Fund after the approval confirms.`, calldata('approve'));
+        }
+        return step('fund', 'The exact price is already approved. Check the terms file against termsHash, then fund.', calldata('fund'));
+      }
+      if (role === 'operator') {
+        return out.deadlinePassed
+          ? step('cancel', 'The deadline passed before funding. Cancel the job.', calldata('cancel'))
+          : step(null, 'Waiting for the customer to approve and fund. Make sure they have the job ID and the exact terms file.', null, { action: 'cancel', text: 'Either party can cancel before funding.', command: calldata('cancel') });
+      }
+      break;
+    case 'Funded':
+      if (role === 'operator') {
+        const advance = out.advance.status === 'None' && !out.deadlinePassed;
+        return step(
+          'startWork',
+          advance
+            ? 'Start work. If the user wants an advance, draw it first (quote --job J, then calldata requestAdvance): it is only possible before startWork.'
+            : 'Start work.',
+          calldata('startWork'),
+          advance ? { action: 'requestAdvance', text: 'Optional, and only before startWork. Run quote first and repeat the write-off warning.', command: calldata('requestAdvance') } : null,
+        );
+      }
+      if (role === 'customer') {
+        return out.deadlinePassed
+          ? step(null, 'Waiting for the operator to start work. The deadline has passed, so the customer may refund the full price.', null, { action: 'refund', text: 'Only if the user wants the money back.', command: calldata('refund') })
+          : step(null, 'Waiting for the operator to start work.');
+      }
+      break;
+    case 'InProgress':
+      if (role === 'operator') {
+        return step('submitDelivery', 'Do the work (check the terms file against termsHash first), record any expenses, then deliver the finished file.', calldata('submitDelivery', ' --file <deliverable file>'));
+      }
+      if (role === 'customer') {
+        return out.deadlinePassed
+          ? step(null, 'Waiting for the delivery. The deadline has passed with nothing delivered, so the customer may refund the full price.', null, { action: 'refund', text: 'Only if the user wants the money back.', command: calldata('refund') })
+          : step(null, 'Waiting for the operator to deliver.');
+      }
+      break;
+    case 'Delivered':
+      if (role === 'customer') {
+        if (out.disputed) {
+          return step(null, 'Disputed: waiting for the team\'s Safe to settle or refund.', null, { action: 'acceptDelivery', text: 'Accepting still works and withdraws the dispute.', command: calldata('acceptDelivery') });
+        }
+        return step(
+          'acceptDelivery',
+          `Get the delivered file (report --job J, or from the operator) and check it against deliveryHash. The user judges it against the acceptance criteria and decides: accept${reviewOver ? '' : `, or dispute before ${out.reviewEnds}`}.`,
+          calldata('acceptDelivery'),
+          reviewOver ? null : { action: 'dispute', text: 'Only for non-delivery or work that clearly fails the written criteria.', command: calldata('dispute') },
+        );
+      }
+      if (role === 'operator') {
+        if (out.disputed) return step(null, 'Disputed: waiting for the team\'s Safe to settle or refund.');
+        return reviewOver
+          ? step('finalizeDelivery', 'The review period is over and the customer stayed silent. Finalize to settle (it earns no credit).', calldata('finalizeDelivery'))
+          : step(null, `Waiting for the customer to accept. If they stay silent, finalize after ${out.reviewEnds}.`);
+      }
+      break;
+    default:
+      break;
+  }
+  return step(null, 'This address is not a party to this job. Nothing to do.');
+}
+
+/// Where the saved entry and the chain disagree. The chain values are the ones to use.
+function disagreementsWith(saved, j, out, isPosted) {
+  const diffs = [];
+  const check = (field, savedValue, chainValue, same) => {
+    if (!same) diffs.push({ field, saved: savedValue, chain: chainValue });
+  };
+  const chainKind = isPosted ? 'posted' : 'created';
+  check('kind', saved.kind, chainKind, saved.kind === chainKind);
+  check('customer', saved.customer, j.customer, sameAddr(saved.customer, j.customer));
+  if (saved.kind === 'created') check('operator', saved.operator, out.operator, sameAddr(saved.operator, out.operator ?? ''));
+  check('termsHash', saved.termsHash, j.termsHash, String(saved.termsHash).toLowerCase() === j.termsHash.toLowerCase());
+  const wei = (v) => {
+    try {
+      return parseUnits(String(v), 18);
+    } catch {
+      return null;
+    }
+  };
+  check('price', saved.price, out.price.exact, wei(saved.price) === j.customerPayment);
+  check('budget', saved.budget, out.budget.exact, wei(saved.budget) === j.maxOperatingBudget);
+  check('deadline', saved.deadline, out.deadline, saved.deadline === out.deadline);
+  return diffs;
+}
+
+function termsFileCheck(saved) {
+  if (!saved.termsFile) return 'none';
+  if (!existsSync(saved.termsFile)) return 'missing';
+  return hashFile(saved.termsFile).toLowerCase() === String(saved.termsHash).toLowerCase() ? 'ok' : 'changed';
+}
+
+/// A saved job with no record on chain: the transaction was never sent, or has not confirmed.
+async function resumeNotOnChain(cfg, jobId, saved, address) {
+  const check = termsFileCheck(saved);
+  const terms = check === 'ok' ? `--terms-file ${quoteArg(saved.termsFile)}` : `--terms-hash ${saved.termsHash}`;
+  const common = `--price ${saved.price} --budget ${saved.budget} ${terms} --deadline-hours ${saved.deadlineHours ?? (saved.kind === 'posted' ? 48 : 24)} --salt ${saved.salt} --from ${saved.from}`;
+  const rebuild =
+    saved.kind === 'posted'
+      ? `${CLI_PREFIX} calldata postJob ${common}`
+      : `${CLI_PREFIX} calldata createJob --operator ${saved.operator} --customer ${saved.customer} ${common}`;
+  const role = address ? (sameAddr(address, saved.from) ? saved.role : 'none') : saved.role;
+  const intro = `Not on chain: the ${saved.kind === 'posted' ? 'postJob' : 'createJob'} transaction was never sent, or has not confirmed yet. If you have its tx hash, check it with tx --hash first.`;
+  const fileNote =
+    check === 'missing'
+      ? ' The saved terms file is gone, so the rebuild uses the saved terms hash; the other party still needs the exact original file.'
+      : check === 'changed'
+        ? ' The saved terms file has changed since, so the rebuild uses the saved terms hash; the edited file no longer matches it.'
+        : '';
+  let nextStep;
+  if (role !== saved.role) {
+    nextStep = { role, action: null, text: 'This job was built by another address and is not on chain. Nothing to do.', command: null };
+  } else {
+    let action = saved.kind === 'posted' ? 'postJob' : 'createJob';
+    let command = rebuild;
+    let text = `${intro} Rebuild it with the saved salt (same job ID, so it can never create a second job) and send it.${fileNote}`;
+    if (saved.kind === 'posted') {
+      const allowance = await client(cfg).readContract({
+        address: contractAddress(cfg, 'usdt'),
+        abi: ERC20_ABI,
+        functionName: 'allowance',
+        args: [getAddress(saved.from), contractAddress(cfg, 'jobVault')],
+      });
+      if (allowance < parseUnits(String(saved.price), 18)) {
+        action = 'approve';
+        command = `${CLI_PREFIX} calldata approve --amount ${saved.price} --from ${saved.from}`;
+        text = `${intro} First approve exactly the price (${saved.price} USDT); after it confirms, rebuild with the saved salt (rebuild) and send it.${fileNote}`;
+      }
+    }
+    nextStep = { role, action, text, command };
+  }
+  return {
+    jobId,
+    onChain: false,
+    status: 'NotOnChain',
+    address: address ?? getAddress(saved.from),
+    role,
+    salt: saved.salt,
+    termsFile: saved.termsFile,
+    termsHash: saved.termsHash,
+    termsFileCheck: check,
+    rebuild,
+    nextStep,
+    saved,
+  };
+}
+
+async function resumeOne(cfg, jobId, saved, address) {
+  const j = await getJobOrNull(cfg, jobId);
+  if (!j) {
+    if (!saved) return null;
+    return resumeNotOnChain(cfg, jobId, saved, address);
+  }
+  const vault = contractAddress(cfg, 'jobVault');
+  const who = address ?? (saved ? getAddress(saved.from) : null);
+  const role = roleOf(who, j);
+  const [out, isPosted, allowance] = await Promise.all([
+    readJob(cfg, jobId, j),
+    client(cfg).readContract({ address: vault, abi: VAULT_ABI, functionName: 'posted', args: [jobId] }),
+    role === 'customer' && STATUS[j.status] === 'Created'
+      ? client(cfg).readContract({ address: contractAddress(cfg, 'usdt'), abi: ERC20_ABI, functionName: 'allowance', args: [j.customer, vault] })
+      : Promise.resolve(null),
+  ]);
+  const disagreements = saved ? disagreementsWith(saved, j, out, isPosted) : [];
+  const result = {
+    jobId,
+    onChain: true,
+    status: out.status,
+    address: who,
+    role,
+    nextStep: roleStep(out, role, who, allowance),
+    nextSteps: out.nextSteps,
+    disagreements,
+  };
+  if (disagreements.length) {
+    result.disagreementNote = `The saved entry and the chain disagree on: ${disagreements.map((d) => d.field).join(', ')}. The chain is the source of truth: use the chain values.`;
+  }
+  result.saved = saved ?? null;
+  result.job = out;
+  return result;
+}
+
+async function cmdResume(cfg, opt) {
+  const path = stateFile(cfg);
+  const state = loadState(path);
+  const address = opt.address ? addr(opt.address, '--address') : null;
+  const entries = state.jobs.filter((e) => sameDeployment(cfg, e));
+  const base = {
+    ok: true,
+    stateFile: path,
+    note: 'Status, role and next step come from the chain. The saved file only remembers salts and terms files; where it disagrees, the chain wins.',
+    confirm: CONFIRM_NOTE,
+  };
+
+  if (opt.job !== undefined) {
+    const jobId = bytes32(need(opt, 'job'), '--job');
+    const saved = entries.find((e) => e.jobId === jobId) ?? null;
+    const r = await resumeOne(cfg, jobId, saved, address);
+    if (!r) {
+      return { ok: false, jobId, error: 'unknown_job', hint: 'No job with this ID is on chain, and none is saved locally. Check the ID, or list jobs with jobs --mine <0x>.' };
+    }
+    return { ...base, ...r };
+  }
+
+  const rows = (await Promise.all(entries.map((e) => resumeOne(cfg, e.jobId, e, address)))).filter(Boolean);
+  // With --address, keep the jobs that address built or is a party to.
+  const shown = address ? rows.filter((r) => r.role !== 'none' || sameAddr(r.saved?.from, address)) : rows;
+  const rank = (r) => (!r.onChain ? 0 : LIVE.has(r.status) ? 1 : 2);
+  shown.sort((a, b) => rank(a) - rank(b) || String(b.saved?.savedAt).localeCompare(String(a.saved?.savedAt)));
+  return {
+    ...base,
+    total: shown.length,
+    notOnChain: shown.filter((r) => !r.onChain).length,
+    live: shown.filter((r) => r.onChain && LIVE.has(r.status)).length,
+    otherDeployments: state.jobs.length - entries.length,
+    jobs: shown,
+    ...(shown.length === 0 ? { hint: 'No saved jobs here. Jobs built before saving existed are still on chain: jobs --mine <0x>, then resume --job <id>.' } : {}),
+  };
 }
 
 let _logsClient;
@@ -1145,6 +1554,12 @@ Reads
   tx       --hash <0x>                    confirmed or not, decoded events, USDT transfers in order
   receipt  --tx <0x> --payer <0x> [--to <0x>]   receipt hash for a USDT payment to the merchant
 
+Resume (after a restart: where was I?)
+  resume   [--job <id>] [--address <0x>]  saved jobs (or one job, saved or not) re-read from chain:
+                                          status, the address's role, its one next step, and the saved
+                                          salt and terms file of a job not on chain yet. The chain wins
+                                          over the saved file; disagreements are listed.
+
 Files
   terms    --out <file> --title .. --deliverable .. --criteria "a|b" (--operator <0x> | --posted) --customer <0x> --price <usdt> [--budget <usdt>] [--deadline-hours n]
   hash-file <path>                        keccak256 of a file (terms or deliverable)
@@ -1167,6 +1582,11 @@ Calldata (add --from <0x> to simulate and get the exact baw preview command)
   calldata recordExpense    --job <id> --amount <usdt> --receipt-hash <0x>
   calldata submitDelivery   --job <id> (--file <f> | --delivery-hash <0x>)
   calldata acceptDelivery | dispute | finalizeDelivery | refund | cancel | cancelPosted   --job <id>
+
+  createJob / postJob with --from (and a passing simulation) save the job, salt included, to
+  .floatline/jobs.json next to config.json (set FLOATLINE_STATE to use another file). Only public
+  values are saved, never a key. Building the same job again while it is not on chain reuses its
+  salt, so it keeps the same job ID and can never be created twice.
 
 Merchant
   merchant catalog
@@ -1198,6 +1618,9 @@ async function main() {
       break;
     case 'jobs':
       out = await cmdJobs(cfg, opt);
+      break;
+    case 'resume':
+      out = await cmdResume(cfg, opt);
       break;
     case 'tx':
       out = await cmdTx(cfg, opt);

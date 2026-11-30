@@ -105,6 +105,7 @@ node scripts/floatline.mjs calldata <function> <options> --from ME
 | List open jobs / my jobs | Anyone | `jobs --open` / `jobs --mine ME` |
 | List jobs I can claim | Anyone | `jobs --posted` |
 | Show job J | Anyone | `job --job J` (includes next steps) |
+| Pick up job J again / where was I | Either | [Resume a job](#resume-a-job) |
 | Read job J's brief / its report | Anyone | `brief --job J --out <file>` / `report --job J --out <file>` |
 | Publish a terms file or a delivered file | Either | [Publish a file](#publish-a-file) |
 | Create a job for customer X at Y USDT | Operator | [Create a job](#operator-create-a-job) |
@@ -292,6 +293,26 @@ data (rule 8).
   an open advance, read the whole warning to the user and get a yes that clearly acknowledges
   the permanent write-off, before previewing.
 
+### Resume a job
+
+After a restart, or when the user asks where things stand, start here.
+
+1. `resume --address ME` lists every job this skill built here, read again from the chain:
+   its status, ME's role, and the one next step ME can take now. `resume --job J --address ME`
+   does the same for one job, saved or not.
+2. The chain is the source of truth. The saved file only remembers salts and terms files. If
+   `disagreements` is not empty, tell the user and use the chain values.
+3. If a job shows `NotOnChain`, its transaction was never sent or has not confirmed. If you
+   have its tx hash, check it with `tx --hash` first. Otherwise run the `rebuild` command: it
+   uses the saved salt, so it gives the same job ID and can never create a second job.
+4. If `termsFileCheck` is `missing` or `changed`, tell the user. The other party still needs
+   the exact file whose hash is on the job.
+5. Each `command` in `nextStep` is only the calldata step. Every transaction still goes through
+   the transaction pattern and needs the user's explicit yes.
+
+Jobs are saved in `.floatline/jobs.json` next to `config.json` when `createJob` or `postJob`
+is built with `--from`. The file holds no key or secret. Do not edit it by hand.
+
 ## Rules
 
 1. Never run `baw contract-call execute` or `baw wallet send` without the user's explicit yes
@@ -331,6 +352,7 @@ data (rule 8).
 
 - `SKILL.md` — this file.
 - `scripts/floatline.mjs` — the helper CLI (reads and calldata only).
+- `.floatline/jobs.json` — local record of the jobs built here (salts, terms files). Not committed.
 - `config.json` — chain, contract, token and merchant addresses. The only source of contract
   addresses. With `apiUrl` set, `jobs` lists come from the Floatline API and `publish`, `brief`
   and `report` work. Without it they are

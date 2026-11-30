@@ -9,7 +9,7 @@
 //   node test/e2e.mjs
 
 import { spawn, execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdtempSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -112,15 +112,22 @@ async function main() {
       }),
     );
 
-    const cli = (...args) => {
+    // Every call is a fresh process, so each `resume` below is what an agent sees after a restart.
+    const cliWith = (env, ...args) => {
       let stdout;
+      const base = { ...process.env, FLOATLINE_CONFIG: configPath };
+      delete base.FLOATLINE_STATE;
       try {
-        stdout = execFileSync(process.execPath, [CLI, ...args], { env: { ...process.env, FLOATLINE_CONFIG: configPath }, encoding: 'utf8' });
+        stdout = execFileSync(process.execPath, [CLI, ...args], { env: { ...base, ...env }, encoding: 'utf8' });
       } catch (e) {
         stdout = e.stdout;
       }
       return JSON.parse(stdout);
     };
+    const cli = (...args) => cliWith({}, ...args);
+    // Default state file: .floatline/jobs.json next to config.json.
+    const statePath = join(dir, '.floatline', 'jobs.json');
+    const savedJobs = () => JSON.parse(readFileSync(statePath, 'utf8')).jobs;
     // What `baw contract-call execute` does: send exactly the calldata the CLI produced.
     const send = async (cd, from) => mined(await wallet.sendTransaction({ to: cd.to, data: cd.data, value: 0n, account: from }));
 
@@ -150,12 +157,51 @@ async function main() {
     assert.equal(denied.simulation.ok, false);
     assert.equal(denied.simulation.error, 'AgentIdRequired');
     assert.ok(denied.simulation.hint.includes('Agent ID'));
-    ok('createJob from a wallet with no Agent ID simulates to AgentIdRequired, with a plain hint');
+    assert.equal(denied.state.saved, false);
+    assert.equal(existsSync(statePath), false);
+    ok('createJob from a wallet with no Agent ID simulates to AgentIdRequired, with a plain hint, and is not saved');
 
     assert.equal(cli('calldata', 'createJob', '--operator', operator, '--customer', 'carol.ai', '--price', '3', '--terms-file', termsPath).ok, false);
     ok('a .ai name is refused where an address is required');
 
+    // ── local job state: the salt is saved before anything is sent ──
+    const firstBuild = cli('calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '3', '--terms-file', termsPath, '--from', operator);
+    assert.equal(firstBuild.simulation.ok, true);
+    assert.equal(firstBuild.state.saved, true);
+    assert.equal(resolve(firstBuild.state.file), resolve(statePath));
+    let saved = savedJobs();
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].jobId, firstBuild.jobId);
+    assert.equal(saved[0].salt, firstBuild.salt);
+    assert.equal(saved[0].kind, 'created');
+    assert.equal(saved[0].role, 'operator');
+    assert.equal(saved[0].termsFile, resolve(termsPath));
+    assert.equal(saved[0].termsHash, terms.termsHash);
+    assert.equal(saved[0].price, '3');
+    assert.equal(saved[0].chainId, 31337);
+    assert.equal(saved[0].jobVault, vault.address);
+    ok('createJob calldata built with --from saves job ID, salt, terms file and hash locally');
+
+    // A restart before sending: building the same job again keeps the salt and the job ID.
     const create = cli('calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '3', '--terms-file', termsPath, '--from', operator);
+    assert.equal(create.salt, firstBuild.salt);
+    assert.equal(create.jobId, firstBuild.jobId);
+    assert.equal(create.saltReused, true);
+    assert.equal(create.state.updated, true);
+    assert.equal(savedJobs().length, 1);
+    ok('building the same createJob again reuses the unsent salt and does not add a second entry');
+
+    let resumed = cli('resume', '--job', create.jobId);
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.onChain, false);
+    assert.equal(resumed.status, 'NotOnChain');
+    assert.equal(resumed.salt, create.salt);
+    assert.equal(resumed.termsFile, resolve(termsPath));
+    assert.equal(resumed.termsFileCheck, 'ok');
+    assert.equal(resumed.nextStep.action, 'createJob');
+    assert.ok(resumed.rebuild.includes(`--salt ${create.salt}`));
+    ok('resume before the createJob is sent: not on chain, with the saved salt, terms file and rebuild command');
+
     assert.equal(create.simulation.ok, true);
     assert.equal(create.to, vault.address);
     assert.ok(create.bawPreview.startsWith(`baw contract-call preview --binanceChainId 31337 --from ${operator} --to ${vault.address} --value 0 --inputData 0x`));
@@ -170,15 +216,43 @@ async function main() {
     assert.equal(job.termsHash, terms.termsHash);
     ok('createJob: predicted job ID matches the contract, terms hash recorded');
 
+    resumed = cli('resume', '--job', jobId);
+    assert.equal(resumed.onChain, true);
+    assert.equal(resumed.status, 'Created');
+    assert.equal(getAddress(resumed.address), getAddress(operator));
+    assert.equal(resumed.role, 'operator');
+    assert.equal(resumed.nextStep.action, null);
+    assert.ok(resumed.nextStep.text.includes('fund'));
+    assert.deepEqual(resumed.disagreements, []);
+    assert.deepEqual(resumed.nextSteps, job.nextSteps);
+    assert.equal(resumed.saved.salt, create.salt);
+    resumed = cli('resume', '--job', jobId, '--address', customer);
+    assert.equal(resumed.role, 'customer');
+    assert.equal(resumed.nextStep.action, 'approve');
+    assert.ok(resumed.nextStep.command.includes(`calldata approve --job ${jobId} --from ${customer}`));
+    ok('resume at Created: the operator waits for funding; the customer approves first');
+
     // ── approve exactly the price, fund ──
     const approve = cli('calldata', 'approve', '--job', jobId, '--from', customer);
     assert.equal(approve.to, usdt.address);
     await send(approve, customer);
     const erc20 = parseAbi(['function allowance(address,address) view returns (uint256)', 'function balanceOf(address) view returns (uint256)', 'function transfer(address,uint256) returns (bool)']);
     assert.equal(await pub.readContract({ address: usdt.address, abi: erc20, functionName: 'allowance', args: [customer, vault.address] }), u('3'));
+    assert.equal(cli('resume', '--job', jobId, '--address', customer).nextStep.action, 'fund');
     await send(cli('calldata', 'fund', '--job', jobId, '--from', customer), customer);
     assert.equal(cli('job', '--job', jobId).status, 'Funded');
-    ok('approve is for exactly the job price; fund escrows it');
+    ok('approve is for exactly the job price; resume then says fund; fund escrows it');
+
+    resumed = cli('resume', '--job', jobId);
+    assert.equal(resumed.status, 'Funded');
+    assert.equal(resumed.role, 'operator');
+    assert.equal(resumed.nextStep.action, 'startWork');
+    assert.equal(resumed.nextStep.option.action, 'requestAdvance');
+    resumed = cli('resume', '--job', jobId, '--address', customer);
+    assert.equal(resumed.role, 'customer');
+    assert.equal(resumed.nextStep.action, null);
+    assert.equal(cli('resume', '--job', jobId, '--address', nobody).role, 'none');
+    ok('resume at Funded: the operator starts work (advance optional, before that); the customer waits');
 
     // ── quote and advance ──
     const quote = cli('quote', '--job', jobId);
@@ -193,7 +267,14 @@ async function main() {
     assert.equal(cli('job', '--job', jobId).advance.status, 'Issued');
     ok('quote 1.50 + 0.03 fee; advance lands in the operator wallet');
 
+    assert.equal(cli('resume', '--job', jobId).nextStep.option, undefined); // the advance is drawn
     await send(cli('calldata', 'startWork', '--job', jobId, '--from', operator), operator);
+
+    resumed = cli('resume', '--job', jobId);
+    assert.equal(resumed.status, 'InProgress');
+    assert.equal(resumed.nextStep.action, 'submitDelivery');
+    assert.equal(cli('resume', '--job', jobId, '--address', customer).nextStep.action, null);
+    ok('resume at InProgress: the operator does the work and delivers; the customer waits');
 
     // ── pay the merchant with a plain transfer, record the expense ──
     const payTx = await mined(await wallet.writeContract({ address: usdt.address, abi: erc20, functionName: 'transfer', args: [merchant, u('0.25')], account: operator }));
@@ -215,6 +296,16 @@ async function main() {
     job = cli('job', '--job', jobId);
     assert.equal(job.status, 'Delivered');
     assert.equal(job.deliveryHash, cli('hash-file', deliverable).hash);
+
+    resumed = cli('resume', '--job', jobId, '--address', customer);
+    assert.equal(resumed.status, 'Delivered');
+    assert.equal(resumed.role, 'customer');
+    assert.equal(resumed.nextStep.action, 'acceptDelivery');
+    assert.equal(resumed.nextStep.option.action, 'dispute');
+    resumed = cli('resume', '--job', jobId);
+    assert.equal(resumed.role, 'operator');
+    assert.equal(resumed.nextStep.action, null); // the review period is still open
+    ok('resume at Delivered: the customer accepts or disputes; the operator waits for the review period');
 
     const settle = await send(cli('calldata', 'acceptDelivery', '--job', jobId, '--from', customer), customer);
     const tx = cli('tx', '--hash', settle.transactionHash);
@@ -291,6 +382,23 @@ async function main() {
     assert.equal(queue.jobs[0].jobId, postedId);
     ok('postJob: exact approval, predicted ID, the job waits in the posted queue with no operator');
 
+    assert.equal(post.state.saved, true);
+    const savedPost = savedJobs().find((e) => e.jobId === postedId);
+    assert.equal(savedPost.kind, 'posted');
+    assert.equal(savedPost.role, 'customer');
+    assert.equal(savedPost.salt, post.salt);
+    assert.equal(savedPost.operator, null);
+    resumed = cli('resume', '--job', postedId);
+    assert.equal(resumed.status, 'Posted');
+    assert.equal(resumed.role, 'customer');
+    assert.equal(resumed.nextStep.action, null);
+    assert.equal(resumed.nextStep.option.action, 'cancelPosted');
+    assert.deepEqual(resumed.disagreements, []);
+    const claimStep = cli('resume', '--job', postedId, '--address', claimer);
+    assert.equal(claimStep.role, 'none');
+    assert.equal(claimStep.nextStep.action, 'claimJob');
+    ok('posted job: saved with its salt; resume says the customer waits (may withdraw) and another holder may claim');
+
     // Claiming is refused unless the terms the agent checked match the posted job.
     const wrongTerms = cli('calldata', 'claimJob', '--job', postedId, '--terms-hash', `0x${'99'.repeat(32)}`, '--from', claimer);
     assert.equal(wrongTerms.ok, false);
@@ -309,6 +417,16 @@ async function main() {
     assert.equal(getAddress(claimedJob.operator), getAddress(claimer));
     assert.equal(cli('calldata', 'claimJob', '--job', postedId, '--terms-file', postedTerms, '--from', operator).ok, false);
     ok('claimJob: wrong terms, no Agent ID and own job refused; the claim binds the operator and funds the job');
+
+    resumed = cli('resume', '--job', postedId, '--address', claimer);
+    assert.equal(resumed.status, 'Funded');
+    assert.equal(resumed.role, 'operator');
+    assert.equal(resumed.nextStep.action, 'startWork');
+    assert.deepEqual(resumed.disagreements, []); // a claimed posted job is still the saved posted job
+    resumed = cli('resume', '--job', postedId);
+    assert.equal(resumed.role, 'customer');
+    assert.equal(resumed.nextStep.action, null);
+    ok('posted job after the claim: resume gives the claimer startWork and the customer nothing to send');
 
     // erin is new: 50% of 3.00 is 1.50, the 1.00 budget binds.
     assert.equal(cli('quote', '--job', postedId).principal.usdt, '1.00');
@@ -336,6 +454,82 @@ async function main() {
     const mineClaimed = cli('jobs', '--mine', claimer);
     assert.deepEqual(mineClaimed.jobs.map((j) => j.status), ['Accepted']);
     ok('posted job: one live claim per Agent ID, withdrawal refunds the customer, settlement pays the pool 1.02 first');
+
+    // ── resume after a restart: a job saved but never sent, the list, chain only, disagreements ──
+    const unsent = cli('calldata', 'createJob', '--operator', operator, '--customer', customer, '--price', '2.5', '--budget', '0.5', '--terms-file', termsPath, '--deadline-hours', '12', '--from', operator);
+    assert.equal(unsent.simulation.ok, true);
+    assert.notEqual(unsent.saltReused, true);
+    resumed = cli('resume', '--job', unsent.jobId);
+    assert.equal(resumed.onChain, false);
+    assert.equal(resumed.salt, unsent.salt);
+    assert.equal(resumed.termsFile, resolve(termsPath));
+    assert.equal(resumed.nextStep.role, 'operator');
+    assert.equal(resumed.nextStep.action, 'createJob');
+    assert.ok(resumed.rebuild.includes('--price 2.5 --budget 0.5') && resumed.rebuild.includes('--deadline-hours 12'));
+    // The rebuild command really does rebuild the same job.
+    const rebuilt = cli(...resumed.rebuild.replace(/^node scripts\/floatline\.mjs /, '').match(/"[^"]*"|\S+/g).map((a) => a.replace(/^"|"$/g, '')));
+    assert.equal(rebuilt.jobId, unsent.jobId);
+    assert.equal(rebuilt.simulation.ok, true);
+    ok('a job saved but never sent: resume reports it not on chain, with its salt and a rebuild that gives the same job ID');
+
+    const list = cli('resume');
+    assert.equal(list.ok, true);
+    assert.equal(list.total, 5); // job 1, job 2, two posted jobs, the unsent one
+    assert.equal(list.notOnChain, 1);
+    assert.equal(list.jobs[0].jobId, unsent.jobId); // not on chain is listed first
+    assert.equal(new Set(list.jobs.map((r) => r.jobId)).size, 5);
+    assert.deepEqual(list.jobs.filter((r) => r.onChain).map((r) => r.status).sort(), ['Accepted', 'Accepted', 'Cancelled', 'Refunded']);
+    const forCustomer = cli('resume', '--address', customer);
+    assert.equal(forCustomer.total, 4);
+    assert.ok(!forCustomer.jobs.some((r) => r.jobId === unsent.jobId));
+    ok('resume with no --job lists every saved job from the chain; --address keeps that party\'s jobs');
+
+    const elsewhere = join(dir, 'other-state', 'jobs.json');
+    const chainOnly = cliWith({ FLOATLINE_STATE: elsewhere }, 'resume', '--job', postedId, '--address', claimer);
+    assert.equal(chainOnly.ok, true);
+    assert.equal(chainOnly.saved, null);
+    assert.equal(chainOnly.status, 'Accepted');
+    assert.equal(chainOnly.role, 'operator');
+    assert.equal(cliWith({ FLOATLINE_STATE: elsewhere }, 'resume').total, 0);
+    assert.equal(cliWith({ FLOATLINE_STATE: elsewhere }, 'resume', '--job', `0x${'22'.repeat(32)}`).error, 'unknown_job');
+    ok('resume --job works from the chain alone for a job with no saved entry; FLOATLINE_STATE moves the file');
+
+    const tampered = JSON.parse(readFileSync(statePath, 'utf8'));
+    tampered.jobs.find((e) => e.jobId === jobId).price = '9';
+    mkdirSync(dirname(elsewhere), { recursive: true });
+    writeFileSync(elsewhere, JSON.stringify(tampered));
+    const disagree = cliWith({ FLOATLINE_STATE: elsewhere }, 'resume', '--job', jobId);
+    assert.deepEqual(disagree.disagreements, [{ field: 'price', saved: '9', chain: '3' }]);
+    assert.ok(disagree.disagreementNote.includes('chain is the source of truth'));
+    assert.equal(disagree.job.price.usdt, '3.00');
+    ok('when the saved file and the chain disagree, resume says so and uses the chain');
+
+    // The state file holds only public values: no key, seed or secret of any kind.
+    const raw = readFileSync(statePath, 'utf8');
+    const allowedKeys = new Set(['jobId', 'kind', 'role', 'from', 'customer', 'operator', 'salt', 'termsFile', 'termsHash', 'price', 'budget', 'deadline', 'deadlineHours', 'chainId', 'jobVault', 'savedAt']);
+    const entries = JSON.parse(raw).jobs;
+    assert.equal(entries.length, 5);
+    for (const e of entries) for (const k of Object.keys(e)) assert.ok(allowedKeys.has(k), `unexpected key ${k} in the state file`);
+    assert.doesNotMatch(raw, /private|mnemonic|secret|seed|password|apiKey/i);
+    assert.ok(!raw.includes('ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80')); // anvil's first key
+    const publicHashes = new Set(entries.flatMap((e) => [e.jobId, e.salt, e.termsHash]));
+    for (const h of raw.match(/0x[0-9a-fA-F]{64}/g)) assert.ok(publicHashes.has(h.toLowerCase()), `unexpected 32-byte value ${h} in the state file`);
+    ok('the state file holds only job IDs, salts, hashes, addresses, amounts and paths: nothing private');
+
+    // A posted job built but never sent: resume rebuilds it, or asks for the approval first.
+    const postedState = { FLOATLINE_STATE: join(dir, 'posted-state', 'jobs.json') };
+    await send(cli('calldata', 'approve', '--amount', '2'), customer);
+    const unsentPost = cliWith(postedState, 'calldata', 'postJob', '--from', customer, '--price', '2', '--terms-file', postedTerms);
+    assert.equal(unsentPost.state.saved, true);
+    resumed = cliWith(postedState, 'resume', '--job', unsentPost.jobId);
+    assert.equal(resumed.onChain, false);
+    assert.equal(resumed.role, 'customer');
+    assert.equal(resumed.salt, unsentPost.salt);
+    assert.equal(resumed.nextStep.action, 'postJob');
+    assert.ok(resumed.rebuild.includes('calldata postJob') && resumed.rebuild.includes(`--salt ${unsentPost.salt}`));
+    await send(cli('calldata', 'approve', '--amount', '0'), customer);
+    assert.equal(cliWith(postedState, 'resume', '--job', unsentPost.jobId).nextStep.action, 'approve');
+    ok('a posted job never sent: resume gives the rebuild with the saved salt, or the exact approval first if it is gone');
 
     console.log(`\nall ${step} checks passed`);
   } finally {
