@@ -103,6 +103,21 @@ export type Credit = Meta & {
   jobsAsCustomer?: Job[];
 };
 
+/** GET /api/quote: what FloatPool would advance on a job the operator has not posted yet. */
+export type Quote = Meta & {
+  operator: Party;
+  customer: Party | null;
+  price: Amount;
+  budget: Amount;
+  rateBps: number;
+  steps: { rate: Amount; headroom: Amount; maxAdvance: Amount; budget: Amount };
+  limitedBy: "rate" | "headroom" | "maxAdvance" | "budget";
+  blocked: null | { code: string; message: string };
+  principal: Amount;
+  fee: Amount;
+  atSettlement: { poolRepaid: Amount; operatorNet: Amount };
+};
+
 export type Pool = Meta & {
   floatPool: {
     address: string; url: string | null; paused: boolean; admin: string; pendingAdmin: string | null; pendingAdminAcceptableAt: string | null;

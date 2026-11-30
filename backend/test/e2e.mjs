@@ -347,6 +347,20 @@ async function main() {
     assert.equal((await get('/api/credit/alice.ai')).status, 400);
     ok('credit: rate, limit, losses and the rate history with the job behind each change');
 
+    // alice: 40% rate, 2.30 limit, 1.65 lost for good, nothing out: 0.65 headroom.
+    const quote = (await get(`/api/quote?operator=${operator}&customer=${customer}&price=3`)).body;
+    assert.equal(quote.blocked, null);
+    assert.equal(quote.steps.rate.usdt, '1.20');
+    assert.equal(quote.limitedBy, 'headroom');
+    assert.equal(quote.principal.usdt, '0.65');
+    assert.equal(quote.fee.exact, '0.013');
+    assert.equal(quote.atSettlement.operatorNet.exact, '2.337');
+    assert.equal((await get(`/api/quote?operator=${stranger}&price=3`)).body.blocked.code, 'no_agent_id');
+    assert.equal((await get(`/api/quote?operator=${operator}&customer=${operator}&price=3`)).body.blocked.code, 'same_agent_id');
+    assert.equal((await get(`/api/quote?operator=${operator}&price=9`)).body.blocked.code, 'price_out_of_range');
+    assert.equal((await get(`/api/quote?operator=${operator}&price=abc`)).status, 400);
+    ok('quote: the advance a new job would draw, the rule that sets it, and why there would be none');
+
     const p = (await get('/api/pool')).body;
     assert.equal(p.safe.address, admin);
     assert.equal(p.safe.sameAdminOnBoth, true);

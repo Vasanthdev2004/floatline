@@ -11,6 +11,7 @@
 //   GET /api/pool                        pool numbers, caps, admin, eligible customers
 //   GET /api/pool/history                every pool event that moves money, with running totals
 //   GET /api/gate                        distinct Agent ID holders that have interacted
+//   GET /api/quote?operator=&price=&customer=&budget=  what FloatPool would advance on a job
 //
 // Every route is a GET and nothing here writes to the chain or holds a key.
 
@@ -103,6 +104,9 @@ export function createApp(cfg, { log = () => {} } = {}) {
   app.get('/api/pool', async (c) => c.json(await api.poolInfo()));
   app.get('/api/pool/history', (c) => c.json(api.poolHistory()));
   app.get('/api/gate', async (c) => c.json(await api.gate()));
+  app.get('/api/quote', async (c) =>
+    c.json(await api.quote({ operator: c.req.query('operator'), customer: c.req.query('customer'), price: c.req.query('price'), budget: c.req.query('budget') })),
+  );
 
   return { app, db, indexer, api, merchant, client };
 }

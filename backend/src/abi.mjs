@@ -70,6 +70,8 @@ export const POOL_ABI = parseAbi([
   'function FLOOR_BPS() view returns (uint16)',
   'function CAP_BPS() view returns (uint16)',
   'function FEE_BPS() view returns (uint16)',
+  'function ID_EXPOSURE_CAP_BPS() view returns (uint16)',
+  'function UTILIZATION_CAP_BPS() view returns (uint16)',
   'function CAP_RAISE_DELAY() view returns (uint256)',
   'event Deposited(address indexed lp, uint256 assets, uint256 shares)',
   'event Withdrawn(address indexed lp, uint256 assets, uint256 shares)',

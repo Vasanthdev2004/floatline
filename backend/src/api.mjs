@@ -2,7 +2,7 @@
 // contract reads, cached briefly. Nothing here takes a name: lookups are by address or job ID,
 // and a .ai handle is only ever shown next to an address that is already on-chain in Floatline.
 
-import { parseEventLogs, getAddress, isAddress, isHex, toHex } from 'viem';
+import { parseEventLogs, parseUnits, getAddress, isAddress, isHex, toHex } from 'viem';
 import { VAULT_ABI, POOL_ABI, ERC20_ABI, REGISTRY_ABI } from './abi.mjs';
 import { lower, money, iso, ttlCache, mapLimit } from './chain.mjs';
 import { HttpError } from './merchant.mjs';
@@ -509,5 +509,120 @@ export function createApi({ cfg, db, client, indexer }) {
     return { points, ...indexer.state() };
   }
 
-  return { stats, listJobs, jobDetail, featuredSettlement, credit, poolInfo, poolHistory, gate, holder };
+  // ── advance quote ──
+
+  /// The FloatPool and JobVault constants a quote needs, read once like the credit rules.
+  let quoteConstantsOnce = null;
+  function quoteConstants() {
+    quoteConstantsOnce ??= Promise.all([
+      readPool('MIN_ADVANCE'), readPool('FEE_BPS'), readPool('HARD_MAX_TOTAL_EXPOSURE'), readPool('ID_EXPOSURE_CAP_BPS'),
+      readPool('UTILIZATION_CAP_BPS'), readVault('MIN_JOB_PAYMENT'),
+    ])
+      .then(([minAdvance, feeBps, hardExposure, idCapBps, utilCapBps, minJob]) => ({
+        minAdvance, feeBps: BigInt(feeBps), hardExposure, idCapBps: BigInt(idCapBps), utilCapBps: BigInt(utilCapBps), minJob,
+      }))
+      .catch((err) => {
+        quoteConstantsOnce = null;
+        throw err;
+      });
+    return quoteConstantsOnce;
+  }
+
+  /// "3", "3.5" or "3.25" USDT, as wei.
+  function amountParam(value, name) {
+    if (typeof value !== 'string' || !/^\d{1,6}(\.\d{1,18})?$/.test(value.trim())) {
+      throw new HttpError(400, 'bad_amount', `Give the ${name} in USDT, like 3 or 3.50.`);
+    }
+    return parseUnits(value.trim(), 18);
+  }
+
+  /// What FloatPool would advance on a job the operator has not posted yet. It takes the same steps
+  /// as FloatPool._quote on live state: the price times the operator's rate, then the lowest of that,
+  /// the operator's headroom, the per-advance cap and the job's budget, then the pool-wide checks.
+  /// `limitedBy` names the step that set the amount; `blocked` says why there would be no advance.
+  /// It is an estimate: the real amount is fixed when the operator calls requestAdvance on the funded
+  /// job, and state can change before then.
+  async function quote({ operator, customer, price, budget } = {}) {
+    if (typeof operator !== 'string' || !isAddress(operator)) throw new HttpError(400, 'bad_address', 'Give the operator as a 0x address.');
+    if (customer && !isAddress(customer)) throw new HttpError(400, 'bad_address', 'Give the customer as a 0x address.');
+    const p = amountParam(price, 'price');
+    const b = budget ? amountParam(budget, 'budget') : p;
+    if (b > p) throw new HttpError(400, 'over_budget', 'The operating budget cannot be more than the price.');
+    const op = getAddress(operator);
+    const cust = customer ? getAddress(customer) : null;
+
+    const [c, k, live, opParty, custCredit] = await Promise.all([
+      cache(`credit:${op}`, () => readPool('creditOf', [op])),
+      quoteConstants(),
+      cache('quote-live', () =>
+        Promise.all([
+          readPool('paused'), readPool('maxAdvance'), readPool('maxTotalExposure'), readPool('totalAssets'),
+          readPool('totalOutstanding'), readPool('totalWrittenOff'), readVault('paused'), readVault('maxJobPayment'),
+        ]),
+      ),
+      party(op),
+      cust ? cache(`credit:${cust}`, () => readPool('creditOf', [cust])) : null,
+    ]);
+    const [poolPaused, maxAdvance, maxExposure, assets, outstanding, writtenOff, vaultPaused, maxJob] = live;
+
+    const byRate = (p * BigInt(c.rateBps)) / 10_000n;
+    const steps = [
+      ['rate', byRate],
+      ['headroom', c.headroom],
+      ['maxAdvance', maxAdvance],
+      ['budget', b],
+    ];
+    let [limitedBy, principal] = steps[0];
+    for (const [rule, v] of steps) if (v < principal) [limitedBy, principal] = [rule, v];
+    const fee = (principal * k.feeBps) / 10_000n;
+
+    const usd = (w) => money(w).usdt;
+    let blocked = null;
+    const block = (code, message) => {
+      blocked ??= { code, message };
+    };
+    if (c.agentId === 0n) block('no_agent_id', 'This address holds no Agent ID, so it cannot post jobs or draw advances.');
+    if (custCredit) {
+      if (custCredit.agentId === 0n) block('customer_no_agent_id', 'The customer holds no Agent ID, so JobVault will not take the job.');
+      else if (custCredit.agentId === c.agentId) block('same_agent_id', 'The operator and the customer are the same Agent ID.');
+      else if (!(await cache(`eligible:${custCredit.agentId}`, () => readPool('advanceEligibleCustomer', [custCredit.agentId])))) {
+        block('customer_not_eligible', "This customer is not on the pool's advance-eligible list, so its jobs draw no advance.");
+      }
+    }
+    if (poolPaused || vaultPaused) block('paused', 'The pool or JobVault is paused, so no advances are paid.');
+    if (p < k.minJob || p > maxJob) block('price_out_of_range', `JobVault takes jobs from ${usd(k.minJob)} to ${usd(maxJob)} USDT.`);
+    if (principal < k.minAdvance) {
+      block(
+        limitedBy === 'headroom' ? 'no_headroom' : 'too_small',
+        limitedBy === 'headroom'
+          ? `The operator's limit is in use: ${usd(c.headroom)} USDT left, under the ${usd(k.minAdvance)} USDT smallest advance. Repaid advances free it again.`
+          : `That comes to under ${usd(k.minAdvance)} USDT, the smallest advance the pool pays.`,
+      );
+    }
+    if (principal + fee > p) block('exceeds_escrow', 'The advance and its fee would be more than the price held in escrow.');
+    if (principal > assets - outstanding) block('liquidity', 'The pool does not have that much idle capital right now.');
+    const exposure = outstanding + writtenOff + principal;
+    if (exposure > maxExposure || exposure > k.hardExposure) block('exposure_cap', "The pool's exposure cap would be passed.");
+    if ((c.outstanding + principal) * 10_000n > k.idCapBps * assets) block('id_cap', 'One Agent ID can hold at most 10% of the pool in advances.');
+    if ((outstanding + principal) * 10_000n > k.utilCapBps * assets) block('utilization_cap', 'Advances can use at most 80% of the pool.');
+
+    const paid = blocked ? 0n : principal;
+    const paidFee = blocked ? 0n : fee;
+    return {
+      operator: opParty,
+      customer: cust ? await party(cust) : null,
+      price: money(p),
+      budget: money(b),
+      rateBps: Number(c.rateBps),
+      steps: Object.fromEntries(steps.map(([rule, v]) => [rule, money(v)])),
+      limitedBy,
+      blocked,
+      principal: money(paid),
+      fee: money(paidFee),
+      atSettlement: { poolRepaid: money(paid + paidFee), operatorNet: money(p - paid - paidFee) },
+      ...indexer.state(),
+    };
+  }
+
+  return { stats, listJobs, jobDetail, featuredSettlement, credit, poolInfo, poolHistory, gate, holder, quote };
 }

@@ -20,7 +20,7 @@ import {
   type StatusTone,
 } from "@/components/ds";
 import { Identicon } from "@/components/ds/identicon";
-import { amountFromWei, isAddress, pct, readSubject, share, short, sumAmounts, useApi, when, whenParts, type Amount, type Credit, type Job, type JobsList, type Pool } from "@/lib/api";
+import { amountFromWei, isAddress, pct, readSubject, share, short, sumAmounts, useApi, when, whenParts, type Amount, type Credit, type Job, type JobsList, type Pool, type Quote } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 // /credit: the advance rate and limit of the Agent ID one 0x address holds, as FloatPool reports
@@ -170,7 +170,7 @@ function RateChart({ history, limits, rules }: { history: Step[]; limits: Amount
 /** A label and its value, one row of the summary rail. */
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="flex items-baseline justify-between gap-4 border-b border-line py-3.5 last:border-b-0">
+    <div className="flex items-baseline justify-between gap-4 border-b border-line py-3 last:border-b-0">
       <dt className="text-[13px] leading-5 text-muted">{label}</dt>
       <dd className="t-body text-right text-ink">{children}</dd>
     </div>
@@ -246,6 +246,124 @@ const Sep = () => (
   </span>
 );
 
+const PRICE = /^\d{1,6}(\.\d{1,18})?$/;
+// The rule that set the amount, as the end of "Set by …".
+const SET_BY: Record<Quote["limitedBy"], string> = {
+  rate: "the advance rate",
+  headroom: "the headroom left on the limit",
+  maxAdvance: "the pool's cap on one advance",
+  budget: "the job's operating budget",
+};
+
+/**
+ * What a new job at a given price would draw from the pool now, from GET /api/quote: the advance,
+ * the rule that set it, and the price split into the advance, the fee and what the operator is paid
+ * at settlement. When there would be no advance it says why, in the API's words. The last answer
+ * stays on screen while the next one loads, so typing does not flash.
+ */
+function QuoteBox({ c, pool }: { c: Credit; pool: FloatPool | null }) {
+  const [typed, setTyped] = useState("3.00");
+  const [price, setPrice] = useState("3.00");
+  useEffect(() => {
+    const t = setTimeout(() => setPrice(typed.trim()), 300);
+    return () => clearTimeout(t);
+  }, [typed]);
+  const valid = PRICE.test(price);
+  const got = useApi<Quote>(valid ? `/api/quote?operator=${c.address}&price=${price}` : null);
+  const [held, setHeld] = useState<Quote | null>(null);
+  if (got?.state === "ok" && got.data !== held) setHeld(got.data);
+  const q = got?.state === "ok" ? got.data : held;
+  const failed = got?.state === "problem" ? got.message : null;
+
+  const of = (a: Amount) => (q ? share(a, q.price) * 100 : 0);
+  return (
+    <section aria-labelledby="quote-h" className="mx-6 border-t border-line pt-5 pb-4 md:mx-8">
+      <h3 id="quote-h" className="t-body font-medium text-ink">
+        On a new job
+      </h3>
+      <p className="mt-0.5 text-[13px] leading-5 text-muted">What the pool would advance right now.</p>
+
+      <label className="mt-4 flex h-11 items-center gap-2 rounded-ctl border border-line-strong bg-surface px-3 transition-colors duration-150 focus-within:border-ink/40 md:h-10">
+        <span className="text-[13px] text-muted">Job price</span>
+        <input
+          inputMode="decimal"
+          autoComplete="off"
+          value={typed}
+          onChange={(e) => setTyped(e.target.value)}
+          onBlur={() => setPrice(typed.trim())}
+          aria-invalid={!PRICE.test(typed.trim()) || undefined}
+          className="t-body tnum ml-auto w-24 min-w-0 bg-transparent text-right text-ink outline-none"
+        />
+        <span className="text-[12px] text-faint">USDT</span>
+      </label>
+
+      <div aria-live="polite" className="mt-4 min-h-[124px]">
+        {!PRICE.test(typed.trim()) ? (
+          <p className="t-small text-muted">Give the price in USDT, like 3 or 3.50.</p>
+        ) : failed && !q ? (
+          <p className="t-small text-muted">{failed}</p>
+        ) : !q ? (
+          <div aria-hidden className="space-y-3">
+            <span className="skel block h-6 w-32 rounded-tag" />
+            <span className="skel block h-2 w-full rounded-full" />
+            <span className="skel block h-3 w-48 rounded-tag" />
+          </div>
+        ) : q.blocked ? (
+          <>
+            <p className="flex items-baseline justify-between gap-3">
+              <span className="text-[13px] text-muted">Advance</span>
+              <Money a={q.principal} size="md" tone="muted" />
+            </p>
+            <p className="t-small mt-2 text-muted">{q.blocked.message}</p>
+          </>
+        ) : (
+          <>
+            <p className="flex items-baseline justify-between gap-3">
+              <span className="text-[13px] text-muted">Advance</span>
+              <Money a={q.principal} size="md" tone="accent" />
+            </p>
+            <p className="mt-1 text-[12px] leading-4 text-faint">
+              Set by {SET_BY[q.limitedBy]}
+              {q.limitedBy === "rate" ? `, ${pct(q.rateBps)} of the price` : ""}.
+            </p>
+            <div
+              role="img"
+              aria-label={`Of ${q.price.usdt} USDT: ${q.principal.usdt} advanced now, a ${q.fee.usdt} fee, and ${q.atSettlement.operatorNet.usdt} paid to the operator at settlement.`}
+              className="mt-3 flex h-2 gap-0.5 overflow-hidden rounded-full"
+            >
+              <span className="h-full shrink-0 bg-accent transition-[width] duration-300" style={{ width: `${of(q.principal)}%` }} />
+              <span className="h-full shrink-0 bg-accent/45 transition-[width] duration-300" style={{ width: `${Math.max(of(q.fee), 0.8)}%` }} />
+              <span className="h-full flex-1 bg-raised-2" />
+            </div>
+            <ul className="mt-2.5 space-y-1 text-[13px] leading-5 text-muted">
+              <li className="flex items-center gap-2">
+                <LegendKey className="bg-accent/45" />
+                Pool fee, at settlement
+                <Money a={q.fee} className="ml-auto text-ink" />
+              </li>
+              <li className="flex items-center gap-2">
+                <LegendKey className="bg-raised-2" />
+                Operator at settlement
+                <Money a={q.atSettlement.operatorNet} className="ml-auto text-ink" />
+              </li>
+            </ul>
+          </>
+        )}
+      </div>
+
+      <p className="mt-3 text-[12px] leading-4 text-faint">
+        Only jobs from an advance-eligible customer draw one.
+        {pool ? (
+          <>
+            {" "}
+            At most <Money a={pool.caps.maxAdvance} className="text-muted" /> per advance, for a <Pct bps={pool.perId.feeBps} className="text-muted" /> fee.
+          </>
+        ) : null}
+      </p>
+    </section>
+  );
+}
+
 /** The status chip: facts about write-offs, never a judgement. */
 function standing(c: Credit): [string, StatusTone] {
   const offs = c.writeOffs ?? 0;
@@ -315,7 +433,7 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
                 <Pct bps={c.rateBps} size="xl" />
               </p>
               {noHead ? (
-                <p className="t-small mt-3 text-danger">No headroom left, so the pool advances nothing.</p>
+                <p className="t-small mt-3 text-muted">The limit is in use, so a new job draws no advance until one is repaid.</p>
               ) : (
                 <p className="t-small mt-3 text-faint">Of a job&apos;s price, at most.</p>
               )}
@@ -378,7 +496,7 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
               <Money a={limit} />
             </Row>
             <Row label="Available now">
-              <Money a={head} tone={noHead ? "danger" : "ink"} />
+              <Money a={head} />
             </Row>
             <Row label="Out on advances">
               <Money a={out} />
@@ -388,11 +506,7 @@ function Report({ c, pool }: { c: Credit; pool: FloatPool | null }) {
             </Row>
             <Row label="Its customer jobs can draw advances">{c.advanceEligibleAsCustomer ? "Yes" : "No"}</Row>
           </dl>
-          {pool ? (
-            <p className="mx-6 border-t border-line py-3.5 text-[13px] leading-5 text-faint md:mx-8">
-              The pool advances at most <Money a={pool.caps.maxAdvance} className="text-muted" /> at a time, for a <Pct bps={pool.perId.feeBps} className="text-muted" /> fee.
-            </p>
-          ) : null}
+          <QuoteBox c={c} pool={pool} />
           <div className="mt-auto flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-line px-6 py-4 md:px-8">
             <span className="t-small text-faint">Read from FloatPool</span>
             <NetworkChip />
