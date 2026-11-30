@@ -12,9 +12,10 @@ import { tmpdir, homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
-import { createPublicClient, createWalletClient, http, parseUnits, getAddress, keccak256, toHex } from 'viem';
+import { createPublicClient, createWalletClient, http, parseUnits, getAddress, keccak256, toHex, toBytes } from 'viem';
 import { loadConfig } from '../src/config.mjs';
 import { createApp } from '../src/server.mjs';
+import { readChain, termsFile, reportFile } from './demo-reports.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const OUT = resolve(here, '..', '..', 'contracts', 'out');
@@ -94,6 +95,12 @@ const PLAN = [
   { posted: true, cust: 'custC', price: '2.5', end: 'created' }, // open to claim; no advance possible on it
 ];
 
+// The question each job's customer asks (demo-reports.mjs), in plan order. A delivered job's report
+// is worked out from the chain at the moment it is delivered, so later answers see more history.
+const QUESTION = ['pool', 'settled', 'advances', 'rates', 'timing', 'escrow', 'writeoffs', 'posted', 'settled', 'advances', 'timing',
+  'advances', 'escrow', 'timing', 'writeoffs', 'pool', 'rates', 'posted', 'settled', 'escrow'];
+PLAN.forEach((spec, i) => (spec.q = QUESTION[i]));
+
 // The steps a job takes to reach its end state, in order.
 const WORK = ['create', 'fund', 'advance', 'start', 'expense', 'deliver'];
 const STEPS = {
@@ -158,7 +165,7 @@ async function main() {
   const registry = await deploy('MockRegistry', [], admin);
   const vault = await deploy('JobVault', [usdt.address, registry.address, admin], admin);
   const pool = await deploy('FloatPool', [usdt.address, registry.address, admin], admin);
-  const deploymentBlock = Number(await pub.getBlockNumber());
+  const deploymentBlock = Number(await pub.getBlockNumber({ cacheTime: 0 }));
 
   const handles = { [opA]: 'tidewright', [opB]: 'ledgerfox', [opC]: 'quillbyte', [opD]: 'northpier', [custA]: 'harborlane', [custB]: 'maplequay', [custC]: 'saltmarsh' };
   for (const [addr, handle] of Object.entries(handles)) await write(registry, 'setHandle', [addr, handle], admin);
@@ -177,6 +184,13 @@ async function main() {
 
   let n = 0;
   const hash = (label) => keccak256(toHex(`${label}-${n}`));
+  // Every brief and report the demo writes; published to the API once it is up.
+  const files = [];
+  const anchor = (text) => {
+    files.push(text);
+    return keccak256(toBytes(text));
+  };
+  const iso = async () => new Date((await now()) * 1000).toISOString();
   const now = async () => Number((await pub.getBlock()).timestamp);
 
   const who = { opA, opB, opC, opD, custA, custB, custC };
@@ -186,24 +200,28 @@ async function main() {
     const op = who[spec.op];
     const cust = who[spec.cust];
     const salt = toHex(++n, { size: 32 });
-    let id;
+    const price = spec.price;
+    const budget = spec.budget ?? spec.price;
+    let id, termsHash, expense;
     for (const step of stepsOf(spec)) {
       await skip(pause(step, i));
       switch (step) {
         case 'create': {
           id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'deriveJobId', args: [op, salt] });
           const deadline = BigInt((await now()) + 2 * 86400);
-          await write(vault, 'createJob', [salt, cust, op, u(spec.price), u(spec.budget ?? spec.price), hash('terms'), deadline], op);
+          termsHash = anchor(termsFile({ q: spec.q, operator: op, customer: cust, price, budget, createdAt: await iso() }));
+          await write(vault, 'createJob', [salt, cust, op, u(price), u(budget), termsHash, deadline], op);
           break;
         }
         case 'post': {
           id = await pub.readContract({ address: vault.address, abi: vault.abi, functionName: 'derivePostedJobId', args: [cust, salt] });
           const deadline = BigInt((await now()) + 2 * 86400);
-          await write(usdt, 'approve', [vault.address, u(spec.price)], cust);
-          await write(vault, 'postJob', [salt, u(spec.price), u(spec.budget ?? spec.price), hash('terms'), deadline], cust);
+          termsHash = anchor(termsFile({ q: spec.q, customer: cust, price, budget, createdAt: await iso() }));
+          await write(usdt, 'approve', [vault.address, u(price)], cust);
+          await write(vault, 'postJob', [salt, u(price), u(budget), termsHash, deadline], cust);
           break;
         }
-        case 'claim': await write(vault, 'claimJob', [id, hash('terms')], op); break;
+        case 'claim': await write(vault, 'claimJob', [id, termsHash], op); break;
         case 'withdraw': await write(vault, 'cancelPosted', [id], cust); break;
         case 'cancel': await write(vault, 'cancel', [id], op); break;
         case 'fund':
@@ -215,9 +233,16 @@ async function main() {
         case 'expense': {
           const pay = await write(usdt, 'transfer', [merchant, u(spec.expense)], op);
           await write(vault, 'recordExpense', [id, u(spec.expense), keccak256(toHex(`${pay.transactionHash}-receipt`))], op);
+          expense = { amount: u(spec.expense), tx: pay.transactionHash };
           break;
         }
-        case 'deliver': await write(vault, 'submitDelivery', [id, hash('delivery')], op); break;
+        case 'deliver': {
+          // The analyst's answer, worked out from everything on chain up to this moment.
+          const chain = await readChain({ pub, vault, pool, usdt, fromBlock: deploymentBlock, names: handles });
+          const deliveryHash = anchor(await reportFile(chain, { q: spec.q, operator: op, customer: cust, expense }));
+          await write(vault, 'submitDelivery', [id, deliveryHash], op);
+          break;
+        }
         case 'accept': await write(vault, 'acceptDelivery', [id], cust); break;
         case 'finalize': await write(vault, 'finalizeDelivery', [id], op); break;
         case 'refund': await write(vault, 'refund', [id], op); break;
@@ -265,8 +290,9 @@ async function main() {
     windowStart: 0,
     windowEnd: 99_999_999_999,
   });
-  const { app, indexer } = createApp(cfg);
+  const { app, indexer, documents } = createApp(cfg);
   await indexer.sync();
+  for (const text of files) await documents.publish(new Uint8Array(Buffer.from(text, 'utf8')));
   setInterval(() => indexer.sync().catch(() => {}), 3000);
   serve({ fetch: app.fetch, port: API_PORT });
 
@@ -278,7 +304,7 @@ async function main() {
   console.log(`  operators  ${opA} (tidewright.ai), ${opB} (ledgerfox.ai), ${opC} (quillbyte.ai), ${opD} (northpier.ai)`);
   console.log(`  customers  ${custA} (harborlane.ai), ${custB} (maplequay.ai), ${custC} (saltmarsh.ai, not advance-eligible)`);
   console.log(`  no Agent ID ${stranger}`);
-  console.log(`\n  20 jobs: 7 settled, 2 refunded, 2 cancelled (one a withdrawn posted job), and 9 live across every\n  open state, two of them posted and open to claim.\n  Ctrl+C to stop.`);
+  console.log(`\n  20 jobs: 7 settled, 2 refunded, 2 cancelled (one a withdrawn posted job), and 9 live across every\n  open state, two of them posted and open to claim. Every job has a published brief, and every\n  delivered job a report worked out from this chain (try /api/reports).\n  Ctrl+C to stop.`);
 }
 
 main().catch((e) => {
