@@ -14,8 +14,11 @@
 // operator withdraws its own ask and asks again, a claim left idle is refunded by the customer
 // (also through a wallet contract) and counts as a dropped claim, every refund carries its
 // reason, and neither a withdrawal nor a refund qualifies a sender for the gate. No idle-claim
-// countdown runs past the deadline, an operator's refund routed through the customer's wallet is
-// not an idle claim, and a Safe that is the customer is not offered a ruling. Last, the index
+// countdown runs past the deadline (an empty block at the deadline included), an index that lags
+// JobVault offers no idle-claim refund that JobVault would refuse, nothing time-based is shown as
+// possible now when the chain's time cannot be read, an operator's refund routed through the
+// customer's wallet is not an idle claim, and a Safe that is the customer is not offered a
+// ruling. Last, the index
 // stops at a finalized block when asked to, and drops blocks that a reorg removed, including a
 // withdrawal; and publish matches a file whose transaction was mined while a sync was running.
 //
@@ -262,6 +265,15 @@ async function main() {
       assert.equal(r.status, 200);
       return r.body;
     };
+    /// The API as it answers when the node cannot give the latest block. It then uses this
+    /// machine's clock, set here to the chain's own time, so only the failed read differs.
+    const noChainClock = async () => {
+      await sync();
+      const chainMs = (await chainNow()) * 1000;
+      const noBlock = new Proxy(built.client, { get: (t, k) => (k === 'getBlock' ? () => Promise.reject(new Error('node down')) : t[k]) });
+      return createApi({ cfg, db: built.db, client: noBlock, indexer: built.indexer, documents: built.documents, machineClock: () => chainMs });
+    };
+    const NO_CHAIN_TIME = "The chain's time could not be read just now";
     assert.equal((await get('/api/jobs/featured')).body.job, null);
 
     // Nothing asked yet: the contract allows an ask up to 50% of 3.00, bound by the rate.
@@ -589,7 +601,17 @@ async function main() {
     await write(vault, 'setPaused', [false], admin);
     flags = await claimFlags();
     for (const id of [claimed, withdrawn]) assert.deepEqual(flags[id], [true, null]);
-    ok('posted jobs: claimable is false while JobVault is paused and when the price is above the current job cap');
+    // The job detail names the time it decided by: the latest block's. When the node cannot give
+    // it, nothing is shown as claimable, since the deadline check needs the chain's time.
+    const clocked = await job(claimed);
+    assert.deepEqual([clocked.clock, clocked.claimable], [{ now: await chainNow(), fromChain: true }, true]);
+    const unclocked = await noChainClock();
+    const dark = await unclocked.jobDetail(claimed);
+    assert.deepEqual([dark.clock, dark.claimable], [{ now: await chainNow(), fromChain: false }, false]);
+    assert.equal(dark.claimBlockedBecause, `${NO_CHAIN_TIME}, so whether the deadline has passed is unknown.`);
+    const darkBoard = (await unclocked.listJobs({ status: 'posted' })).jobs;
+    assert.deepEqual(Object.fromEntries(darkBoard.map((j) => [j.jobId, j.claimable])), { [claimed]: false, [withdrawn]: false });
+    ok('posted jobs: claimable is false while JobVault is paused, when the price is above the current job cap, and when the chain time is unread');
 
     const claimTx = await write(vault, 'claimJob', [claimed, terms], claimer);
     let dp = await job(claimed);
@@ -949,6 +971,13 @@ async function main() {
     eq = await exitsOf(quiet);
     assert.deepEqual(can(eq), { acceptDelivery: true, dispute: false, finalizeDelivery: true, refund: true, resolveDispute: false });
     assert.match(eq.line, /review period ended with no dispute/);
+    // Without the chain's time, neither move that depends on the review period is offered.
+    const eqDark = (await (await noChainClock()).jobDetail(quiet)).negotiation.exits;
+    assert.deepEqual(can(eqDark), { acceptDelivery: true, dispute: false, finalizeDelivery: false, refund: true, resolveDispute: false });
+    for (const call of ['dispute', 'finalizeDelivery']) {
+      assert.equal(eqDark.moves.find((m) => m.call === call).because, `${NO_CHAIN_TIME}, so whether the 3-day review period has ended is unknown.`);
+    }
+    assert.match(eqDark.line, /^Delivered\. The chain's time could not be read just now, so whether the 3-day review period has ended is unknown\./);
     ef = await exitsOf(fought);
     assert.deepEqual(can(ef), { acceptDelivery: true, dispute: false, finalizeDelivery: false, refund: true, resolveDispute: true });
     // The flags agree with JobVault: a disputed delivery cannot be finalized; a silent one can.
@@ -956,7 +985,7 @@ async function main() {
     await assert.rejects(simulate(vault, 'dispute', [quiet], customer), /ReviewPeriodOver/);
     await write(vault, 'finalizeDelivery', [quiet], operator);
     assert.deepEqual([(await job(quiet)).status, (await job(quiet)).negotiation.exits], ['Accepted', null]);
-    ok('delivered jobs: no walk-away numbers; accept, dispute in the review period, finalize after 3 silent days, and a dispute holds the escrow');
+    ok('delivered jobs: no walk-away numbers; accept, dispute in the review period, finalize after 3 silent days (not offered with the chain time unread), and a dispute holds the escrow');
 
     // ── round 2: the operator withdraws its own ask (spec 19, A16) ──
     await write(usdt, 'mint', [customer, u('20')], admin);
@@ -1049,6 +1078,26 @@ async function main() {
     });
     const blind = createApi({ cfg, db: built.db, client: noClaimReads, indexer: built.indexer, documents: built.documents });
     assert.deepEqual((await blind.jobDetail(idle)).negotiation.idleClaimRefund, ir);
+    // Whether it is possible now needs the chain's time and JobVault's state now. Without the
+    // chain's time it is not shown as possible, though this machine's clock (set to the chain's
+    // time here) says the hour has passed; nor when JobVault cannot be read.
+    const irDark = (await (await noChainClock()).jobDetail(idle)).negotiation.idleClaimRefund;
+    assert.deepEqual([irDark.possibleFrom, irDark.possibleNow, irDark.rule], [graceEnds, false, 'idleClaim']);
+    assert.match(irDark.line, /The chain's time could not be read just now, so whether an hour has passed since the claim is unknown\./);
+    const noLiveReads = new Proxy(built.client, {
+      get: (t, k) =>
+        k === 'readContract' ? (a) => (['releasable', 'getJob'].includes(a.functionName) ? Promise.reject(new Error('read timed out')) : t.readContract(a)) : t[k],
+    });
+    const unread = (await createApi({ cfg, db: built.db, client: noLiveReads, indexer: built.indexer, documents: built.documents }).jobDetail(idle)).negotiation;
+    assert.deepEqual([unread.releasableNow, unread.idleClaimRefund.possibleNow], [null, false]);
+    assert.match(unread.idleClaimRefund.line, /JobVault could not be read just now, so whether work has started or anything was released since is unknown\./);
+    // An index that lags JobVault: synced here, then left behind. Its answers below must follow
+    // what JobVault says now, not its own stale rows.
+    const lagDb = openDb(':memory:');
+    const lagIndexer = createIndexer({ cfg, db: lagDb, client: built.client });
+    const lagApi = createApi({ cfg, db: lagDb, client: built.client, indexer: lagIndexer, documents: null });
+    await lagIndexer.sync();
+    assert.deepEqual((await lagApi.jobDetail(idle)).negotiation.idleClaimRefund, ir);
 
     // The operator withdraws its ask, then the customer refunds. Neither call reads the registry,
     // so a window holding only these two transactions counts nobody (A7).
@@ -1063,12 +1112,15 @@ async function main() {
       ['Refunded', 'idleClaim', '3.00', '0.00', false, 'NoRelease'],
     );
     assert.equal(di.negotiation.idleClaimRefund, null);
+    // The lagging index still has the job Funded; JobVault has it Refunded, so nothing is offered.
+    const lagIdle = await lagApi.jobDetail(idle);
+    assert.deepEqual([lagIdle.status, lagIdle.negotiation.releasableNow.askBlocker, lagIdle.negotiation.idleClaimRefund], ['Funded', 2, null]);
     assert.deepEqual(moveLabels(di), ['funded', 'Ask #1', 'Withdrawn', 'refunded']);
     assert.equal(di.negotiation.thread.at(-1).reason, 'idleClaim');
     assert.equal(di.records.operator.droppedClaims, 1);
     assert.equal((await get(`/api/credit/${claimer}`)).body.droppedClaims, 1);
     assert.equal((await get(`/api/credit/${operator}`)).body.droppedClaims, 0);
-    ok('idle claim: refundable from claimedAt + 1 hour by the chain clock, refunded in full by the customer, reason idleClaim, one dropped claim');
+    ok('idle claim: refundable from claimedAt + 1 hour by the chain clock (not shown as possible without it or JobVault), refunded in full, reason idleClaim, one dropped claim');
 
     const inWindow = await createApi({ cfg: { ...cfg, windowStart: windowFrom, windowEnd: windowTo }, db: built.db, client: built.client, indexer: built.indexer, documents: built.documents }).gate();
     assert.deepEqual([inWindow.count, inWindow.sendersNotCounted, inWindow.holders], [0, 2, []]); // erin withdrew, carol refunded
@@ -1083,15 +1135,19 @@ async function main() {
     await write(vault, 'claimJob', [busy, terms], claimer);
     ir = (await job(busy)).negotiation.idleClaimRefund;
     assert.deepEqual([ir.possibleFrom, ir.possibleNow], [new Date(((await claimedAtOf(busy)) + 3600) * 1000).toISOString(), false]);
+    await lagIndexer.sync(); // the lagging index sees the claim, not the start
     await write(vault, 'startWork', [busy], claimer);
     await skip(3600);
     ir = (await job(busy)).negotiation.idleClaimRefund;
-    assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.secondsLeft], [null, false, null]);
+    assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.secondsLeft, ir.rule], [null, false, null, null]);
     assert.equal(
       ir.line,
       'Work has started, so the idle-claim refund is no longer possible. If nothing is delivered by the deadline, the customer can refund then; ' +
         'if a delivery is junk, the customer can dispute it within 3 days of delivery.',
     );
+    const lagBusy = await lagApi.jobDetail(busy);
+    assert.equal(lagBusy.status, 'Funded');
+    assert.deepEqual(lagBusy.negotiation.idleClaimRefund, ir); // JobVault says InProgress
     await assert.rejects(simulate(vault, 'refund', [busy], customer), /NotAuthorized/);
     await write(vault, 'refund', [busy], claimer); // erin gives the job back herself
     const dbusy = await job(busy);
@@ -1104,11 +1160,16 @@ async function main() {
     await write(vault, 'postJob', [salt(64), u('3'), u('3'), terms, await deadlineIn(2 * 3600 + 60)], customer);
     await write(vault, 'claimJob', [paid, terms], frank);
     await ask(paid, '1', ZERO_HASH, frank);
+    await lagIndexer.sync(); // the lagging index sees the ask, not the release
     await release(paid, 1, '1');
     await skip(3600);
     ir = (await job(paid)).negotiation.idleClaimRefund;
-    assert.deepEqual([ir.possibleFrom, ir.possibleNow], [null, false]);
+    assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.rule], [null, false, null]);
     assert.match(ir.line, /^An amount was released early, so the idle-claim refund is not possible\. If nothing is delivered by the deadline/);
+    const lagPaid = (await lagApi.jobDetail(paid)).negotiation;
+    assert.deepEqual([lagPaid.released.usdt, lagPaid.releasableNow.askBlocker], ['0.00', 4]); // JobVault has the release
+    assert.deepEqual(lagPaid.idleClaimRefund, ir);
+    lagDb.close();
     await assert.rejects(simulate(vault, 'refund', [paid], customer), /NotAuthorized/);
     await skip(3800);
     await write(vault, 'refund', [paid], admin);
@@ -1174,7 +1235,13 @@ async function main() {
       /The hour after the claim ends exactly at the deadline, so the idle-claim rule gives no earlier refund: from the deadline the customer can refund if nothing is delivered, even if work has started\.$/,
     );
     await assert.rejects(simulate(vault, 'refund', [tie], customer), /NotAuthorized/);
+    // An empty block exactly at the deadline, before any refund: from that second the customer's
+    // refund is the timeout refund, so there is no idle-claim answer.
     await rpc('evm_setNextBlockTimestamp', [`0x${tieDeadline.toString(16)}`]);
+    await rpc('evm_mine');
+    const atTie = await job(tie);
+    assert.deepEqual([atTie.status, atTie.clock.now, atTie.negotiation.idleClaimRefund], ['Funded', Number(tieDeadline), null]);
+    await rpc('evm_setNextBlockTimestamp', [`0x${tieDeadline.toString(16)}`]); // anvil allows a second block at that time
     await write(vault, 'refund', [tie], customer); // at the deadline: both rules allow it
     assert.deepEqual([(await job(tie)).refund.reason, (await get(`/api/credit/${claimer}`)).body.droppedClaims], ['timeout', 1]);
     ok('idle claim near the deadline: a claim 20 minutes before it, or exactly an hour before it, shows the deadline as the earliest refund, as JobVault allows');

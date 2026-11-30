@@ -49,7 +49,9 @@ function limitedBy({ cap, byRate, headroom, budget }) {
   return null;
 }
 
-export function createApi({ cfg, db, client, indexer, documents }) {
+/// `machineClock` is this machine's clock in milliseconds, used only when the node cannot give the
+/// latest block; a test can replace it.
+export function createApi({ cfg, db, client, indexer, documents, machineClock = Date.now }) {
   const cache = ttlCache(cfg.cacheMs);
   const receipts = new Map();
   const vault = lower(cfg.jobVault);
@@ -59,14 +61,16 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   const idHash = (id) => (id ? toHex(BigInt(id), { size: 32 }) : null);
 
   /// The chain's clock: the latest block's timestamp. Deadlines are compared with this, as the
-  /// contract does. Falls back to this machine's clock if the node cannot answer.
-  async function chainNow() {
+  /// contract does. If the node cannot answer, this machine's clock is used and `fromChain` is
+  /// false; no time-based action is then shown as possible now.
+  async function clock() {
     try {
-      return await cache('chain-now', async () => Number((await client.getBlock({ blockTag: 'latest' })).timestamp));
+      return { now: await cache('chain-now', async () => Number((await client.getBlock({ blockTag: 'latest' })).timestamp)), fromChain: true };
     } catch {
-      return Math.floor(Date.now() / 1000);
+      return { now: Math.floor(machineClock() / 1000), fromChain: false };
     }
   }
+  const NO_CHAIN_TIME = "The chain's time could not be read just now";
 
   // ── handles, address -> name, cached; for display only ──
 
@@ -163,9 +167,9 @@ export function createApi({ cfg, db, client, indexer, documents }) {
 
   /// Whether claimJob on this posted job would pass the checks that do not depend on who calls:
   /// not paused, before the deadline, and a price within the current maxJobPayment (the Safe can
-  /// lower the cap after a job is posted; claimJob then reverts JobTooLarge). If JobVault cannot
-  /// be read, the job is not shown as claimable.
-  async function claimCheck(r, now) {
+  /// lower the cap after a job is posted; claimJob then reverts JobTooLarge). If JobVault or the
+  /// chain's time cannot be read, the job is not shown as claimable.
+  async function claimCheck(r, now, fromChain) {
     let live = null;
     try {
       live = await pauseAndCap();
@@ -173,6 +177,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       // handled below
     }
     if (live && live[0]) return { claimable: false, because: 'JobVault is paused, so no job can be claimed.' };
+    if (!fromChain) return { claimable: false, because: `${NO_CHAIN_TIME}, so whether the deadline has passed is unknown.` };
     if (now >= r.deadline) return { claimable: false, because: 'The deadline has passed.' };
     if (!live) return { claimable: false, because: 'JobVault could not be read just now, so whether it can be claimed is unknown.' };
     if (BigInt(r.price) > live[1]) {
@@ -181,7 +186,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     return { claimable: true, because: null };
   }
 
-  async function jobView(r, now) {
+  async function jobView(r, { now, fromChain }) {
     const unclaimed = r.operator === ZERO_ADDRESS;
     const [customer, operator] = await Promise.all([party(r.customer), unclaimed ? null : party(r.operator)]);
     // The brief's title, when the terms file is published: lists read better with it.
@@ -189,7 +194,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     if (r.status !== 'Posted') return view;
     // An open job's brief travels with it, so the board can show what is asked without a second read.
     const brief = documents ? documents.forJob(r).brief : null;
-    const claim = await claimCheck(r, now);
+    const claim = await claimCheck(r, now, fromChain);
     return { ...view, claimable: claim.claimable, claimBlockedBecause: claim.because, brief };
   }
 
@@ -215,15 +220,15 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       wanted = ADVANCE_STATUSES.find((x) => x.toLowerCase() === String(advance).toLowerCase());
       if (!wanted) throw new HttpError(400, 'bad_advance_status', `advance must be one of: ${ADVANCE_STATUSES.join(', ')}`);
     }
-    const now = await chainNow();
+    const clk = await clock();
     const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const lim = Math.max(1, Math.min(200, Number(limit) || 50));
     const off = Math.max(0, Number(offset) || 0);
     let rows = db.all(`SELECT * FROM jobs ${clause} ORDER BY created_block DESC, job_id`, ...params);
     // The display status depends on the clock (Lapsed), so it is filtered here, not in SQL.
-    if (wanted) rows = rows.filter((r) => rowAdvanceStatus(r, now) === wanted);
+    if (wanted) rows = rows.filter((r) => rowAdvanceStatus(r, clk.now) === wanted);
     const page = rows.slice(off, off + lim);
-    return { total: rows.length, limit: lim, offset: off, jobs: await mapLimit(page, 8, (r) => jobView(r, now)), ...indexer.state() };
+    return { total: rows.length, limit: lim, offset: off, jobs: await mapLimit(page, 8, (r) => jobView(r, clk)), ...indexer.state() };
   }
 
   /// One transaction's USDT transfers and JobVault payout events, in log order. Cached by hash.
@@ -297,15 +302,19 @@ export function createApi({ cfg, db, client, indexer, documents }) {
 
   // ── the early release: what the contract allows now, the thread, both records ──
 
+  /// JobVault.releasable, read live and cached briefly; null when it cannot be read. The view
+  /// never reverts.
+  const readReleasable = (jobId) => cache(`releasable:${jobId}`, () => readVault('releasable', [jobId])).catch(() => null);
+
+  /// The job's status in JobVault now, read live; null when it cannot be read.
+  const readLiveStatus = (jobId) => cache(`job-status:${jobId}`, async () => STATUSES[Number((await readVault('getJob', [jobId])).status)]).catch(() => null);
+
   /// JobVault.releasable, read live: the cap now and its three terms, the range a release of the
-  /// open ask may take, and why no ask or release is possible. The view never reverts.
-  async function releasableNow(jobId) {
-    let q;
-    try {
-      q = await cache(`releasable:${jobId}`, () => readVault('releasable', [jobId]));
-    } catch {
-      return null;
-    }
+  /// open ask may take, and why no ask or release is possible.
+  const releasableNow = async (jobId) => quoteView(await readReleasable(jobId));
+
+  function quoteView(q) {
+    if (!q) return null;
     const filled = q.askBlocker !== 1 && q.askBlocker !== 2;
     return {
       cap: money(q.cap),
@@ -476,28 +485,35 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   /// a ruling by a later admin that is not a party. `admin` is JobVault's admin() now, or null
   /// when it could not be read; `safeIsParty` is then null and the Safe's ruling is shown by its
   /// timing alone.
-  function deliveredExits(r, now, admin) {
+  ///
+  /// When the chain's time could not be read (`fromChain` false), dispute and finalizeDelivery,
+  /// the two moves that depend on the review period, are not shown as available, and `line` says
+  /// why; `reviewOpen` is then by this machine's clock.
+  function deliveredExits(r, { now, fromChain }, admin) {
     const released = BigInt(r.advance_released);
     const held = BigInt(r.price) - released;
     const left = `${money(held).usdt} USDT left in escrow`;
     const reviewEnds = Number(r.delivered_ts) + REVIEW_PERIOD_S;
     const reviewOpen = now < reviewEnds;
     const disputed = r.disputed === 1;
+    const timeUnknown = !disputed && !fromChain ? `${NO_CHAIN_TIME}, so whether the 3-day review period has ended is unknown.` : null;
     const writeOff = released > 0n ? `; the ${money(released).usdt} USDT released early is written off against the operator's Agent ID` : '';
     const safeRole = admin ? (lower(admin) === r.customer ? 'customer' : lower(admin) === r.operator ? 'operator' : null) : null;
     const safeIsParty = admin ? safeRole !== null : null;
     const ruler = safeIsParty ? 'a later admin that is not a party to the job rules' : 'the Safe rules';
     const holdLine = `The ${left} stays in JobVault until the customer accepts, the operator refunds, or ${ruler}.`;
     const barred = safeIsParty ? `The Safe is this job's ${safeRole}, so JobVault refuses its ruling` : null;
+    const unknownTime = timeUnknown ? { because: timeUnknown } : {};
     const moves = [
       { by: 'customer', call: 'acceptDelivery', available: true, effect: `The operator receives the ${left}.` },
-      { by: 'customer', call: 'dispute', available: !disputed && reviewOpen, until: iso(reviewEnds), effect: holdLine },
+      { by: 'customer', call: 'dispute', available: !disputed && fromChain && reviewOpen, until: iso(reviewEnds), effect: holdLine, ...unknownTime },
       {
         by: 'operator',
         call: 'finalizeDelivery',
-        available: !disputed && !reviewOpen,
+        available: !disputed && fromChain && !reviewOpen,
         from: iso(reviewEnds),
         effect: `If the customer neither accepts nor disputes within the 3-day review period, the operator can finalize and receive the ${left}.`,
+        ...unknownTime,
       },
       { by: 'operator', call: 'refund', available: true, effect: `The customer gets back the ${left}${writeOff}.` },
       {
@@ -510,7 +526,12 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     ];
     let line;
     if (disputed) line = `The customer disputed the delivery in time. ${holdLine} ${barred ? `${barred}.` : 'No deadline applies to the ruling.'}`;
-    else if (reviewOpen) {
+    else if (timeUnknown) {
+      line =
+        `Delivered. ${timeUnknown} Within that period the customer can accept, which pays the operator the ${left}, or dispute, which holds ` +
+        `the escrow until the customer accepts, the operator refunds, or ${ruler}. Once it ends with no dispute, the operator can finalize ` +
+        `for the ${left}; the customer can still accept.`;
+    } else if (reviewOpen) {
       line =
         `Delivered. Within the 3-day review period the customer can accept, which pays the operator the ${left}, or dispute, which holds the ` +
         `escrow until the customer accepts, the operator refunds, or ${ruler}. If the customer does nothing for the 3 days, the operator can ` +
@@ -528,17 +549,26 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   /// which one gives it, 'idleClaim' or 'deadline' (a claim made less than CLAIM_START_GRACE before
   /// the deadline; at an exact tie the idle-claim rule gives no earlier refund, so 'deadline').
   /// claimedAt is the claim's block time from the index (the JobClaimed block), so no live read is
-  /// needed; `possibleNow` and `secondsLeft` use the chain's clock. Once work starts, or after a
-  /// release, the customer has the usual remedies only. From the deadline on, the customer's
-  /// refund is the timeout refund, whatever the claim did, so this is null.
-  function idleClaimRefund(r, now) {
+  /// needed for `possibleFrom`; `possibleNow` and `secondsLeft` use the chain's clock. Once work
+  /// starts, or after a release, the customer has the usual remedies only. From the deadline on,
+  /// the customer's refund is the timeout refund, whatever the claim did, so this is null.
+  ///
+  /// The index can lag JobVault by a few blocks, so `onChain` ({ status, released }, read live for
+  /// this response) wins over the index row: a job JobVault no longer shows as Funded or
+  /// InProgress gives null, and one it shows as started or with a release gives the closed answer.
+  /// `onChain` is null when JobVault could not be read. Then, or when the chain's time could not
+  /// be read (`fromChain` false), `possibleNow` is false and `line` says what is unknown.
+  function idleClaimRefund(r, { now, fromChain }, onChain) {
     if (r.posted !== 1 || r.operator === ZERO_ADDRESS || !ASKING.has(r.status) || now >= r.deadline) return null;
+    const status = onChain ? onChain.status : r.status;
+    const released = onChain ? onChain.released : BigInt(r.advance_released);
+    if (!ASKING.has(status)) return null;
     const price = `${money(r.price).usdt} USDT`;
     const remedies =
       'If nothing is delivered by the deadline, the customer can refund then; if a delivery is junk, the customer can dispute it within 3 days of delivery.';
     const shut = (line) => ({ by: 'customer', call: 'refund', possibleFrom: null, possibleNow: false, secondsLeft: null, rule: null, line });
-    if (r.status === 'InProgress') return shut(`Work has started, so the idle-claim refund is no longer possible. ${remedies}`);
-    if (BigInt(r.advance_released) > 0n) return shut(`An amount was released early, so the idle-claim refund is not possible. ${remedies}`);
+    if (status === 'InProgress') return shut(`Work has started, so the idle-claim refund is no longer possible. ${remedies}`);
+    if (released > 0n) return shut(`An amount was released early, so the idle-claim refund is not possible. ${remedies}`);
     const graceEnds = Number(r.claimed_ts) + CLAIM_START_GRACE_S;
     const deadline = Number(r.deadline);
     if (graceEnds >= deadline) {
@@ -561,9 +591,19 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       };
     }
     const from = graceEnds;
-    const possibleNow = now >= from;
+    const due = now >= from;
+    let possibleNow = false;
     let line;
-    if (possibleNow) {
+    if (!fromChain) {
+      line =
+        `The operator claimed this job and has not started work yet. ${NO_CHAIN_TIME}, so whether an hour has passed since the claim is ` +
+        `unknown. If work has still not started and nothing is released one hour after the claim, the customer can refund and get the full ${price} back.`;
+    } else if (due && !onChain) {
+      line =
+        'The operator claimed this job over an hour ago. JobVault could not be read just now, so whether work has started or anything was ' +
+        `released since is unknown. If neither happened, the customer can refund and get the full ${price} back.`;
+    } else if (due) {
+      possibleNow = true;
       line =
         `The operator claimed this job over an hour ago, has not started work, and nothing was released, so the customer can refund now ` +
         `and get the full ${price} back. Nothing is written off.`;
@@ -579,8 +619,9 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     if (typeof jobId !== 'string' || !isHex(jobId) || jobId.length !== 66) throw new HttpError(400, 'bad_job_id', 'A job ID is 0x + 64 hex characters.');
     const r = db.get('SELECT * FROM jobs WHERE job_id = ?', jobId.toLowerCase());
     if (!r) throw new HttpError(404, 'unknown_job', 'No job with that ID has been indexed.', indexer.state());
-    const now = await chainNow();
-    const view = await jobView(r, now);
+    const clk = await clock();
+    const { now } = clk;
+    const view = await jobView(r, clk);
     const events = db.all('SELECT * FROM events WHERE job_id = ? ORDER BY block, log_index', r.job_id);
     const timeline = events.map((e) => ({
       event: e.name,
@@ -618,14 +659,20 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       receipt = { kind, tx: r.ended_tx, txUrl: explorerTx(r.ended_tx), at: iso(r.ended_ts), transfers, steps, paidOut: money(paidOut), addsUpToPrice: paidOut === price };
     }
 
-    const [releasable, operatorRec, customerRec, thread, admin] = await Promise.all([
-      releasableNow(r.job_id),
+    // A claimed posted job before delivery may have an idle-claim refund, which needs the job's
+    // status in JobVault now: the index can lag a startWork, a release or the job's end.
+    const idleCandidate = r.posted === 1 && r.operator !== ZERO_ADDRESS && ASKING.has(r.status);
+    const [quote, operatorRec, customerRec, thread, admin, liveStatus] = await Promise.all([
+      readReleasable(r.job_id),
       operatorRecord(r.operator_id),
       customerRecord(r.customer_id),
       threadOf(r, events, now),
       // Only a delivered job needs it: whether the Safe is a party, which bars its ruling (A17).
       r.status === 'Delivered' ? cache('admin', () => readVault('admin')).catch(() => null) : null,
+      idleCandidate ? readLiveStatus(r.job_id) : null,
     ]);
+    // What JobVault says now, from the same releasable read as releasableNow below.
+    const onChain = quote && liveStatus ? { status: liveStatus, released: BigInt(quote.released) } : null;
     const live = LIVE.has(r.status);
     const open = BigInt(r.advance_open_ask) > 0n;
     const negotiation = {
@@ -643,11 +690,11 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       // delivered job has other exits (below), and the customer cannot then take a timeout refund.
       ifWalkAway: ASKING.has(r.status) ? { customerRecovers: money(price - released), keptByOperator: money(released) } : null,
       // How a delivered job can end, and who can sign each step.
-      exits: r.status === 'Delivered' ? deliveredExits(r, now, admin) : null,
+      exits: r.status === 'Delivered' ? deliveredExits(r, clk, admin) : null,
       // A claimed posted job before delivery and before its deadline: the customer's refund of a
       // claim left idle.
-      idleClaimRefund: idleClaimRefund(r, now),
-      releasableNow: releasable,
+      idleClaimRefund: idleCandidate ? idleClaimRefund(r, clk, onChain) : null,
+      releasableNow: quoteView(quote),
       thread,
     };
 
@@ -661,6 +708,9 @@ export function createApi({ cfg, db, client, indexer, documents }) {
       receipt,
       creditChange: settlementCreditChange(r, events),
       documents: documents ? documents.forJob(r) : { terms: null, delivery: null, brief: null },
+      // The time every time-based answer above was decided by: the latest block's timestamp, or
+      // this machine's clock when the node could not give it (fromChain false).
+      clock: { now, fromChain: clk.fromChain },
       ...indexer.state(),
     };
   }
@@ -670,7 +720,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   /// listed, so a disputed answer is shown rather than hidden.
   async function reports({ limit = 50 } = {}) {
     const lim = Math.max(1, Math.min(200, Number(limit) || 50));
-    const now = await chainNow();
+    const clk = await clock();
     const rows = db.all(
       `SELECT j.* FROM jobs j JOIN documents d ON d.hash = j.delivery_hash
        WHERE j.status IN ('Delivered', 'Accepted', 'Refunded') ORDER BY j.delivered_ts DESC, j.job_id LIMIT ?`,
@@ -679,7 +729,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
     const out = await mapLimit(rows, 8, async (r) => {
       const events = r.status === 'Accepted' ? db.all('SELECT * FROM events WHERE job_id = ? ORDER BY block, log_index', r.job_id) : [];
       return {
-        ...(await jobView(r, now)),
+        ...(await jobView(r, clk)),
         brief: documents.forJob(r).brief,
         excerpt: documents.excerpt(r.delivery_hash),
         creditChange: settlementCreditChange(r, events),
@@ -708,15 +758,15 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   async function credit(address) {
     if (typeof address !== 'string' || !isAddress(address)) throw new HttpError(400, 'bad_address', 'Credit is looked up by 0x address only.');
     const account = getAddress(address);
-    const now = await chainNow();
+    const clk = await clock();
     const [c, h] = await Promise.all([cache(`credit:${account}`, () => readVault('creditOf', [account])), holder(account)]);
     const jobsAsOperator = db.all('SELECT * FROM jobs WHERE operator = ? ORDER BY created_block DESC LIMIT 100', lower(account));
     const jobsAsCustomer = db.all('SELECT * FROM jobs WHERE customer = ? ORDER BY created_block DESC LIMIT 100', lower(account));
     const base = {
       address: account,
       url: explorerAddr(account),
-      jobsAsOperator: await mapLimit(jobsAsOperator, 8, (r) => jobView(r, now)),
-      jobsAsCustomer: await mapLimit(jobsAsCustomer, 8, (r) => jobView(r, now)),
+      jobsAsOperator: await mapLimit(jobsAsOperator, 8, (r) => jobView(r, clk)),
+      jobsAsCustomer: await mapLimit(jobsAsCustomer, 8, (r) => jobView(r, clk)),
       ...indexer.state(),
     };
     if (c.agentId === 0n) {
@@ -788,7 +838,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
         cap: m.cap ? money(m.cap) : null,
         rateBps: m.rate_bps,
         customer: await party(r.customer),
-        status: rowAdvanceStatus(r, now),
+        status: rowAdvanceStatus(r, clk.now),
         at: iso(m.ts),
         tx: m.tx_hash,
         txUrl: explorerTx(m.tx_hash),
@@ -1041,7 +1091,7 @@ export function createApi({ cfg, db, client, indexer, documents }) {
   // ── headline numbers ──
 
   async function stats() {
-    const now = await chainNow();
+    const { now } = await clock();
     const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0]));
     for (const r of db.all('SELECT status, COUNT(*) AS n FROM jobs GROUP BY status')) byStatus[r.status] = r.n;
     const byAdvanceStatus = Object.fromEntries(ADVANCE_STATUSES.map((s) => [s, 0]));

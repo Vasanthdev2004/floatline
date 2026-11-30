@@ -349,7 +349,7 @@ only when `claimJob` would pass the checks that do not depend on who calls: JobV
 paused, the deadline has not passed, and the price is within the current `maxJobPayment` (the
 Safe can lower the cap after a job is posted, and `claimJob` then reverts `JobTooLarge`). When it
 is false, `claimBlockedBecause` says which; it is also false, with a reason, when JobVault cannot
-be read.
+be read, or when the chain's time cannot be read (the deadline check needs it).
 
 ### `GET /api/jobs/featured`
 
@@ -405,7 +405,20 @@ receipt: null | {
   steps: [{ kind: "release" | "settlement" | "refund", tx, txUrl, at, transfers }],
   paidOut, addsUpToPrice
 }
+clock: {
+  now,                        unix seconds: the time every time-based answer in this response used
+  fromChain                   true: the latest block's timestamp; false: the node could not answer
+}
 ```
+
+`clock.now` is the latest block's timestamp, which is what JobVault compares its deadlines and
+waiting periods with. If the node cannot give the latest block, the API still answers, using this
+machine's clock, and sets `clock.fromChain` to `false`. It then shows no time-based action as
+possible now: `claimable` is `false`, `exits` offers neither `dispute` nor `finalizeDelivery`,
+and `idleClaimRefund.possibleNow` is `false`, each with a reason that says the chain's time could
+not be read. Moves that do not depend on the time, such as `acceptDelivery` or the operator's
+`refund`, are shown as usual. Countdowns such as `secondsLeft` and flags such as `reviewOpen` are
+counted on `clock.now` either way.
 
 `releasableNow` is `JobVault.releasable(jobId)` read live: the cap now and its three terms, the
 range a release of the open ask may take now, and the blocker codes with their reasons (ask: 1
@@ -438,16 +451,27 @@ its deadline on, even if work has started, so the customer's earliest refund is 
 the two. While the job is Funded with nothing released, `possibleFrom` is that time:
 `min(claimedAt + CLAIM_START_GRACE, deadline)`, where `claimedAt` is the claim's block time from
 the index (the `JobClaimed` block, which is JobVault's `claimedAt(jobId)`), so no live read can
-leave it unknown. `rule` says which one gives it: `idleClaim`, or `deadline` for a claim made less
-than an hour before the deadline (a claim at 11:40 on a job due at 12:00 is refundable from
-12:00, not 12:40), and at an exact tie, where the idle-claim rule gives no earlier refund; `line`
-then says the deadline comes first. `possibleNow` and `secondsLeft` (until `possibleFrom`, 0 once
-it has passed) use the chain's clock, as JobVault does; `possibleNow` is only ever true under
-`idleClaim`. From the deadline on it is `null`: the customer's refund is then the timeout refund
-(`refund.reason` `timeout`), whatever the claim did. Once work has started, or after a release, `possibleFrom`, `secondsLeft` and `rule` are `null`,
-`possibleNow` is `false`, and `line` says the idle-claim refund is no longer possible and names
-the customer's remedies: the refund at the deadline if nothing is delivered, and a dispute within
-3 days of a junk delivery. This does not stop an operator who calls `startWork` straight after
+leave it unknown. `rule` says which one gives it: `idleClaim`, or `deadline`. It is `deadline` for
+a claim made less than an hour before the deadline (a claim at 11:40 on a job due at 12:00 is
+refundable from 12:00, not 12:40), where `line` says the deadline comes first, and at an exact
+tie, where `line` says the hour after the claim ends exactly at the deadline, so the idle-claim
+rule gives no earlier refund. `possibleNow` and `secondsLeft` (until `possibleFrom`, 0 once it has
+passed) use the chain's clock (`clock.now`), as JobVault does. `possibleNow` is only ever true
+under `idleClaim`, and only when both the chain's time and JobVault could be read for this
+response. From the deadline on, the deadline's own second included, it is `null`: the customer's
+refund is then the timeout refund (`refund.reason` `timeout`), whatever the claim did.
+
+The index can lag JobVault by a few blocks, so whether work has started and whether anything was
+released come from JobVault, read live for this response: the status from `getJob`, the released
+amount from the same `releasable` read as `releasableNow`. A job JobVault already shows as started
+or with a release gets the closed answer below before the index has the event, and one it shows
+as delivered or ended gets `null`. When JobVault cannot be read once the hour has passed,
+`possibleNow` is `false` and `line` says that whether work started or anything was released is
+unknown. Once work has started,
+or after a release, `possibleFrom`, `secondsLeft` and `rule` are `null`, `possibleNow` is
+`false`, and `line` says the idle-claim refund is no longer possible and names the customer's
+remedies: the refund at the deadline if nothing is delivered, and a dispute within 3 days of a
+junk delivery. This does not stop an operator who calls `startWork` straight after
 claiming, so a posting customer should pick a short deadline. `canWithdraw` is true while an ask
 is open and the job is Funded or InProgress, also past the deadline (`withdrawAsk` has no deadline
 check).

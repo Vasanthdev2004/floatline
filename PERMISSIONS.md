@@ -18,9 +18,10 @@ customer or operator, change who gets paid or how much, erase or edit credit his
 the contract, or change the token or the registry. It does not choose whose jobs can carry an
 early release, and as admin it contributes no funds to another customer's job: an early release
 comes only out of that customer's own escrow. A team wallet, or the Safe itself when it holds an
-Agent ID, can post or take a job as an ordinary party, with its own USDT. A post sent through the Safe or another contract is an indirect call and
-is not counted on the proof page, whose holder count counts only transactions sent directly to
-JobVault.
+Agent ID, can post or take a job as an ordinary party, with its own USDT. The proof page's holder
+count counts only transactions sent directly to JobVault, so a post sent through the Safe or
+another contract adds no holder to it; the page shows such a call in its separate "calls through
+another contract" total.
 
 The deployer key has no powers. JobVault is deployed with the Safe as admin.
 
@@ -38,8 +39,11 @@ The deployer key has no powers. JobVault is deployed with the Safe as admin.
 
 ## Who signs each move
 
-Every move is a transaction its signer sends from its own wallet straight to JobVault. Nothing
-is signed or sent for anyone by Floatline's code.
+Every move is a call to JobVault from the party in the "Signed by" column. A party with an
+ordinary wallet sends its transaction straight to JobVault. A party that is a contract, such as
+the Safe, makes the call itself once its own signers approve it: the transaction goes to that
+contract, which then calls JobVault. Either way JobVault checks the address that calls it.
+Nothing is signed or sent for anyone by Floatline's code.
 
 | Move | Function | Signed by | Money |
 | --- | --- | --- | --- |
@@ -110,9 +114,12 @@ None of these exist in the code:
 ## Conflict of interest
 
 The team controls the Safe that resolves disputes, and team wallets, or the Safe itself when it
-holds an Agent ID, can also post, fund or take jobs as ordinary parties with their own USDT. A team
-wallet that calls JobVault directly is flagged on the proof page; a call sent through the Safe or another contract is not counted there. This is not
-independent arbitration. A dispute that involves a team wallet is decided by the team, under
+holds an Agent ID, can also post, fund or take jobs as ordinary parties with their own USDT. On
+the proof page a team wallet is flagged only on its holder row. A team wallet whose only direct
+calls to JobVault are ones that do not count, such as a refund, has no holder row and so shows no
+flag. A call sent through the Safe or another contract adds no holder to the holder count and is
+shown only in the page's "calls through another contract" total. This is not independent
+arbitration. A dispute that involves a team wallet is decided by the team, under
 the written [dispute policy](DISPUTE-POLICY.md), with the reason published. The Safe itself cannot rule on
 a job where it is the customer or the operator: the contract refuses that ruling. The contract
 sets no deadline for a ruling; the dispute policy says what that means.
