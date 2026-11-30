@@ -20,11 +20,16 @@ npm test             # needs `forge build` in ../contracts, `npm install` in ../
 npm run gate         # the 30-holder count, from the same index the API uses
 npm run datasets     # rebuild datasets/ from live BSC data
 npm run demo         # local chain + contracts + jobs in every state, API on :8787 (needs anvil)
+npm run apply:deployment -- --broadcast ../contracts/broadcast/Deploy.s.sol/56/run-latest.json
+node test/apply-deployment.mjs   # checks apply:deployment on a recorded broadcast file; no chain, no network
 ```
 
 Chain and contract addresses come from `../skills/floatline/config.json`, the same file the
-skill uses, so there is one place to set them after deployment. Server settings come from the
-environment; see [.env.example](.env.example).
+skill uses, so there is one place to set them after deployment. `npm run apply:deployment`
+writes them there from forge's broadcast file, changing only those values, and writes the
+manifest `../deployments/bsc-mainnet.json`; `--help` lists its options, and
+[docs/MAINNET.md](../docs/MAINNET.md) is the launch runbook it belongs to. Server settings come
+from the environment; see [.env.example](.env.example).
 
 Before the contracts are deployed the server still runs: the merchant routes work once a
 merchant address is set, and the `/api/*` routes answer `503 not_deployed`.
@@ -406,8 +411,11 @@ src/abi.mjs        the events and views the backend reads
 scripts/           gate-tracker.mjs, build-datasets.mjs, dev-chain.mjs (the local demo),
                    demo-reports.mjs (the demo's briefs and reports), safe-batches.mjs,
                    check-deployment.mjs and check-batches-local.mjs (Safe setup),
-                   setup-plan.mjs (the setup steps and numbers they share), and
-                   rehearse-fork.mjs (launch day on a BSC fork)
+                   setup-plan.mjs (the setup steps and numbers they share),
+                   rehearse-fork.mjs (launch day on a BSC fork), and
+                   apply-deployment.mjs (records a deployment in config.json and the manifest)
 datasets/          catalog.json and the dataset files
 test/e2e.mjs       the whole thing against a local chain
+test/apply-deployment.mjs  apply-deployment against test/fixtures/deploy-broadcast-56.json,
+                   a broadcast recorded on a local fork of BSC
 ```

@@ -69,15 +69,18 @@ backend/
   src/                  data merchant and read-only API (Hono, SQLite), no private key
   scripts/              gate-tracker.mjs (the 30-holder count), build-datasets.mjs,
                         dev-chain.mjs (a local chain with jobs in every state),
-                        demo-reports.mjs (the demo's briefs and reports, worked out from its chain)
+                        demo-reports.mjs (the demo's briefs and reports, worked out from its chain),
+                        apply-deployment.mjs (records a deployment in config.json and the manifest)
   datasets/             the datasets the merchant sells, built from chain data
   test/e2e.mjs          merchant rules and every API route, on a local chain
+  test/apply-deployment.mjs  apply-deployment against a real forge broadcast file, no network
 web/
   src/app/              the read-only website: home, open work, reports, report, jobs, job,
                         credit, pool, proof, verify, join
   src/components/       the pages' views and the shared design system
   scripts/              sync-docs.mjs, serve-out.mjs, stub-api.mjs
 docs/
+  MAINNET.md            the full launch runbook: commands, checks, failures, stop rules
   INTEGRATE.md          how another app reads an Agent ID's Floatline credit
   examples/             the TypeScript example from INTEGRATE.md and its local-chain check
   DEMO-SCRIPT.md        the walkthrough for the submission video
@@ -123,9 +126,10 @@ node scripts/floatline.mjs help
 npm test          # needs `forge build` in contracts/ and anvil
 ```
 
-After deployment, put the JobVault and FloatPool addresses, the deployment block, the
-merchant address and the API URL in `skills/floatline/config.json`. The backend reads the same
-file.
+After deployment, `npm run apply:deployment` in `backend/` puts the JobVault and FloatPool
+addresses, the deployment block, the merchant address and the API URL in
+`skills/floatline/config.json`, and writes the deployment manifest to
+`deployments/bsc-mainnet.json`. The backend reads the same config file.
 
 ## The backend
 
@@ -201,10 +205,14 @@ resolves disputes; that is not independent arbitration.
 
 ## Mainnet runbook
 
+The short version. [docs/MAINNET.md](docs/MAINNET.md) is the full one: who does each step, the
+exact commands, the check after each, what to do when a check fails, and the stop rules.
+
 1. Create the Safe on BSC.
 2. `forge script script/Deploy.s.sol` with `FLOATLINE_SAFE` set. Both contracts deploy paused
    with the Safe as admin.
-3. Verify both on BscScan.
+3. Verify both on BscScan, then `npm run apply:deployment` in `backend/` to record the addresses
+   in `skills/floatline/config.json` and `deployments/bsc-mainnet.json`.
 4. Safe: `vault.wireFloatPool(pool)`, `pool.wireJobVault(vault)`.
 5. Safe: `pool.setCaps(100e18, 2e18)`, `vault.setMaxJobPayment(5e18)`.
 6. Safe: `pool.grantAdvanceEligibleCustomer(wallet)` for each pilot customer.

@@ -10,6 +10,9 @@ COPY backend/scripts backend/scripts
 COPY backend/datasets backend/datasets
 WORKDIR /app/backend
 ENV PORT=8787 DB_PATH=/data/floatline.sqlite
+# The server runs as "node", so /data must belong to it before it becomes a volume: a new Docker
+# volume copies this owner, and a root-owned one would stop SQLite from opening.
+RUN mkdir -p /data && chown node:node /data
 VOLUME /data
 EXPOSE 8787
 USER node

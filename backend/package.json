@@ -14,7 +14,8 @@
     "safe:batches": "node scripts/safe-batches.mjs",
     "check:deployment": "node scripts/check-deployment.mjs",
     "check:batches": "node scripts/check-batches-local.mjs",
-    "rehearse:fork": "node scripts/rehearse-fork.mjs"
+    "rehearse:fork": "node scripts/rehearse-fork.mjs",
+    "apply:deployment": "node scripts/apply-deployment.mjs"
   },
   "engines": { "node": ">=22.5" },
   "dependencies": {

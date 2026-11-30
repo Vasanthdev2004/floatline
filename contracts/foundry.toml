@@ -8,3 +8,9 @@ optimizer_runs = 200
 
 [rpc_endpoints]
 bsc = "${BSC_RPC_URL}"
+
+# BscScan verification through Etherscan API V2: one Etherscan key works for every chain, and
+# the chainid in the URL picks BSC. The key is read only when verifying, so build and test run
+# without it. See docs/MAINNET.md.
+[etherscan]
+bsc = { key = "${ETHERSCAN_API_KEY}", chain = 56, url = "https://api.etherscan.io/v2/api?chainid=56" }
