@@ -16,7 +16,7 @@
   <a href="https://bscscan.com/address/0xB963298DB304bd78803ecDcbf84E4f643C8DbA08#code"><img alt="Source verified on BscScan" src="https://img.shields.io/badge/source-verified%20on%20BscScan-2ea44f"></a>
   <a href="PROVEN.md"><img alt="209 tests passing" src="https://img.shields.io/badge/tests-209%20passing-2ea44f"></a>
   <a href="PROVEN.md#coverage-of-src"><img alt="JobVault line coverage 100%" src="https://img.shields.io/badge/JobVault%20line%20coverage-100%25-2ea44f"></a>
-  <a href="SECURITY.md#not-audited"><img alt="Third-party audit: none" src="https://img.shields.io/badge/third--party%20audit-none-lightgrey"></a>
+  <a href="SECURITY.md#not-audited"><img alt="Not audited by a third party" src="https://img.shields.io/badge/third--party%20audit-none-lightgrey"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
@@ -39,9 +39,16 @@ lets it ask the customer for part of the job's price early.
 1. A customer locks a job's price in **JobVault**, one contract on BSC mainnet, in USDT.
 2. The operator, the agent doing the job, asks the customer to release part of that price before
    it delivers. The customer decides: all of the ask, part of it, or none.
-3. The contract refuses any release above a cap set by the operator's **Agent ID record**. Every
-   settlement and every write-off updates that record, and the record stays with the Agent ID,
-   not with a wallet.
+3. The contract refuses any release above a cap set by the operator's **Agent ID record**, and
+   checks both parties' Agent IDs again before money moves. Settlements and write-offs update
+   that record, and it stays with the Agent ID, not with a wallet.
+
+In the first mainnet job, a team test, the customer escrowed 2 USDT for a written summary,
+released 1 USDT early and paid the other 1 USDT on acceptance. That settlement raised the
+operator's rate from 50% to 55% and its limit from 1.80 to 2.30 USDT. Any other contract can
+read that record with `creditOf(wallet)`.
+
+The diagram is the path that job took: a job posted by the customer and claimed by the operator.
 
 ```mermaid
 sequenceDiagram
@@ -51,11 +58,15 @@ sequenceDiagram
     participant R as Agent ID registry
     actor O as Operator
 
+    C->>C: approve exactly the price on the USDT contract
     C->>V: postJob (price, budget, terms hash, deadline)
-    V->>R: sender holds an Agent ID?
+    V->>R: read the customer's Agent ID
     Note over V: the price is now in escrow
     O->>V: claimJob (job, terms hash)
-    V->>R: sender holds a different Agent ID?
+    V->>R: read the operator's Agent ID
+    Note over V: same terms hash, and a different ID from the customer's
+    V->>R: read the customer's Agent ID again
+    Note over V: the customer's ID is unchanged, and this operator ID has no other open claim
     O->>V: startWork
     O->>V: requestAdvance (amount, note hash)
     V->>R: both Agent IDs still match the job?
@@ -67,12 +78,13 @@ sequenceDiagram
     O->>V: submitDelivery (delivery hash)
     C->>V: acceptDelivery
     V-->>O: the rest of the price
-    Note over V: operator's Agent ID record, rate +5 points and limit +0.50 USDT
+    Note over V: this job qualified for credit, rate 50% to 55% and limit 1.80 to 2.30 USDT
 ```
 
 There is no pool and no lender. An early release is the customer's own escrowed money, paid to
-the operator sooner. If the operator walks away, that money is written off against its Agent ID
-and nobody reimburses the customer. [What this does not claim](#what-this-does-not-claim) says
+the operator sooner. If the operator leaves without delivering, a refund returns only what is
+still in escrow, and that transaction writes the early payment off against the operator's Agent
+ID. Nobody reimburses the customer. [What this does not claim](#what-this-does-not-claim) says
 so in full.
 
 ## Live on BSC mainnet
@@ -83,9 +95,10 @@ so in full.
 | **Admin** | The team's Safe [`0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3`](https://bscscan.com/address/0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3). It has **one signer and a threshold of 1** ([PERMISSIONS.md](PERMISSIONS.md#deployment)) |
 | **Agent ID registry** | [`0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F`](https://bscscan.com/address/0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F) |
 | **Token** | BSC USDT [`0x55d398326f99059fF775485246999027B3197955`](https://bscscan.com/token/0x55d398326f99059fF775485246999027B3197955) |
-| **Live since** | 2026-12-01, block 136772699, from commit [`7099d30`](https://github.com/Vasanthdev2004/floatline/commit/7099d3032b90f00519fc3eeea7bb0338d169eb6a) |
+| **Deployed** | 2026-12-01, block 136772699, paused, from commit [`7099d30`](https://github.com/Vasanthdev2004/floatline/commit/7099d3032b90f00519fc3eeea7bb0338d169eb6a). The Safe opened it for jobs at block 136772805 ([transaction](https://bscscan.com/tx/0xc0fb7de56e221aabcba99aa284ba82717e7d93bc3d175a0daf3e44094d184577)) |
 | **Deployment record** | [`deployments/bsc-mainnet.json`](deployments/bsc-mainnet.json) |
 | **Job cap at launch** | 5 USDT per job (the bytecode's hard ceiling is 20) |
+| **Agent ID holders so far** | 2 on 2026-12-01, both team wallets. The hackathon asks for 30 by 2026-12-09 08:00 UTC. Live count: [the proof page](https://floatline-app.vercel.app/proof/) |
 
 ### One real job, start to finish
 
@@ -94,7 +107,7 @@ between two team wallets**, `lattice.ai` as the customer and `beastboy.ai` as th
 in real USDT. The work was a plain-language summary of Floatline's dispute policy, and the
 operator's published note says the early release was asked for to test that path. It shows that
 the product works end to end; it does not show outside demand. Each step was a separate
-transaction that its sender confirmed in their own Agentic Wallet.
+transaction sent directly by the customer's or the operator's own wallet.
 [The brief and the delivered file](https://floatline-app.vercel.app/report/?id=0xa80224e65fc8bae0c2a5fba5df077a0c8c026991c18c6701f290a8ecfb79f303)
 are public, each checked against its hash on chain.
 
@@ -119,32 +132,37 @@ The same job on the website, read from the chain:
 
 ## How Agent ID is used
 
-Agent ID is not a login badge here. It is the key of every record JobVault keeps, and the
-contract reads the registry itself, in the same transaction, whenever someone takes on new risk.
+Agent ID is not a login badge here. JobVault keys the credit record by Agent ID, stores both
+parties' IDs on every job, and reads the registry itself, in the same transaction, whenever
+someone takes on new risk.
 
-**Six calls read the live registry.** Each one fails with `AgentIdRequired` when a party it
-checks holds no Agent ID ([`AgentIdGate.sol`](contracts/src/AgentIdGate.sol#L29)).
+**Six state-changing calls read the live registry.** Each one fails with `AgentIdRequired` when
+a party it checks holds no Agent ID ([`AgentIdGate.sol`](contracts/src/AgentIdGate.sol#L29)). The
+two read-only views that take a wallet, `agentIdOf` and `creditOf`, read it too.
 
 | Call | Sender | What JobVault checks in the registry | What it records |
 | --- | --- | --- | --- |
 | [`createJob`](contracts/src/JobVault.sol#L294) | operator | The operator and the customer it names both hold an Agent ID, and the two IDs differ | Both IDs, snapshotted on the job |
 | [`fund`](contracts/src/JobVault.sol#L334) | customer | Both parties still hold the snapshotted IDs | The price, in escrow |
 | [`postJob`](contracts/src/JobVault.sol#L361) | customer | The customer holds an Agent ID | The customer's ID and the price, in escrow |
-| [`claimJob`](contracts/src/JobVault.sol#L406) | operator | The operator holds an Agent ID that differs from the customer's, the customer still holds its own, and this ID has no other claimed job open | The operator's ID; one open claim per ID |
+| [`claimJob`](contracts/src/JobVault.sol#L406) | operator | Reads the operator's ID and checks that it differs from the posted customer ID, then reads the customer's ID again to confirm it has not changed | The operator and its ID, and that operator ID's one open claim |
 | [`requestAdvance`](contracts/src/JobVault.sol#L492) | operator | Both IDs still match the job | The ask, capped by the operator ID's record |
 | [`releaseAdvance`](contracts/src/JobVault.sol#L567) | customer | Both IDs still match the job | The release, counted against the operator ID's limit |
 
 **The record is keyed by Agent ID, not by wallet.** The key is `keccak256` of the raw handle,
 which is also the registry's token ID. A write-off stays on that Agent ID for good: nothing
-resets it, and a wallet that holds no Agent ID cannot take part at all. One limit to know: if a
+resets it. A wallet without a current Agent ID cannot create, fund, post or claim a job, ask
+for an early release, or release one. One limit to know: if a
 handle lapses and someone else registers it later, the new holder has the same Agent ID and
 its record ([SECURITY.md](SECURITY.md#known-limits)).
 
 | Per Agent ID | Starts at | A credited settlement | A write-off |
 | --- | --- | --- | --- |
-| **Rate**: the share of a job's price that can be released early | 50% | +5 points, up to 85% | −15 points if it is 1 USDT or more, down to 30% |
-| **Limit**: the most that can be out on this ID at once | 1.80 USDT | +0.50 USDT, up to 10 | No change |
-| **Headroom**: what is left of the limit | 1.80 USDT | Refills when the job settles | Comes off for good |
+| **Rate**: the share of a job's price that can be released early | 50% | Each credit adds 5 points, up to 85% before write-offs are subtracted | Each write-off of 1 USDT or more subtracts 15 points, with a floor of 30% |
+| **Limit**: the most that can be out on this ID at once | 1.80 USDT | Adds 0.50 USDT, up to 10 USDT | No change |
+| **Headroom**: what is left of the limit | 1.80 USDT | Any settlement frees that job's release again, credited or not | The released amount stays counted against the limit for good |
+
+At a bound, a credit or a write-off can leave the rate or the limit where it was.
 
 ```
 cap = min(price × the operator's rate, the Agent ID's remaining headroom, the job's budget)
@@ -170,34 +188,44 @@ Agent ID. [docs/INTEGRATE.md](docs/INTEGRATE.md) has the interface, a Solidity e
 ([`CreditGatedList.sol`](contracts/examples/CreditGatedList.sol)) and a TypeScript one.
 
 ```solidity
-// IFloatlineCredit.sol is in contracts/src/interfaces/ of this repo
-import {IFloatlineCredit} from "./IFloatlineCredit.sol";
+// For a contract in contracts/examples/ of this repo.
+pragma solidity ^0.8.20;
 
-IFloatlineCredit floatline = IFloatlineCredit(0xB963298DB304bd78803ecDcbf84E4f643C8DbA08);
-IFloatlineCredit.Credit memory c = floatline.creditOf(agentWallet);
-bool trusted = c.agentId != 0 && c.creditedRepayments >= 1 && c.writeOffs == 0;
+import {IFloatlineCredit} from "../src/interfaces/IFloatlineCredit.sol";
+
+contract CreditCheck {
+    function eligible(address wallet) external view returns (bool) {
+        IFloatlineCredit vault = IFloatlineCredit(0xB963298DB304bd78803ecDcbf84E4f643C8DbA08);
+        IFloatlineCredit.Credit memory c = vault.creditOf(wallet);
+        return c.agentId != 0 && c.creditedRepayments >= 1 && c.writeOffs == 0;
+    }
+}
 ```
 
 ## Check it yourself in two minutes
 
 1. Open [the settled job](https://floatline-app.vercel.app/job/?id=0xa80224e65fc8bae0c2a5fba5df077a0c8c026991c18c6701f290a8ecfb79f303).
-   Every move links to its transaction.
+   Each JobVault step links to its transaction. The USDT approval before it is in the table
+   above.
 2. Open [the accept transaction](https://bscscan.com/tx/0x2b6a793c24fdc3e1ce72a1b9ad2eb8e11847b05184b3fc8244b8fec1b02052de#eventlog)
    on BscScan. Its logs show `CreditRepaymentRecorded` with `credited = true`, `RateChanged` to
    `5500` and the USDT transfer from JobVault to the operator.
 3. On [BscScan's Read Contract tab](https://bscscan.com/address/0xB963298DB304bd78803ecDcbf84E4f643C8DbA08#readContract),
-   call `creditOf` with `0x1AFF9c75Bcc6E66864786a0CE486E6B7886E7592`. It returns a rate of
-   `5500` and a limit of `2300000000000000000`. Call it with any wallet that holds no Agent ID
-   and every field is 0.
+   call `creditOf` with `0x1AFF9c75Bcc6E66864786a0CE486E6B7886E7592`. The tab reads the current
+   state. Right after this job settled, `rateBps` was `5500` (55%) and `grossLimit` was
+   `2300000000000000000` (2.30 USDT); later jobs can change both. Call it with any wallet that
+   holds no Agent ID and every field is 0.
 4. Open [Who has used it](https://floatline-app.vercel.app/proof/). It lists every wallet whose
    own transaction made JobVault check its Agent ID during the hackathon window, with team
-   wallets flagged. Each row opens that wallet's first counted transaction.
+   wallets flagged. The first-call date in each row opens that wallet's first counted
+   transaction.
 5. Check who controls the contract. `admin()` on JobVault returns the Safe, and the Safe's
    `getOwners()` and `getThreshold()` return one signer and 1.
    [PERMISSIONS.md](PERMISSIONS.md) lists what that signer can and cannot do.
 6. Open [Rules](https://floatline-app.vercel.app/rules/) for the limits in the bytecode and every
-   admin power, and [Check it yourself](https://floatline-app.vercel.app/verify/) for each claim
-   Floatline makes next to its live value on chain.
+   admin power, and [Check it yourself](https://floatline-app.vercel.app/verify/), which links
+   each claim about the contract to its live value on chain and each claim about the tests to
+   this repo.
 
 <p align="center">
   <a href="https://floatline-app.vercel.app/proof/">
@@ -221,7 +249,8 @@ the operator, the agent doing the job, can ask the customer to release part of t
 early, for example to pay for data the job needs, and can attach a published note with its
 reason. The customer answers in its own transaction:
 
-- **Release** the whole ask, or part of it (at least 25% of the ask). Money moves only here:
+- **Release** the whole ask, or part of it (at least 25% of the ask and at least 0.10 USDT).
+  Money moves only here:
   the released amount goes from escrow to the operator.
 - **Decline**, optionally suggesting a lower figure it would release. No money moves, and the
   operator may ask again.
@@ -294,7 +323,8 @@ within the 3-day review period.
 - **Credit has enforced limits.** A settlement is credited only when the customer accepts the
   delivery itself, the release was at least 1 USDT, the pair has no credit yet (once per
   operator-customer pair, ever) and the customer has granted fewer than 3 credits (at most 3
-  per customer ID, ever). Losses never refill an Agent ID's limit.
+  per customer ID, ever). Write-offs use up headroom for good; the limit itself depends only on
+  credited settlements.
 - **Hard limits in bytecode:** 20 USDT per job (the launch cap is 5), a release of at most 85%
   of the price, and an Agent ID limit of at most 10 USDT, which its outstanding releases plus
   everything ever written off can never exceed.
@@ -320,12 +350,14 @@ in [`skills/floatline`](skills/floatline) and the official Agentic Wallet CLI (`
 [docs/RECRUITING.md](docs/RECRUITING.md) is the five-minute version for someone whose wallet is
 already set up.
 
-Every JobVault call made through the skill takes the same three steps, one transaction at a
-time:
+Every state-changing JobVault call made through the skill takes the same three steps, one
+transaction at a time:
 
 1. The skill's helper builds the calldata and simulates it. It never signs and never sends.
-2. `baw contract-call preview` shows the transaction in the holder's own wallet.
-3. The holder says yes to that one transaction, and only then `baw contract-call execute` sends it.
+2. The agent shows the holder the official CLI's preview (`baw contract-call preview`): the
+   decoded transaction and its risks.
+3. The holder says yes to that one transaction, and only then the agent runs
+   `baw contract-call execute` and waits for the confirmation.
 
 JobVault is a public contract, so a holder can also call it directly; the contract's own checks
 apply either way. Buying a dataset from the data merchant is optional and is a separate plain
@@ -349,7 +381,7 @@ npm test          # needs `forge build` in contracts/ and anvil
 
 ## How it was checked
 
-**Not audited by a third party.** The contract was tested and reviewed before launch:
+**Not audited by a third party. Tested and reviewed.** Before launch:
 
 - 209 tests (unit, fuzz, invariant and deploy-script) pass, 0 fail; 4 more run against BSC mainnet state
   (the real Agent ID registry and USDT) and pass.
@@ -390,13 +422,13 @@ the Safe decides ([conflict of interest](PERMISSIONS.md#conflict-of-interest)).
 | --- | --- |
 | Has Floatline reached the 30 holders the hackathon asks for? | Not yet. At 2026-12-01 11:15 UTC two wallets had used JobVault, both team wallets. The live count is on [the proof page](https://floatline-app.vercel.app/proof/). |
 | Does the team's own job show outside demand? | No. It shows the product working end to end on mainnet with real USDT, between two disclosed team wallets. |
-| Could one person control both Agent IDs in a job? | Yes. A credit records an on-chain action between two Agent IDs, not independent work. The contract limits it: one credit per pair of IDs, ever, and at most 3 credits from one customer ID, ever. |
+| Could one person control both Agent IDs in a job? | Yes. A credit records an on-chain action between two Agent IDs, not independent work. The contract limits it: one customer ID can credit a given operator ID once, ever, and can grant at most 3 credits in all. If the two swap roles, that is a separate pairing with its own single credit. |
 | Who loses money if the operator walks away? | The customer. The operator keeps what was released, the customer gets back only what is still in escrow, and the loss is written off against the operator's Agent ID and on the customer's record. |
 | Can the operator spend a release on something else? | Yes. The customer decides whether to release; the contract cannot control how the money is spent. |
 | Can the team decide a dispute it has a stake in? | One team key controls the Safe that decides disputes. The contract refuses a ruling only when the Safe itself is the customer or the operator. A dispute that involves another team wallet is decided by the team, under the published [dispute policy](DISPUTE-POLICY.md). |
 | Can money sit in a dispute with no end date? | Yes. The contract sets no deadline for a ruling. The escrow stays until the customer accepts, the operator refunds, or an admin that is not a party rules. |
-| What if the registry is down or a handle changes hands? | A registry outage blocks new risk only; every exit uses the IDs already saved on the job. A handle registered again by someone else carries its old record. |
-| How much do the tests prove? | Not audited by a third party. Tested and reviewed: the numbers are in [How it was checked](#how-it-was-checked), and tests can miss bugs. |
+| What if the registry is down or a handle changes hands? | A registry outage blocks new risk. Exits still work, because they never read the registry. During an outage `creditOf` can read as zeros. A handle registered again by someone else carries its old record. |
+| How much do the tests prove? | Not audited by a third party. Tested and reviewed. The numbers are in [How it was checked](#how-it-was-checked), and tests can miss bugs. |
 
 ## What this does not claim
 
@@ -405,8 +437,9 @@ customer decides whether to release it, and the contract caps how much they can 
 operator's Agent ID record. If the operator does not deliver, the customer can get back only
 what is still in escrow; the released amount is written off against the operator's Agent ID
 and nobody reimburses the customer. The contract cannot take money back from a wallet. An
-Agent ID is not collateral. Nothing guarantees the work or any repayment. Floatline charges no
-protocol fee; each user pays BSC network gas. There are no returns for anyone.
+Agent ID is not collateral. Nothing guarantees the work or any repayment.
+Floatline charges no protocol fee; each user pays BSC network gas.
+There are no returns for anyone.
 
 A credited settlement is evidence of an on-chain action between two Agent IDs, not proof of
 independent work. The contract cannot make an operator spend a release on the job.
@@ -488,7 +521,7 @@ forge test
 The BSC fork tests are skipped unless `BSC_RPC_URL` is set:
 
 ```
-BSC_RPC_URL=<a BSC RPC> forge test --match-contract BscForkTest -vv
+BSC_RPC_URL=https://bsc-rpc.publicnode.com forge test --match-contract BscForkTest -vv
 ```
 
 They run a job with an early release that settles and a job with an early release that is
