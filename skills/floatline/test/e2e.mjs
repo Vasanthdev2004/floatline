@@ -1286,8 +1286,9 @@ async function main() {
     await send(cli('calldata', 'approve', '--job', jobW, '--from', customer), customer);
     await send(cli('calldata', 'fund', '--job', jobW, '--from', customer), customer);
     const askW = cli('calldata', 'requestAdvance', '--job', jobW, '--amount', '1.2', '--from', operator);
-    assert.ok(askW.warning.startsWith('Only 1h'));
-    assert.ok(askW.warning.includes('left before the deadline'));
+    // The deadline is 2 hours after the wall clock at createJob. Usually a second or more has
+    // passed by now ("1h 59m"); on a fast machine the ask is built in the same second ("2h 0m").
+    assert.match(askW.warning, /^Only (1h \d+m|2h 0m) left before the deadline/);
     await send(askW, operator);
     // A second job with an ask open while jobW's release is decided: the release on jobW uses the
     // same Agent ID's headroom, so jobS's cap falls below its open ask.
