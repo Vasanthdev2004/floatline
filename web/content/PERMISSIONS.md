@@ -3,9 +3,22 @@
 Who controls what in Floatline, who signs each move, and what nobody controls. Everything below
 can be checked against the verified source of `JobVault`, the one Floatline contract.
 
-> **To fill in at deployment:** the Safe address, its signers and its threshold (2-of-3 or
-> 1-of-2), and the JobVault address. Until then the "Safe" below means "the admin address
-> JobVault was deployed with".
+## Deployment
+
+BSC mainnet, chain 56, deployed on 2026-12-01.
+
+- **JobVault:** `0xB963298DB304bd78803ecDcbf84E4f643C8DbA08` ([BscScan](https://bscscan.com/address/0xB963298DB304bd78803ecDcbf84E4f643C8DbA08)). Deployed paused with the Safe as
+  admin; the Safe then set the job cap to 5 USDT and unpaused it.
+- **Admin, the team Safe:** `0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3` ([BscScan](https://bscscan.com/address/0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3)). Safe 1.4.1 (SafeL2),
+  **one signer, threshold 1**, no modules, no guard.
+- **The Safe's signer:** `0x49a501aE562ca2278968FfC3c36E4CE12e688576` ([BscScan](https://bscscan.com/address/0x49a501aE562ca2278968FfC3c36E4CE12e688576)), a team wallet. It also
+  deployed JobVault.
+
+At launch the Safe has a single signer, so one team key signs every admin move listed below.
+Signers can be added to the Safe at any time, with no delay; this section will name each one
+when that happens. Moving the admin role to another address takes the 2-day handoff, visible on
+chain while it waits. The full deployment record is
+[deployments/bsc-mainnet.json](https://github.com/Vasanthdev2004/floatline/blob/main/deployments/bsc-mainnet.json).
 
 ## Summary
 
@@ -23,7 +36,8 @@ count counts only transactions sent directly to JobVault, so a post sent through
 another contract adds no holder to it; the page shows such a call in its separate "calls through
 another contract" total.
 
-The deployer key has no powers. JobVault is deployed with the Safe as admin.
+The deployer key has no powers in JobVault: JobVault was deployed with the Safe as admin. At
+launch the same wallet is the Safe's only signer (see Deployment above).
 
 ## What the Safe can do
 

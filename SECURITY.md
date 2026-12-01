@@ -141,8 +141,9 @@ bugs.
   the 3-day review period and the 2-day admin timelock are long enough that this does not
   matter, except that a transaction sent in the last seconds before a deadline may land after
   it.
-- Nothing is deployed yet. The address and the Safe's signers will be published in
-  [PERMISSIONS.md](PERMISSIONS.md) at deployment.
+- At launch the admin Safe has one signer with a threshold of 1, so a single team key signs
+  every admin move: pausing, the job cap, dispute rulings and the start of an admin handoff.
+  The addresses are in [PERMISSIONS.md](PERMISSIONS.md#deployment).
 
 ## Static analysis
 

@@ -1,0 +1,45 @@
+{
+  "network": "BSC mainnet",
+  "chainId": 56,
+  "contracts": {
+    "JobVault": {
+      "address": "0xB963298DB304bd78803ecDcbf84E4f643C8DbA08",
+      "deployTx": "0x4c1507992405620f5e37d636b14f4a393fe63151a25f24fce4e422cb4de05e1c",
+      "block": 136772699,
+      "constructorArgs": {
+        "asset": "0x55d398326f99059fF775485246999027B3197955",
+        "registry": "0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F",
+        "admin": "0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3"
+      },
+      "encodedConstructorArgs": "0x00000000000000000000000055d398326f99059ff775485246999027b319795500000000000000000000000060b9262456de011f7d15a54cdd8c48baaa8b022f000000000000000000000000c395ae9cd3b27061c3b18aff5efb7a96019f4ca3",
+      "creationCodeMatchesBuild": true
+    }
+  },
+  "deploymentBlock": 136772699,
+  "deployedAt": "2026-12-01T08:17:03.000Z",
+  "deployer": "0x49a501aE562ca2278968FfC3c36E4CE12e688576",
+  "safe": "0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3",
+  "safeSource": "JobVault admin(), read at block 136772739",
+  "asset": "0x55d398326f99059fF775485246999027B3197955",
+  "registry": "0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F",
+  "compiler": {
+    "solc": "0.8.26+commit.8a97fa7a",
+    "optimizer": true,
+    "optimizerRuns": 200,
+    "evmVersion": "cancun",
+    "viaIR": false,
+    "source": "forge artifact metadata, whose creation code matches the deployed transactions byte for byte"
+  },
+  "git": {
+    "commit": "7099d3032b90f00519fc3eeea7bb0338d169eb6a",
+    "deployCommit": "7099d3032b90f00519fc3eeea7bb0338d169eb6a",
+    "contractsClean": true
+  },
+  "bscscan": {
+    "JobVault": "https://bscscan.com/address/0xB963298DB304bd78803ecDcbf84E4f643C8DbA08#code",
+    "JobVaultDeployTx": "https://bscscan.com/tx/0x4c1507992405620f5e37d636b14f4a393fe63151a25f24fce4e422cb4de05e1c",
+    "deployer": "https://bscscan.com/address/0x49a501aE562ca2278968FfC3c36E4CE12e688576",
+    "safe": "https://bscscan.com/address/0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3"
+  },
+  "safeApp": "https://app.safe.global/home?safe=bnb:0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3"
+}

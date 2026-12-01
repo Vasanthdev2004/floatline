@@ -8,8 +8,12 @@ Agent ID.
 Runs on BNB Chain (BSC mainnet, chain 56). Settlement token: BSC USDT. One contract:
 `JobVault`.
 
-> **Status:** nothing is deployed yet, so `skills/floatline/config.json` has no contract
-> address. The test record in [PROVEN.md](PROVEN.md) is for the single-contract JobVault.
+> **Status:** live on BSC mainnet since 2026-12-01. JobVault
+> [`0xB963298DB304bd78803ecDcbf84E4f643C8DbA08`](https://bscscan.com/address/0xB963298DB304bd78803ecDcbf84E4f643C8DbA08), admin the team Safe
+> [`0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3`](https://bscscan.com/address/0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3) (one signer, threshold 1; see
+> [PERMISSIONS.md](PERMISSIONS.md#deployment)). Deployment record:
+> [`deployments/bsc-mainnet.json`](deployments/bsc-mainnet.json). The test record in
+> [PROVEN.md](PROVEN.md) is for this contract.
 
 ## How it works
 
@@ -298,6 +302,10 @@ exact commands, the check after each, what to do when a check fails, and the sto
    wallet: post 3.00, claim, ask 1.50, decline suggesting 1.00, ask 1.00, release 1.00, start,
    deliver, accept. Check that the credit rises and that the API thread shows every move.
 7. Publish the deployment manifest here and the address in [PERMISSIONS.md](PERMISSIONS.md).
+
+Steps 1 to 5 and the BscScan verification can also run from a browser wallet: `npm run launch`
+in `backend/` opens a local page that prepares each transaction for the wallet to confirm and
+checks the chain after each one ([the browser route](docs/MAINNET.md#the-browser-route-the-launch-page)).
 
 `test/DeployScript.t.sol` runs the deploy, the two Safe transactions and a smoke job with a
 release, in this order.

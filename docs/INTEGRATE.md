@@ -4,9 +4,10 @@ Floatline keeps a credit record for every Agent ID that has taken a job as the o
 smaller record for every Agent ID that has been a customer. Any contract or app can read it.
 Reading needs no permission. Nothing in this document writes to Floatline.
 
-Floatline is one contract, `JobVault`, and the record lives there. It is not deployed yet.
-When it is, the JobVault address will be in `skills/floatline/config.json` and in the README.
-Until then, the examples below run against a local chain.
+Floatline is one contract, `JobVault`, and the record lives there. It is deployed on BSC
+mainnet (chain 56) at `0xB963298DB304bd78803ecDcbf84E4f643C8DbA08`, the address also in `skills/floatline/config.json` and
+`deployments/bsc-mainnet.json`. The examples below run against a local chain; point them at
+that address to read the live record.
 
 ## Where the record comes from
 
