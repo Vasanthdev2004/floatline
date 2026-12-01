@@ -282,6 +282,23 @@ try {
     assert.match(r.out, /0x wallet address/);
   });
 
+  check('--tx (the launch page route): needs a well-formed hash, BSC_RPC_URL, and no --broadcast with it', () => {
+    const cfg = freshConfig('tx.json', '\n');
+    let r = run(['--tx', '0x1234', '--config', cfg, '--out', join(dir, 't.json')]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /--tx must be a transaction hash/);
+    r = run(['--tx', VAULT_TX, '--broadcast', FIXTURE, '--config', cfg, '--out', join(dir, 't.json')]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /not both/);
+    r = run(['--tx', VAULT_TX, '--config', cfg, '--out', join(dir, 't.json')]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /--tx reads the deploy transaction from the chain: put the RPC URL in BSC_RPC_URL/);
+    r = run(['--config', cfg, '--out', join(dir, 't.json')]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /--broadcast <path to run-latest.json> or --tx/);
+    assert.equal(existsSync(join(dir, 't.json')), false);
+  });
+
   check('the real skills/floatline/config.json was not touched', () => {
     assert.ok(readFileSync(REAL_CONFIG).equals(realConfigBefore));
   });

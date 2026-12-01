@@ -1,8 +1,13 @@
-// Records a finished deployment: reads the broadcast file forge wrote for script/Deploy.s.sol and
-// puts the JobVault address where the rest of the project reads it. There is one contract.
+// Records a finished deployment: reads the broadcast file forge wrote for script/Deploy.s.sol, or
+// the deploy transaction itself, and puts the JobVault address where the rest of the project
+// reads it. There is one contract.
 //
 //   npm run apply:deployment -- --broadcast ../contracts/broadcast/Deploy.s.sol/56/run-latest.json \
 //     [--merchant 0x...] [--api-url https://...] [--website https://...]
+//   npm run apply:deployment -- --tx 0x<deploy transaction hash> [the same options]
+//
+// --tx is for a JobVault deployed from a browser wallet by the launch page (npm run launch): there
+// is no broadcast file, so the transaction and its receipt are read from the chain at BSC_RPC_URL.
 //
 // It writes exactly two files and nothing else:
 //
@@ -19,7 +24,11 @@
 // two-contract design, say) is refused.
 //
 // Options:
-//   --broadcast <file>   forge's run-latest.json from the run with --broadcast (required)
+//   --broadcast <file>   forge's run-latest.json from the run with --broadcast
+//   --tx <hash>          the JobVault deploy transaction, read from BSC_RPC_URL (one of the two
+//                        is required). Its creation code must match this build byte for byte.
+//   --deploy-commit <sha>  with --tx: the commit the deploy was built from (the launch page
+//                        passes it); contracts/ must be the same at HEAD
 //   --merchant <0x...>   the team wallet that receives dataset payments
 //   --api-url <url>      where the backend is served; sets apiUrl and merchant.baseUrl, because
 //                        the merchant routes are on the same server
@@ -31,9 +40,10 @@
 //   --dry-run            check everything and print the changes, write nothing
 //
 // Environment:
-//   BSC_RPC_URL          optional but recommended on deploy day. When set, the deploy
-//                        transaction is looked up on that chain, and the Safe is read from the
-//                        vault's admin() instead of being taken from the constructor arguments.
+//   BSC_RPC_URL          optional but recommended on deploy day, required with --tx. When set,
+//                        the deploy transaction is looked up on that chain, and the Safe is read
+//                        from the vault's admin() instead of being taken from the constructor
+//                        arguments.
 //
 // It never signs or sends a transaction and holds no key.
 
@@ -42,7 +52,7 @@ import { dirname, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
-import { createPublicClient, http, getAddress, isAddress, encodeAbiParameters } from 'viem';
+import { createPublicClient, http, getAddress, isAddress, encodeAbiParameters, decodeAbiParameters } from 'viem';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(here, '..', '..');
@@ -80,6 +90,8 @@ function parseCli() {
   const { values } = parseArgs({
     options: {
       broadcast: { type: 'string' },
+      tx: { type: 'string' },
+      'deploy-commit': { type: 'string' },
       merchant: { type: 'string' },
       'api-url': { type: 'string' },
       website: { type: 'string' },
@@ -97,7 +109,11 @@ function parseCli() {
     console.log(usage());
     process.exit(0);
   }
-  if (!values.broadcast) refuse('--broadcast <path to run-latest.json> is required. See --help.');
+  if (!values.broadcast && !values.tx) refuse('--broadcast <path to run-latest.json> or --tx <deploy transaction hash> is required. See --help.');
+  if (values.broadcast && values.tx) refuse('Pass --broadcast or --tx, not both.');
+  if (values.tx && !/^0x[0-9a-fA-F]{64}$/.test(values.tx)) refuse(`--tx must be a transaction hash, 0x and 64 hex characters (got ${values.tx})`);
+  if (values['deploy-commit'] && !values.tx) refuse('--deploy-commit goes with --tx; a broadcast file records its own commit.');
+  if (values['deploy-commit'] && !/^[0-9a-f]{7,40}$/.test(values['deploy-commit'])) refuse(`--deploy-commit must be a git commit hash (got ${values['deploy-commit']})`);
   return values;
 }
 
@@ -179,16 +195,69 @@ function readBroadcast(path, allowChain) {
   return { chainId, deployed, commit: typeof file.commit === 'string' ? file.commit : null, timestamp: file.timestamp ?? null };
 }
 
-/// When BSC_RPC_URL is set: the deployment must really be on that chain, and the Safe is read
-/// from the vault. A fork rehearsal's file is refused against the real chain here.
-async function checkOnChain(rpcUrl, run, explicitPaths) {
-  let host = 'unknown';
+/// The JobVault CREATE transaction read from the chain, for a deploy sent from a browser wallet.
+/// It has the same shape as readBroadcast's result. The creation code is compared with the build
+/// later (compilerInfo), and checkOnChain reads the vault's asset, registry and admin back.
+async function readDeployTx(rpcUrl, hash, allowChain) {
+  if (!rpcUrl) refuse('--tx reads the deploy transaction from the chain: put the RPC URL in BSC_RPC_URL.');
+  const { client, host } = rpcClient(rpcUrl);
+  const chainId = await client.getChainId();
+  if (chainId !== MAINNET && !allowChain) {
+    refuse(`BSC_RPC_URL (${host}) is chain ${chainId}, not BSC mainnet (56). Pass --allow-chain only for a rehearsal, with --config and --out pointing at scratch copies.`);
+  }
+  const lookup = (what, get, notFound) =>
+    get().catch((err) => {
+      if (err?.name === notFound) return null;
+      refuse(`${host} could not look up the ${what} of ${hash}: ${err?.details ?? err?.shortMessage ?? err?.message}. Use the keyed RPC.`);
+    });
+  const tx = await lookup('transaction', () => client.getTransaction({ hash }), 'TransactionNotFoundError');
+  if (!tx) refuse(`Transaction ${hash} is not on the chain at ${host}.`);
+  if (tx.to) refuse(`Transaction ${hash} is a call to ${tx.to}, not a contract deployment.`);
+  if (tx.chainId !== undefined && Number(tx.chainId) !== chainId) refuse(`Transaction ${hash} was signed for chain ${tx.chainId}, not ${chainId}.`);
+  const receipt = await lookup('receipt', () => client.getTransactionReceipt({ hash }), 'TransactionReceiptNotFoundError');
+  if (!receipt) refuse(`Transaction ${hash} has no receipt on ${host} yet. Wait for it to confirm.`);
+  if (receipt.status !== 'success') refuse(`The deployment ${hash} reverted.`);
+  if (!receipt.contractAddress) refuse(`Transaction ${hash} created no contract.`);
+  // The constructor arguments are the last three words of the creation input.
+  const input = tx.input;
+  if (typeof input !== 'string' || input.length < 2 + 3 * 64) refuse(`Transaction ${hash} is too short to be a JobVault deployment.`);
+  let asset, registry, safe;
+  try {
+    [asset, registry, safe] = decodeAbiParameters([{ type: 'address' }, { type: 'address' }, { type: 'address' }], `0x${input.slice(-3 * 64)}`);
+  } catch {
+    refuse(`Transaction ${hash} does not end in the three address arguments (asset, registry, admin).`);
+  }
+  return {
+    chainId,
+    deployed: {
+      JobVault: {
+        address: getAddress(receipt.contractAddress),
+        deployTx: hash,
+        block: Number(receipt.blockNumber),
+        deployer: getAddress(tx.from),
+        args: { asset: getAddress(asset), registry: getAddress(registry), safe: getAddress(safe) },
+        input,
+      },
+    },
+    commit: null,
+    timestamp: null,
+  };
+}
+
+function rpcClient(rpcUrl) {
+  let host;
   try {
     host = new URL(rpcUrl).host; // never the full URL: a keyed endpoint carries its key in it
   } catch {
     refuse('BSC_RPC_URL is not a URL.');
   }
-  const client = createPublicClient({ transport: http(rpcUrl, { timeout: 30_000, retryCount: 2 }) });
+  return { host, client: createPublicClient({ transport: http(rpcUrl, { timeout: 30_000, retryCount: 2 }) }) };
+}
+
+/// When BSC_RPC_URL is set: the deployment must really be on that chain, and the Safe is read
+/// from the vault. A fork rehearsal's file is refused against the real chain here.
+async function checkOnChain(rpcUrl, run, explicitPaths) {
+  const { client, host } = rpcClient(rpcUrl);
   const rpcChain = await client.getChainId();
   if (rpcChain !== run.chainId) refuse(`BSC_RPC_URL (${host}) is chain ${rpcChain}, but the broadcast is from chain ${run.chainId}.`);
 
@@ -421,8 +490,9 @@ function writeAtomic(path, text) {
 
 async function main() {
   const args = parseCli();
-  const broadcastPath = resolve(args.broadcast);
-  const run = readBroadcast(broadcastPath, args['allow-chain']);
+  const broadcastPath = args.broadcast ? resolve(args.broadcast) : null;
+  const run = broadcastPath ? readBroadcast(broadcastPath, args['allow-chain']) : await readDeployTx(process.env.BSC_RPC_URL?.trim(), args.tx, args['allow-chain']);
+  if (args['deploy-commit']) run.commit = args['deploy-commit'];
   const { chainId, deployed } = run;
   const vault = deployed.JobVault;
 
@@ -434,7 +504,7 @@ async function main() {
 
   // The config describes one chain. Addresses from another chain must not land in it.
   if (Number(cfg.chainId) !== chainId) {
-    refuse(`${rel(cfgPath)} is for chain ${cfg.chainId}, but the broadcast is from chain ${chainId}. For a rehearsal, pass --config with a copy whose chainId is ${chainId}.`);
+    refuse(`${rel(cfgPath)} is for chain ${cfg.chainId}, but the ${broadcastPath ? 'broadcast is from' : 'deployment is on'} chain ${chainId}. For a rehearsal, pass --config with a copy whose chainId is ${chainId}.`);
   }
   if (!sameAddress(cfg.usdt, vault.args.asset)) refuse(`The contracts were deployed with asset ${vault.args.asset}, but config.json says USDT is ${cfg.usdt}.`);
   if (!sameAddress(cfg.registry, vault.args.registry)) refuse(`The contracts were deployed with registry ${vault.args.registry}, but config.json says ${cfg.registry}.`);
@@ -474,6 +544,11 @@ async function main() {
   else warn('BSC_RPC_URL is not set: the deploy transaction was not looked up on chain, and the Safe is taken from the constructor argument.');
 
   const { compiler, contracts } = compilerInfo(run);
+  // A broadcast names the contract it created; a bare transaction does not. Its creation code must
+  // therefore be this build's JobVault, byte for byte, before its address is written anywhere.
+  if (!broadcastPath && !contracts.JobVault.matches) {
+    refuse(`The creation code of ${args.tx} is not this build's JobVault. Run forge build at the commit it was deployed from (contracts/ unchanged), then apply again.`);
+  }
   const git = gitInfo(run.commit);
   const safe = onChain?.safe ?? vault.args.safe;
   const explorer = String(cfg.explorer || (chainId === MAINNET ? 'https://bscscan.com' : '')).replace(/\/+$/, '');
@@ -515,7 +590,7 @@ async function main() {
   const nextCfg = editJson(cfgText, changes);
   const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
 
-  console.log(`Broadcast ${rel(broadcastPath)}: chain ${chainId}`);
+  console.log(broadcastPath ? `Broadcast ${rel(broadcastPath)}: chain ${chainId}` : `Deploy transaction ${vault.deployTx}: chain ${chainId}`);
   console.log(`  JobVault   ${vault.address}  block ${vault.block}  tx ${vault.deployTx}`);
   console.log(`  deployer   ${vault.deployer}`);
   console.log(`  Safe       ${safe}  from ${manifest.safeSource}`);

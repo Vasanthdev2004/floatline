@@ -15,3 +15,6 @@ backend/data/
 
 # Safe batch files are written per run and loaded into the Safe app; they are not committed
 backend/safe-batches/
+
+# The launch page keeps its progress and the verification file here
+backend/.launch/

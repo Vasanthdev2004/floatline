@@ -118,6 +118,21 @@ npm run check:batches                                  # local proof of both scr
   that transaction 2 sent before transaction 1 reverts `CapNotSet`, and expects tampered files
   and wrong inputs to be refused. It never passes your `BSC_RPC_URL` to the scripts it runs.
 
+## Launch page
+
+```
+npm run launch           # http://127.0.0.1:8790, in the browser that has the wallet
+npm run rehearse:launch  # the same page on a BSC fork, in headless Chrome, with a stand-in wallet
+```
+
+`scripts/launch.mjs` serves a local page (`launch/`) that deploys from a browser wallet: the Safe
+(a new one-owner Safe 1.4.1, or an existing one), JobVault, the record (`apply-deployment.mjs
+--tx`), the two Safe transactions and the BscScan verification file, each checked on chain
+before the next opens. It holds no key and signs nothing; the wallet sends every transaction.
+See [the browser route](../docs/MAINNET.md#the-browser-route-the-launch-page) in the runbook.
+`rehearse:launch` uses ports 8572 (`REHEARSE_LAUNCH_ANVIL_PORT`) and 8573
+(`REHEARSE_LAUNCH_PORT`) and Chrome or Edge (`CHROME` for another path).
+
 ## Launch rehearsal on a BSC fork
 
 ```

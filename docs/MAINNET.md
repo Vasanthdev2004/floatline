@@ -123,6 +123,85 @@ If ports 8570 or 8571 are taken, set `REHEARSE_ANVIL_PORT` and `REHEARSE_API_POR
 a public node that has already dropped the fork block's state: export the keyed RPC as
 `BSC_RPC_URL` and run again straight away. Anything else is a real problem: fix it before step 3.
 
+## The browser route: the launch page
+
+**Who:** owner only for the transactions, each confirmed in the owner's own browser wallet. The
+assistant starts the page and reads the checks.
+
+Steps 1 to 9 below can also run from a browser wallet instead of a keystore: a local page walks
+through them in order, and the wallet signs each transaction after its owner reads it there. No
+private key is imported anywhere, and no keyed RPC is needed to deploy.
+
+The page does not run the tests or the dry run of step 3. Run `forge test` in `contracts/` first
+(`PROVEN.md` records the latest full run), from a committed tree.
+
+```
+cd backend
+npm ci --no-audit --no-fund
+npm run launch          # then open http://127.0.0.1:8790 in the browser that has the wallet
+```
+
+The page, in order:
+
+1. **Connect the wallet** on BNB Smart Chain. It pays the gas of every step (about 6.3 million
+   gas in all, under 0.001 BNB at 0.05 gwei) and gets no powers over the contract.
+2. **The Safe.** Either a new Safe made from the official Safe 1.4.1 contracts on BSC, with the
+   connected wallet as its one owner (the server compares the factory's, the singleton's and the
+   fallback handler's code with their published hashes first), or an existing official Safe: a
+   Safe proxy whose singleton is a published Safe 1.3.0, 1.4.1 or 1.5.0 singleton with its
+   published code, with a matching `VERSION()` and a usable owner set and threshold. Preparing
+   a new Safe again offers the same transaction (same salt, same address), so it can only be
+   created once. A one-owner Safe means that one wallet holds the admin powers: say so in
+   `PERMISSIONS.md`. Owners can be added later in the Safe app with no waiting period; moving
+   the admin to another address is the 2-day handoff.
+3. **Deploy JobVault**, built by `forge build` from the committed `contracts/` (the page refuses
+   uncommitted changes there), paused, with the Safe as admin. The page then runs
+   `check:deployment --stage deployed`. It never prepares a deploy once one is recorded in its
+   progress, in `config.json` or in `deployments/bsc-mainnet.json`. Before preparing another
+   after an unanswered one, it reads every contract the wallet created since for a JobVault with
+   this Safe as admin, and if the earlier one was handed to the wallet, it asks the owner to
+   confirm that the wallet shows nothing pending.
+4. **Record the deployment** with `apply:deployment -- --tx <deploy hash> --deploy-commit <commit>`
+   (optionally with the merchant wallet). This is step 6 below, read from the chain instead of a
+   broadcast file; `--tx` refuses a creation code that is not this build's JobVault byte for
+   byte.
+5. **Safe transaction 1**, the job cap. The page reruns `check:deployment --stage deployed` on
+   the chain as it is now before preparing it, and `--stage capped` after.
+6. **Safe transaction 2**, the unpause. The page reruns `--stage capped` before preparing it and
+   `--stage live` after. When `live` passes the launch is complete, and the page prepares no
+   further Safe transaction: pausing and the job cap are the Safe's from then on.
+7. **The source on BscScan**: the standard-input file and constructor arguments for the manual
+   upload of step 5 below, or a direct verification when `ETHERSCAN_API_KEY` is set where the
+   page runs.
+
+Steps 5 and 6 go straight from the wallet only when the connected wallet is the Safe's one and
+only owner: the Safe accepts its owner's own call as that owner's signature. Any other Safe gets the
+Transaction Builder file of step 7 below, signed in the Safe app as in steps 8 and 9, and the
+page reads the chain to see when it has executed.
+
+Every transaction is prepared by the local server for one wallet, and checked when it confirms:
+the page counts it only if its sender, target, data and value are exactly what was prepared for
+that step. A preparation made for one account cannot be handed to the wallet after a switch to
+another. The server listens on 127.0.0.1 only and refuses requests from any other site, and a
+keyed `BSC_RPC_URL` never reaches the page, the progress file or the terminal. Progress is kept
+in `backend/.launch/` (gitignored), so closing the page loses nothing. Reads go through
+`BSC_RPC_URL` when it is set, otherwise through the first node in `config.json` that answers a
+receipt lookup.
+
+**Rehearse it first:** `npm run rehearse:launch` in `backend/` runs the page on a local fork of
+BSC in headless Chrome, with a stand-in wallet, through every step, and checks the chain and
+the written files after (needs Foundry and Chrome or Edge; nothing is sent to BSC).
+
+After the page: steps 10 to 13 (the smoke job, the backend, the website, the commit). Step 11's
+API URL goes in with the deploy transaction instead of a broadcast file, with `BSC_RPC_URL` set:
+
+```
+cd backend
+M=../deployments/bsc-mainnet.json
+npm run apply:deployment -- --tx "$(node -p "require('$M').contracts.JobVault.deployTx")" \
+  --deploy-commit "$(node -p "require('$M').git.deployCommit")" --api-url "$API_URL"
+```
+
 ## 1. Create the Safe
 
 **Who:** owner only.

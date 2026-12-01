@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Floatline launch</title>
+<meta name="robots" content="noindex">
+<style>
+:root {
+  --bg: #f6f5f1; --surface: #ffffff; --ink: #17171a; --muted: #5d5d66; --line: #e3e1da;
+  --accent: #f0b90b; --accent-ink: #17171a; --accent-soft: #fbf1cf;
+  --ok: #3f7d5c; --ok-soft: #e4f0e8; --warn: #9a6b12; --warn-soft: #f6ecd6; --bad: #a3483f; --bad-soft: #f5e3e0;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111113; --surface: #1a1a1d; --ink: #ecebe6; --muted: #a3a29c; --line: #2c2c31;
+    --accent-soft: #2e2812; --ok: #7fbf98; --ok-soft: #1c2a22; --warn: #d9ac52; --warn-soft: #2d2616; --bad: #e08a80; --bad-soft: #2f1d1b;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 820px; margin: 0 auto; padding: 32px 16px 80px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; margin-bottom: 8px; }
+h1 { font-size: 26px; margin: 0; letter-spacing: -0.01em; }
+h1 span { color: var(--accent); }
+.net { font-size: 13px; color: var(--muted); }
+.lede { color: var(--muted); margin: 0 0 24px; max-width: 62ch; }
+#error { display: none; background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad); border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; white-space: pre-wrap; }
+#error.show { display: block; }
+ol.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 14px; }
+.step { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; }
+.step[data-state="locked"] { opacity: .55; }
+.step[data-state="done"] { border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); }
+.step[data-state="pending"] { border-color: var(--accent); }
+.head { display: flex; align-items: center; gap: 12px; }
+.num { width: 28px; height: 28px; flex: none; border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: 13px; background: var(--accent-soft); color: var(--ink); }
+.step[data-state="done"] .num { background: var(--ok-soft); color: var(--ok); }
+h2 { font-size: 17px; margin: 0; flex: 1; }
+.chip { font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 99px; background: var(--line); color: var(--muted); white-space: nowrap; }
+.chip.done { background: var(--ok-soft); color: var(--ok); }
+.chip.pending { background: var(--accent-soft); color: var(--warn); }
+.chip.ready { background: var(--accent-soft); color: var(--ink); }
+.chip.failed { background: var(--bad-soft); color: var(--bad); }
+.step[data-state="failed"] { border-color: var(--bad); }
+.body { margin: 10px 0 0 40px; }
+.body p { margin: 6px 0; }
+.muted { color: var(--muted); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+button, .button { font: inherit; font-weight: 600; font-size: 14px; border: 1px solid var(--ink); background: var(--ink); color: var(--bg); padding: 8px 14px; border-radius: 9px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 8px; transition: transform .12s ease, opacity .12s ease; }
+button:hover:not(:disabled), .button:hover { transform: translateY(-1px); }
+button:active:not(:disabled) { transform: translateY(0); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button.ghost, .button.ghost { background: transparent; color: var(--ink); border-color: var(--line); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button img { width: 18px; height: 18px; border-radius: 4px; }
+input { font: inherit; font-family: var(--mono); font-size: 13px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg); color: var(--ink); min-width: 0; flex: 1 1 320px; }
+table.kv { border-collapse: collapse; width: 100%; margin-top: 10px; font-size: 13.5px; }
+table.kv th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px 12px 4px 0; vertical-align: top; white-space: nowrap; width: 1%; }
+table.kv td { padding: 4px 0; overflow-wrap: anywhere; }
+code, .mono { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+pre { font-family: var(--mono); font-size: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; overflow-x: auto; white-space: pre; margin: 8px 0 0; }
+details { margin-top: 10px; }
+summary { cursor: pointer; font-size: 13.5px; font-weight: 600; }
+.panel { border: 1px solid var(--accent); background: var(--accent-soft); border-radius: 10px; padding: 12px 14px; margin-top: 12px; }
+.panel h3 { margin: 0 0 4px; font-size: 14px; }
+.note { background: var(--warn-soft); color: var(--warn); border-radius: 9px; padding: 8px 12px; margin-top: 10px; font-size: 13.5px; }
+.okline { color: var(--ok); font-weight: 600; }
+.badline { color: var(--bad); font-weight: 600; }
+a { color: inherit; text-decoration-color: var(--accent); text-underline-offset: 3px; }
+.rules { margin-top: 28px; font-size: 13.5px; color: var(--muted); }
+.rules li { margin: 4px 0; }
+@media (max-width: 560px) { .body { margin-left: 0; } h1 { font-size: 22px; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Float<span>line</span> launch</h1>
+    <div class="net" id="net">Connecting to BSC…</div>
+  </header>
+  <p class="lede">Deploy Floatline on BSC from your browser wallet, one step at a time. This page holds no key and sends nothing by itself: each transaction opens in your wallet, and nothing happens until you confirm it there. Read what the wallet shows before you confirm.</p>
+  <div id="error" role="alert"></div>
+  <ol class="steps" id="steps"></ol>
+  <ul class="rules">
+    <li><strong>Deploy once.</strong> The holder count and every Agent ID's credit record belong to one JobVault address. Once anyone outside the team has used it, never deploy again.</li>
+    <li><strong>The Safe is the admin, never a plain wallet.</strong> It sets the job cap, can pause new jobs and rules on disputes.</li>
+    <li><strong>No approvals here.</strong> None of these steps approves a token. Each user later approves exactly the price of the job they pay for.</li>
+    <li>Floatline charges no protocol fee; each user pays BSC network gas, including this wallet for these steps.</li>
+  </ul>
+</main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
