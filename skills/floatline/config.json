@@ -14,7 +14,7 @@
   "logChunkSize": 5000,
   "apiUrl": "https://floatline-api-production.up.railway.app",
   "merchant": {
-    "address": "0x0000000000000000000000000000000000000000",
+    "address": "0x49a501aE562ca2278968FfC3c36E4CE12e688576",
     "baseUrl": "https://floatline-api-production.up.railway.app"
   },
   "website": "https://floatline-sooty.vercel.app"
