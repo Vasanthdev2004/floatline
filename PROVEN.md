@@ -45,6 +45,14 @@ In an earlier run of the backend suite during the review fixes, its reorg check 
 four runs (`indexedThrough` one block past the head while `evm_revert` raced a sync), on code
 the fixes did not touch. It passed in this run. It is recorded here as possibly flaky.
 
+On 1 December 2026 the cause was found: it was the test, not the index. The test read the
+chain head with viem's `getBlockNumber`, which answers from a cache for up to 4 seconds, so
+right after mining it could compare the index with a head that was already behind. On the CI
+runner, with anvil 1.10.1, the same stale read failed the finality check on every push from
+`7099d30` on. The test client now reads the head uncached (`cacheTime: 0`), as
+`backend/src` already did. With that change the backend suite printed `all 45 checks passed`
+once on anvil 1.8.3 and twice on anvil 1.10.1. The numbers above are from before this change.
+
 ## Contracts
 
 All commands run in `contracts/`.

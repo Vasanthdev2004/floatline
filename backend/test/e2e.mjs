@@ -116,7 +116,10 @@ function artifact(name) {
   return { abi: a.abi, bytecode: a.bytecode.object };
 }
 
-const pub = createPublicClient({ chain: CHAIN, transport: http(RPC) });
+// cacheTime 0: viem otherwise answers getBlockNumber from a cache for up to 4 seconds. The checks
+// below compare the head with the index and with the finalized block right after mining, and on
+// a fast machine a cached head is already behind the chain.
+const pub = createPublicClient({ chain: CHAIN, transport: http(RPC), cacheTime: 0 });
 const wallet = createWalletClient({ chain: CHAIN, transport: http(RPC) });
 
 async function waitForRpc() {
