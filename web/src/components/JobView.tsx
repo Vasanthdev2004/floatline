@@ -138,8 +138,12 @@ function left(iso: string, now: number): string {
 // the chain's clock, so no time-based step is shown as possible now.
 type Ctx = { job: JobDetail; op: string; cust: string; ev: (name: string) => TimelineEvent | undefined; ruled: boolean; reviewOver: boolean; now: number; unsure: boolean };
 
-/** A posted job nobody claimed before its deadline: claimJob refuses it now, so it only waits to be withdrawn. */
-const unclaimedLate = (c: Ctx) => c.job.status === "Posted" && (c.job.claimable === false || !!deliverClock(c.job.deadline, c.now)?.passed);
+/**
+ * A posted job nobody claimed before its deadline: claimJob refuses it now, so it only waits to be
+ * withdrawn. By the chain's clock only, never when it could not be read: `claimable` can be false for
+ * other reasons (paused, the job cap, a failed read), and before the deadline the Safe cannot withdraw it.
+ */
+const unclaimedLate = (c: Ctx) => c.job.status === "Posted" && !c.unsure && !!deliverClock(c.job.deadline, c.now)?.passed;
 
 // Events that share a transaction are one step: a settlement or a refund is one transaction with several logs.
 type Step = { tx: string; txUrl: string | null; at: string | null; events: TimelineEvent[] };
@@ -333,6 +337,8 @@ function waitingFor(c: Ctx): string | null {
     // JobVault refuses a ruling by a Safe that is the job's customer or operator (spec 19, A17)
     if (disputed && c.job.negotiation.exits?.safeIsParty) return `Waiting for ${c.cust} to accept, ${c.op} to refund, or an admin that is not a party to rule`;
     if (disputed) return "Waiting for the team's Safe to settle or refund";
+    // without the chain's clock, whether a dispute is still possible is unknown; accepting always is
+    if (c.unsure) return `Waiting for ${c.cust} to accept`;
     return c.reviewOver ? `Waiting for ${c.op} to finalize or ${c.cust} to accept` : `Waiting for ${c.cust} to accept or dispute`;
   }
   return null;
@@ -431,13 +437,16 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
     };
   }
   if (job.status === "Posted") {
+    // before the deadline claimJob can still fail (JobVault paused, a price above the job cap), or the
+    // API could not tell (the chain's clock or JobVault unread): the API's reason says which
+    const blocked = job.claimable === false ? job.claimBlockedBecause : null;
     return {
       tone: "live",
       icon: Hourglass,
-      lead: "Open to claim.",
+      lead: blocked ? "Posted." : "Open to claim.",
       body: (
         <>
-          {cust} posted it with <Amt a={job.price} /> already in escrow. Any other Agent ID holder can claim it and do the work.
+          {cust} posted it with <Amt a={job.price} /> already in escrow. {blocked ?? "Any other Agent ID holder can claim it and do the work."}
         </>
       ),
     };
@@ -468,7 +477,12 @@ function outcomeOf(c: Ctx): { tone: OutcomeTone; icon: LucideIcon; lead: string;
     </>
   ) : null;
   if (job.status === "Delivered") {
-    const next = c.reviewOver ? (
+    const next = c.unsure ? (
+      <>
+        {cust} can accept at any time. The API could not read the chain&apos;s clock just now, so this page does not say whether the review period has ended: until it ends {cust} can
+        dispute, and after it, with no dispute, {op} can finalize.
+      </>
+    ) : c.reviewOver ? (
       <>
         The review period is over: {op} can finalize, and {cust} can still accept.
       </>
@@ -764,18 +778,26 @@ function IdleClaimNotice({ c, grace, reviewSecs }: { c: Ctx; grace: number; revi
 
   // possibleNow is read at the chain's time (atChainTime), never from this browser's clock
   const done = idle.possibleNow;
+  // the hour has passed by the chain's clock but the refund is not shown as open: the API could not
+  // read JobVault, so whether work started or anything was released is unknown
+  const unread = !done && left === 0;
   const share = done ? 1 : left !== null ? Math.max(0, Math.min(1, 1 - left / Math.max(1, grace))) : 0;
   const from = clockTime(idle.possibleFrom);
   return (
     <Notice
       label="If the claim sits idle"
-      aside={done ? <Chip tone="funded">Refund possible now</Chip> : left !== null ? <Chip tone="open">{duration(left * 1000)} to go</Chip> : null}
+      aside={done ? <Chip tone="funded">Refund possible now</Chip> : left !== null && !unread ? <Chip tone="open">{duration(left * 1000)} to go</Chip> : null}
     >
       <p>
         {done ? (
           <>
             {c.op} claimed this job over an hour ago and has not started work, with nothing released. {c.cust} can refund now and get the full <Amt a={job.price} /> back; nothing is
             written off.
+          </>
+        ) : unread ? (
+          <>
+            {c.op} claimed this job over an hour ago. The API could not read JobVault just now, so this page does not say whether work has started or anything was released since. If
+            neither happened, {c.cust} can refund and get the full <Amt a={job.price} /> back.
           </>
         ) : (
           <>
@@ -790,9 +812,11 @@ function IdleClaimNotice({ c, grace, reviewSecs }: { c: Ctx; grace: number; revi
         aria-label={
           done
             ? `The hour after the claim has passed: the idle-claim refund is possible since ${from}.`
-            : left !== null
-              ? `${duration(left * 1000)} of the hour after the claim left, by the chain's clock.`
-              : `The hour after the claim ends at ${from}.`
+            : unread
+              ? `The hour after the claim ended at ${from}.`
+              : left !== null
+                ? `${duration(left * 1000)} of the hour after the claim left, by the chain's clock.`
+                : `The hour after the claim ends at ${from}.`
         }
       >
         <div className="relative h-2 rounded-full bg-raised-2">
@@ -931,14 +955,20 @@ function noticeOf(c: Ctx, reviewEnd: Date | null, reviewSecs: number | null): Re
     const remaining = reviewEnd && c.now > 0 ? reviewEnd.getTime() - c.now : null;
     const credit = released ? `, and only an acceptance can count toward ${c.op}'s credit` : "";
     return (
-      <Notice label={c.reviewOver ? "Review period over" : "In review"}>
+      <Notice label={c.unsure ? "Review period" : c.reviewOver ? "Review period over" : "In review"}>
         <p>
           Review cutoff: <span className={cn(strong, "whitespace-nowrap")}>{cutoff || "3 days after delivery"}</span>
           {cutoff && length ? `, ${length} after delivery` : ""}
-          {c.reviewOver ? ", passed with no dispute." : remaining !== null ? ` (${duration(remaining)} from now).` : "."}
+          {c.unsure ? "." : c.reviewOver ? ", passed with no dispute." : remaining !== null ? ` (${duration(remaining)} from now).` : "."}
         </p>
         <p className="mt-2">
-          {c.reviewOver ? (
+          {c.unsure ? (
+            <>
+              The API could not read the chain&apos;s clock just now, so this page does not say whether the cutoff has passed. Before it {c.cust} can accept or dispute. From it {c.cust} can no
+              longer dispute, and if there was no dispute {c.op} can finalize the job and take the <Amt a={n.inEscrow} /> still in escrow. {c.cust} can accept at any time until the job is
+              settled{credit}.
+            </>
+          ) : c.reviewOver ? (
             <>
               {c.cust} can no longer dispute. {c.op} can finalize now and take the <Amt a={n.inEscrow} /> still in escrow. Until someone settles, {c.cust} can still accept{credit}.
             </>

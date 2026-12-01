@@ -1296,7 +1296,7 @@ function SignersSection({ live, review }: { live: Rules | null; review: number }
       <Head
         id="signers-h"
         title="Who signs each exit"
-        lead="Every move is a transaction its signer sends from its own wallet straight to JobVault. Money leaves escrow only to the job's own customer or operator."
+        lead="Every move is a call to JobVault from its signer. A contract party such as the Safe makes the call itself once its own signers approve it, and JobVault checks the address that calls it. Money leaves escrow only to the job's own customer or operator."
       />
       <Panel className="mt-8 overflow-hidden">
         <div role="table" aria-label="Who can sign each way a job's money leaves escrow, and where it goes">

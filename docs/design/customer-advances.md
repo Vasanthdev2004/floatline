@@ -573,10 +573,12 @@ define them that way.
 - New ID after a 1.00 write-off: rate 35%, lost 1.00, headroom 0.80. Next cap on a 3.00 job =
   min(1.05, 0.80, 3.00) = 0.80 (bound by headroom).
 - New ID after a 0.60 write-off: rate stays 50%, headroom 1.20. Next cap on a 3.00 job = 1.20.
-- An ID whose permanent capacity `idLimit − writtenOffPrincipal` is below 1.00 can still take
-  jobs and releases, but it can never gain credit again, because credit needs R ≥ 1. Headroom that
-  is low only because of releases still outstanding is temporary: settling those jobs frees it.
-  The docs state this plainly.
+- An ID whose permanent capacity `idLimit − writtenOffPrincipal` is at least 0.10 but below 1.00
+  can still take jobs and receive releases, but it can never gain credit again, because credit
+  needs R ≥ 1. Below 0.10 of permanent capacity it can receive no early release at all, because
+  every ask and every release must be at least `MIN_ADVANCE` (0.10), though it can still take jobs.
+  Headroom that is low only because of releases still outstanding is temporary: settling those
+  jobs frees it. The docs state this plainly.
 
 ---
 

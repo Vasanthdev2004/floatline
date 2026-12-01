@@ -1572,6 +1572,10 @@ function candidates(list: JobsList | null): string[] {
 // the other live figures on the home page.
 const LIVE_MS = 15000;
 
+/** The job the showcase is built on, as it was read; null for the example. */
+type Shown = { data: JobDetail; at?: number } | null;
+const ENDED = new Set(["Accepted", "Refunded", "Cancelled"]);
+
 export function Negotiation() {
   const list = useApi<JobsList>("/api/jobs?limit=50", LIVE_MS);
   const rules = useApi<Rules>("/api/rules");
@@ -1584,14 +1588,21 @@ export function Negotiation() {
   const d2 = useApi<JobDetail>(ids[2] ? `/api/jobs/${ids[2]}` : null, LIVE_MS);
   const details = [d0, d1, d2].slice(0, ids.length);
   const loading = !list || list.state === "loading" || details.some((d) => !d || d.state === "loading");
-  let best: { data: JobDetail; at?: number } | null = null;
-  for (const d of details) {
-    if (d?.state !== "ok") continue;
-    if (!best || score(d.data) > score(best.data)) best = d;
-  }
+  const ready = details.flatMap((d) => (d?.state === "ok" ? [d] : []));
+  let best: Shown = null;
+  for (const d of ready) if (!best || score(d.data) > score(best.data)) best = d;
+  // What is on screen: undefined before the first full read, null for the example. A refresh that
+  // reorders the candidates changes the paths above, and a new path reads as loading: until it is
+  // read, what is on screen stays. After that the job on screen stays while it is still a candidate
+  // and has not ended, so a reorder does not swap it.
+  const [shown, setShown] = useState<Shown | undefined>(undefined);
+  const kept = shown ? ready.find((d) => d.data.jobId === shown.data.jobId && score(d.data) > 0 && !ENDED.has(d.data.status)) : undefined;
+  const pick: Shown = kept ?? (best && score(best.data) > 0 ? best : null);
+  if (!loading && pick !== shown) setShown(pick);
+  const on = loading ? shown : pick;
   // time-based states (the idle-claim refund open, the deadline passed) by the chain's clock
-  const now = best ? chainTime(tick, best.data.clock, best.at) : 0;
-  const live = best && score(best.data) > 0 ? fromDetail(atChainTime(best.data, now), now) : null;
+  const now = on ? chainTime(tick, on.data.clock, on.at) : 0;
+  const live = on ? fromDetail(atChainTime(on.data, now), now) : null;
   const why: Problem | "none" | null = list?.state === "problem" ? list.problem : "none";
 
   return (
@@ -1602,7 +1613,7 @@ export function Negotiation() {
         lead="The operator says how much it wants early and why. The customer sees both Agent ID records and the cap before it answers: release all, release part, or decline and suggest less. Every move is a transaction anyone can check."
       />
       <div className="mt-12 md:mt-[72px]">
-        {loading ? (
+        {on === undefined ? (
           <ShowcaseSkeleton />
         ) : live ? (
           <Showcase n={live} example={false} links={links} rules={rules?.state === "ok" ? rules.data : null} why={null} />

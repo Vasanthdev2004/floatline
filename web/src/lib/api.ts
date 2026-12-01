@@ -783,6 +783,9 @@ export function chainTime(tick: number, clock: ApiClock | null | undefined, at: 
  * customer's idle-claim refund is open once the chain's clock reaches `possibleFrom` under the
  * idle-claim rule, and from the deadline on the object is gone, as the API itself would answer. With
  * an older API (no clock) the API's flag stands; when its clock was not the chain's, nothing is open now.
+ * A false is opened only when it came from the time alone: the hour had not passed by the API's clock
+ * (`secondsLeft` above 0) and JobVault was read (`releasableNow` set). Once the hour has passed, the
+ * API's false means JobVault could not be read, so whether work started is unknown, and it stands.
  */
 export function atChainTime(job: JobDetail, now: number): JobDetail {
   const idle = job.negotiation?.idleClaimRefund;
@@ -790,7 +793,8 @@ export function atChainTime(job: JobDetail, now: number): JobDetail {
   const end = Date.parse(job.deadline);
   const from = idle.possibleFrom ? Date.parse(idle.possibleFrom) : NaN;
   if (now > 0 && now >= end) return { ...job, negotiation: { ...job.negotiation, idleClaimRefund: null } };
-  const open = now > 0 && idle.rule !== "deadline" && from < end && now >= from;
+  const byTime = idle.possibleNow || ((idle.secondsLeft ?? 0) > 0 && job.negotiation.releasableNow !== null);
+  const open = byTime && now > 0 && idle.rule !== "deadline" && from < end && now >= from;
   return open === idle.possibleNow ? job : { ...job, negotiation: { ...job.negotiation, idleClaimRefund: { ...idle, possibleNow: open } } };
 }
 

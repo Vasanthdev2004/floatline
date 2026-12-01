@@ -145,7 +145,8 @@ function nodesOf(job: JobDetail, now: number, reviewOver: boolean): TrackNode[] 
       break;
     case "Delivered":
       if (job.disputed) next("ruling", "Ruling", "Safe to decide");
-      else next("settled", "Settled", reviewOver ? "review over" : "in review");
+      // without the chain's clock the API's answer does not say whether the review period is still running
+      else next("settled", "Settled", job.clock?.fromChain === false ? undefined : reviewOver ? "review over" : "in review");
       break;
   }
   // the one step an open job waits for

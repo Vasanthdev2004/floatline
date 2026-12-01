@@ -14,11 +14,12 @@
 // operator withdraws its own ask and asks again, a claim left idle is refunded by the customer
 // (also through a wallet contract) and counts as a dropped claim, every refund carries its
 // reason, and neither a withdrawal nor a refund qualifies a sender for the gate. No idle-claim
-// countdown runs past the deadline (an empty block at the deadline included), an index that lags
-// JobVault offers no idle-claim refund that JobVault would refuse, nothing time-based is shown as
-// possible now when the chain's time cannot be read, an operator's refund routed through the
-// customer's wallet is not an idle claim, and a Safe that is the customer is not offered a
-// ruling. Last, the index
+// countdown runs past the deadline (an empty block at the deadline included), neither an index
+// that lags JobVault nor a cached live read that lags the index offers an idle-claim refund that
+// JobVault would refuse, nothing time-based is shown as possible now when the chain's time cannot
+// be read (and this machine's clock never closes the idle-claim answer), an operator's refund
+// routed through the customer's wallet is not an idle claim, and a Safe that is the customer is
+// not offered a ruling. Last, the index
 // stops at a finalized block when asked to, and drops blocks that a reorg removed, including a
 // withdrawal; and publish matches a file whose transaction was mined while a sync was running.
 //
@@ -266,12 +267,13 @@ async function main() {
       return r.body;
     };
     /// The API as it answers when the node cannot give the latest block. It then uses this
-    /// machine's clock, set here to the chain's own time, so only the failed read differs.
-    const noChainClock = async () => {
+    /// machine's clock, set here to the chain's own time unless `machineMs` is given, so only the
+    /// failed read differs.
+    const noChainClock = async (machineMs = null) => {
       await sync();
       const chainMs = (await chainNow()) * 1000;
       const noBlock = new Proxy(built.client, { get: (t, k) => (k === 'getBlock' ? () => Promise.reject(new Error('node down')) : t[k]) });
-      return createApi({ cfg, db: built.db, client: noBlock, indexer: built.indexer, documents: built.documents, machineClock: () => chainMs });
+      return createApi({ cfg, db: built.db, client: noBlock, indexer: built.indexer, documents: built.documents, machineClock: () => machineMs ?? chainMs });
     };
     const NO_CHAIN_TIME = "The chain's time could not be read just now";
     assert.equal((await get('/api/jobs/featured')).body.job, null);
@@ -1084,6 +1086,10 @@ async function main() {
     const irDark = (await (await noChainClock()).jobDetail(idle)).negotiation.idleClaimRefund;
     assert.deepEqual([irDark.possibleFrom, irDark.possibleNow, irDark.rule], [graceEnds, false, 'idleClaim']);
     assert.match(irDark.line, /The chain's time could not be read just now, so whether an hour has passed since the claim is unknown\./);
+    // This machine's clock a minute past the deadline, the chain's an hour after the claim: only
+    // the chain's time can close the idle-claim answer, so it stays, not possible now.
+    const irAhead = (await (await noChainClock(Date.parse(di.deadline) + 60_000)).jobDetail(idle)).negotiation.idleClaimRefund;
+    assert.deepEqual(irAhead, irDark);
     const noLiveReads = new Proxy(built.client, {
       get: (t, k) =>
         k === 'readContract' ? (a) => (['releasable', 'getJob'].includes(a.functionName) ? Promise.reject(new Error('read timed out')) : t.readContract(a)) : t[k],
@@ -1136,8 +1142,22 @@ async function main() {
     ir = (await job(busy)).negotiation.idleClaimRefund;
     assert.deepEqual([ir.possibleFrom, ir.possibleNow], [new Date(((await claimedAtOf(busy)) + 3600) * 1000).toISOString(), false]);
     await lagIndexer.sync(); // the lagging index sees the claim, not the start
-    await write(vault, 'startWork', [busy], claimer);
+    // An API that caches its live reads for 30 seconds, as one does by default, with its own index.
+    // It reads the job once the hour has passed, then work starts and its index catches up: the
+    // cached read (Funded, nothing released) must not win over the index that already has the start.
+    const cachedDb = openDb(':memory:');
+    const cachedIndexer = createIndexer({ cfg, db: cachedDb, client: built.client });
+    // a new one per job, since the chain's time is cached too
+    const cachedApiOf = () => createApi({ cfg: { ...cfg, cacheMs: 30_000 }, db: cachedDb, client: built.client, indexer: cachedIndexer, documents: null });
+    let cachedApi = cachedApiOf();
     await skip(3600);
+    await cachedIndexer.sync();
+    assert.equal((await cachedApi.jobDetail(busy)).negotiation.idleClaimRefund.possibleNow, true);
+    await write(vault, 'startWork', [busy], claimer);
+    await cachedIndexer.sync();
+    const cachedBusy = await cachedApi.jobDetail(busy);
+    assert.deepEqual([cachedBusy.status, cachedBusy.negotiation.idleClaimRefund.possibleNow, cachedBusy.negotiation.idleClaimRefund.rule], ['InProgress', false, null]);
+    assert.match(cachedBusy.negotiation.idleClaimRefund.line, /^Work has started, so the idle-claim refund is no longer possible\./);
     ir = (await job(busy)).negotiation.idleClaimRefund;
     assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.secondsLeft, ir.rule], [null, false, null, null]);
     assert.equal(
@@ -1161,8 +1181,18 @@ async function main() {
     await write(vault, 'claimJob', [paid, terms], frank);
     await ask(paid, '1', ZERO_HASH, frank);
     await lagIndexer.sync(); // the lagging index sees the ask, not the release
-    await release(paid, 1, '1');
+    // The cached API again: read after the hour, then a release that its index has and its cached
+    // reads do not.
     await skip(3600);
+    await cachedIndexer.sync();
+    cachedApi = cachedApiOf();
+    assert.equal((await cachedApi.jobDetail(paid)).negotiation.idleClaimRefund.possibleNow, true);
+    await release(paid, 1, '1');
+    await cachedIndexer.sync();
+    const cachedPaid = (await cachedApi.jobDetail(paid)).negotiation;
+    assert.deepEqual([cachedPaid.released.usdt, cachedPaid.idleClaimRefund.possibleNow, cachedPaid.idleClaimRefund.rule], ['1.00', false, null]);
+    assert.match(cachedPaid.idleClaimRefund.line, /^An amount was released early, so the idle-claim refund is not possible\./);
+    cachedDb.close();
     ir = (await job(paid)).negotiation.idleClaimRefund;
     assert.deepEqual([ir.possibleFrom, ir.possibleNow, ir.rule], [null, false, null]);
     assert.match(ir.line, /^An amount was released early, so the idle-claim refund is not possible\. If nothing is delivered by the deadline/);
@@ -1273,7 +1303,7 @@ async function main() {
     assert.deepEqual(s2.jobs.byRefundReason, { operator: 3, idleClaim: 2, timeout: 4, ruling: 1 });
     assert.equal(s2.advances.withdrawals, 4);
     assert.equal(s2.jobs.byAdvanceStatus.Withdrawn, 1); // wd2
-    ok('idle claim gone once work starts or after a release; refund reasons: operator, idleClaim (also via a wallet contract), timeout by the Safe, ruling');
+    ok('idle claim gone once work starts or after a release (also with live reads cached); refund reasons: operator, idleClaim (also via a wallet contract), timeout by the Safe, ruling');
     ok('idle claim: none shown past the deadline (the timeout refund is open); an operator refund routed through the customer\'s wallet is not an idle claim');
 
     // ── round 2: the Safe cannot rule its own dispute (spec 19, A17) ──

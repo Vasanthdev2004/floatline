@@ -553,16 +553,20 @@ export function createApi({ cfg, db, client, indexer, documents, machineClock = 
   /// starts, or after a release, the customer has the usual remedies only. From the deadline on,
   /// the customer's refund is the timeout refund, whatever the claim did, so this is null.
   ///
-  /// The index can lag JobVault by a few blocks, so `onChain` ({ status, released }, read live for
-  /// this response) wins over the index row: a job JobVault no longer shows as Funded or
-  /// InProgress gives null, and one it shows as started or with a release gives the closed answer.
-  /// `onChain` is null when JobVault could not be read. Then, or when the chain's time could not
-  /// be read (`fromChain` false), `possibleNow` is false and `line` says what is unknown.
+  /// The index can lag JobVault by a few blocks, and `onChain` ({ status, released }, JobVault read
+  /// live but cached for up to cfg.cacheMs) can be older than the index. A job only moves on:
+  /// started stays started, and the released amount never falls. So whichever of the two is further
+  /// along wins: a job JobVault no longer shows as Funded or InProgress gives null, and one that
+  /// either shows as started or with a release gives the closed answer. `onChain` is null when
+  /// JobVault could not be read. Then, or when the chain's time could not be read (`fromChain`
+  /// false), `possibleNow` is false and `line` says what is unknown. Only the chain's time can say
+  /// the deadline has passed, so this machine's clock never removes the answer.
   function idleClaimRefund(r, { now, fromChain }, onChain) {
-    if (r.posted !== 1 || r.operator === ZERO_ADDRESS || !ASKING.has(r.status) || now >= r.deadline) return null;
-    const status = onChain ? onChain.status : r.status;
-    const released = onChain ? onChain.released : BigInt(r.advance_released);
-    if (!ASKING.has(status)) return null;
+    if (r.posted !== 1 || r.operator === ZERO_ADDRESS || !ASKING.has(r.status) || (fromChain && now >= r.deadline)) return null;
+    if (onChain && !ASKING.has(onChain.status)) return null;
+    const status = r.status === 'InProgress' || onChain?.status === 'InProgress' ? 'InProgress' : 'Funded';
+    const indexed = BigInt(r.advance_released);
+    const released = onChain && onChain.released > indexed ? onChain.released : indexed;
     const price = `${money(r.price).usdt} USDT`;
     const remedies =
       'If nothing is delivered by the deadline, the customer can refund then; if a delivery is junk, the customer can dispute it within 3 days of delivery.';
