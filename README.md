@@ -39,7 +39,7 @@ The contract refuses any ask or release above the cap:
 cap = min(price × the operator's rate, the Agent ID's remaining headroom, the job's budget)
 ```
 
-It is checked when the operator asks and again when the money moves. A new Agent ID starts at
+It is checked when the operator asks and again when the customer releases. A new Agent ID starts at
 a 50% rate and a 1.80 USDT limit. A credited settlement raises the rate by 5 points and the
 limit by 0.50 USDT; a write-off of 1 USDT or more cuts the rate by 15 points; every write-off
 comes off the headroom for good.

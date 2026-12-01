@@ -20,6 +20,31 @@ any line, run the same command.
 | Slither | 0.11.6 |
 | Dependencies | `node_modules` for the backend, the skill, the website and `docs/examples`, and `contracts/lib`, were copied from another checkout of the same lockfiles and submodules instead of `npm ci` and `git submodule update`. |
 
+## Latest full run
+
+On 1 December 2026, between 10:43 and 10:51 IST, every suite below was run again, one after
+another, on `78ce776`. That commit adds the review fixes to the backend, the skill, the website
+and the docs; `contracts/` is the same as `9639b39`'s. The sections after this one record the
+earlier runs in detail; where a count differs, this table is the current one.
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `cd contracts && forge test` | 0 | `Ran 16 test suites in 66.94s (134.83s CPU time): 209 tests passed, 0 failed, 4 skipped (213 total tests)` |
+| `cd contracts && BSC_RPC_URL=https://bsc-rpc.publicnode.com forge test --match-contract BscForkTest` | 0 | `Ran 1 test suite in 3.27s (3.26s CPU time): 4 tests passed, 0 failed, 0 skipped (4 total tests)` |
+| `cd backend && npm test` | 0 | `all 45 checks passed`. Since the run recorded below it also covers: the idle-claim refund time when the deadline comes before the hour (a claim 20 minutes before the deadline, and one exactly 1 hour before it, with an empty block mined at the deadline), the Safe's ruling not offered when it is a party to the job, a lagging or unreadable JobVault, and the chain's time not readable (`clock.fromChain` false). |
+| `cd backend && node test/apply-deployment.mjs` | 0 | `13 checks passed` |
+| `cd backend && npm run check:batches` | 0 | `48 of 48 expectations met.` |
+| `cd backend && BSC_RPC_URL=https://bsc-rpc.publicnode.com npm run rehearse:fork` | 0 | `68 of 68 checks PASS. Rehearsal PASS.` Forked BSC at block 136748820 (head 136748825 minus 5). `BSC was only read: 103 requests passed to $BSC_RPC_URL, 31 hash lookups answered by the relay, 0 sends or signatures refused.` |
+| `cd skills/floatline && npm test` | 0 | `all 83 checks passed`. Since the run recorded below it also covers: a posted job claimed 1 hour or less before its deadline (the deadline given as the customer's earliest refund), claim checks by the chain's clock rather than this machine's, and the Safe's ruling left out when it is the customer or the operator. |
+| `cd docs/examples && ANVIL_PORT=8555 npm run check` | 0 | `read-credit.ts: all checks passed` |
+| `cd web && npm run build` | 0 | `✓ Generating static pages using 17 workers (16/16)` |
+| `cd web && npx tsc --noEmit` (after the build) | 0 | No output. |
+| `cd web && npx eslint .` | 0 | No output. |
+
+In an earlier run of the backend suite during the review fixes, its reorg check failed once in
+four runs (`indexedThrough` one block past the head while `evm_revert` raced a sync), on code
+the fixes did not touch. It passed in this run. It is recorded here as possibly flaky.
+
 ## Contracts
 
 All commands run in `contracts/`.
