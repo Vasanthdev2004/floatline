@@ -1,7 +1,7 @@
 # Floatline website
 
 A static site that shows what the Floatline contracts have done: every job, its settlement
-receipt, the credit of an Agent ID, and the pool with its permissions.
+receipt, the credit of an Agent ID, and the rules with the permissions behind them.
 
 It only reads. No wallet connects to it, it has no accounts and it cannot sign or send a
 transaction. All data comes from the [backend API](../backend/README.md), which reads the
