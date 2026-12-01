@@ -684,6 +684,23 @@ file nor the shell history. On a managed platform, set the same variables in its
 mount a volume at `/data`, keep one instance always running, and use `/health` as the health
 check. The server holds no key and sends no transaction.
 
+**On Railway** (the launch host), from the repository root, where `.railwayignore` uploads only
+what the image copies:
+
+```
+railway init --name floatline && railway add --service floatline-api
+railway service link floatline-api
+railway variable set RAILWAY_DOCKERFILE_PATH=backend/Dockerfile --skip-deploys
+railway variable set RAILWAY_RUN_UID=0 --skip-deploys        # Railway mounts volumes as root
+railway variable set CORS_ORIGIN=https://floatline-sooty.vercel.app --skip-deploys
+railway volume add --mount-path /data                        # Git Bash: MSYS_NO_PATHCONV=1 first
+railway variable set FLOATLINE_LOGS_RPC_URL --stdin --skip-deploys   # paste, then Ctrl+D
+railway up --ci && railway domain
+```
+
+Railway sets `PORT` itself. Redeploy after a change to `skills/floatline/config.json` with
+`railway up --ci`.
+
 | Variable | Value |
 | --- | --- |
 | `FLOATLINE_RPC_URL` | RPC for reads, comma separated. Optional: defaults to `rpcUrls` in config.json. |

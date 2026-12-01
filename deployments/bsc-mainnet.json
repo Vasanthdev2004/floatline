@@ -19,7 +19,7 @@
   "deployedAt": "2026-12-01T08:17:03.000Z",
   "deployer": "0x49a501aE562ca2278968FfC3c36E4CE12e688576",
   "safe": "0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3",
-  "safeSource": "JobVault admin(), read at block 136772739",
+  "safeSource": "JobVault admin(), read at block 136774369",
   "asset": "0x55d398326f99059fF775485246999027B3197955",
   "registry": "0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F",
   "compiler": {
@@ -31,7 +31,7 @@
     "source": "forge artifact metadata, whose creation code matches the deployed transactions byte for byte"
   },
   "git": {
-    "commit": "7099d3032b90f00519fc3eeea7bb0338d169eb6a",
+    "commit": "bf05f29390df4dfdaf0d248838c720426d00a785",
     "deployCommit": "7099d3032b90f00519fc3eeea7bb0338d169eb6a",
     "contractsClean": true
   },

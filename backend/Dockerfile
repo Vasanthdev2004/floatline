@@ -10,10 +10,11 @@ COPY backend/scripts backend/scripts
 COPY backend/datasets backend/datasets
 WORKDIR /app/backend
 ENV PORT=8787 DB_PATH=/data/floatline.sqlite
-# The server runs as "node", so /data must belong to it before it becomes a volume: a new Docker
-# volume copies this owner, and a root-owned one would stop SQLite from opening.
+# The server runs as "node", so /data must belong to it before a volume is mounted there: a new
+# Docker volume copies this owner, and a root-owned one would stop SQLite from opening. Mount one
+# with `docker run -v floatline-data:/data`. No VOLUME line: Railway refuses it and mounts its own
+# volume as root, which RAILWAY_RUN_UID=0 handles there (docs/MAINNET.md, step 11).
 RUN mkdir -p /data && chown node:node /data
-VOLUME /data
 EXPOSE 8787
 USER node
 CMD ["node", "src/server.mjs"]
