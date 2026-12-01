@@ -33,7 +33,7 @@
 //   --state-dir <dir>          where progress is kept; default backend/.launch (gitignored)
 //   --config <file>            passed to apply-deployment: a rehearsal's scratch config.json
 //   --out <file>               passed to apply-deployment: a rehearsal's scratch manifest
-//   --website <url>            default https://floatline-sooty.vercel.app
+//   --website <url>            default https://floatline-app.vercel.app
 //   --no-build                 skip forge build; the artifact in contracts/out must be current
 //
 // Environment:
@@ -131,7 +131,7 @@ const { values: opts } = parseArgs({
     'state-dir': { type: 'string' },
     config: { type: 'string' },
     out: { type: 'string' },
-    website: { type: 'string', default: 'https://floatline-sooty.vercel.app' },
+    website: { type: 'string', default: 'https://floatline-app.vercel.app' },
     'no-build': { type: 'boolean', default: false },
     help: { type: 'boolean', default: false },
   },

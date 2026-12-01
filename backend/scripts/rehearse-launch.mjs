@@ -418,7 +418,7 @@ async function main() {
     must((await read(BSC_USDT, USDT_ABI, 'allowance', [safe, vault])) === 0n, 'the Safe approved nothing');
     const cfg = JSON.parse(readFileSync(config, 'utf8'));
     must(same(cfg.jobVault, vault) && cfg.deploymentBlock === afterDeploy.vault.block, 'config.json (scratch copy) has the JobVault and its deploy block');
-    must(same(cfg.merchant.address, MERCHANT) && cfg.website === 'https://floatline-sooty.vercel.app', 'config.json has the merchant wallet and the website');
+    must(same(cfg.merchant.address, MERCHANT) && cfg.website === 'https://floatline-app.vercel.app', 'config.json has the merchant wallet and the website');
     const manifest = JSON.parse(readFileSync(out, 'utf8'));
     must(
       manifest.chainId === 56 && same(manifest.contracts.JobVault.address, vault) && same(manifest.safe, safe) && same(manifest.deployer, WALLET),

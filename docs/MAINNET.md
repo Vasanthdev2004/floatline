@@ -424,7 +424,7 @@ cd backend
 npm ci --no-audit --no-fund
 npm run apply:deployment -- --broadcast ../contracts/broadcast/Deploy.s.sol/56/run-latest.json \
   --merchant <team wallet that receives dataset payments> \
-  --website https://floatline-sooty.vercel.app
+  --website https://floatline-app.vercel.app
 ```
 
 The broadcast must hold exactly one creation, JobVault; anything else is refused. With
@@ -671,7 +671,7 @@ read -rs FLOATLINE_LOGS_RPC_URL && export FLOATLINE_LOGS_RPC_URL
 docker run -d --name floatline-backend --restart unless-stopped \
   -p 127.0.0.1:8787:8787 -v floatline-data:/data \
   -e FLOATLINE_RPC_URL -e FLOATLINE_LOGS_RPC_URL \
-  -e CORS_ORIGIN=https://floatline-sooty.vercel.app \
+  -e CORS_ORIGIN=https://floatline-app.vercel.app \
   -e MERCHANT_ADDRESS=<team merchant wallet> \
   -e TEAM_ADDRESSES=<team wallet>,<team wallet> \
   -e DB_PATH=/data/floatline.sqlite \
@@ -692,7 +692,7 @@ railway init --name floatline && railway add --service floatline-api
 railway service link floatline-api
 railway variable set RAILWAY_DOCKERFILE_PATH=backend/Dockerfile --skip-deploys
 railway variable set RAILWAY_RUN_UID=0 --skip-deploys        # Railway mounts volumes as root
-railway variable set CORS_ORIGIN=https://floatline-sooty.vercel.app --skip-deploys
+railway variable set CORS_ORIGIN=https://floatline-app.vercel.app --skip-deploys
 railway volume add --mount-path /data                        # Git Bash: MSYS_NO_PATHCONV=1 first
 railway variable set FLOATLINE_LOGS_RPC_URL --stdin --skip-deploys   # paste, then Ctrl+D
 railway up --ci && railway domain
@@ -705,7 +705,7 @@ Railway sets `PORT` itself. Redeploy after a change to `skills/floatline/config.
 | --- | --- |
 | `FLOATLINE_RPC_URL` | RPC for reads, comma separated. Optional: defaults to `rpcUrls` in config.json. |
 | `FLOATLINE_LOGS_RPC_URL` | Keyed RPC for `eth_getLogs` that keeps logs back to `deploymentBlock`. Needed: a public node drops them within hours. |
-| `CORS_ORIGIN` | `https://floatline-sooty.vercel.app` |
+| `CORS_ORIGIN` | `https://floatline-app.vercel.app` |
 | `MERCHANT_ADDRESS` | The team wallet that receives dataset payments. An address only; the server holds no key. |
 | `TEAM_ADDRESSES` | Team wallets, comma separated, flagged as team on the holder count. |
 | `DB_PATH` | `/data/floatline.sqlite` (the image's default) |
@@ -719,7 +719,7 @@ The other settings in `backend/.env.example` have the right defaults.
 export API_URL=https://<api host>
 curl -s "$API_URL/health"
 curl -s "$API_URL/api/rules" | head -c 600; echo
-curl -s -D - -o /dev/null -H "Origin: https://floatline-sooty.vercel.app" "$API_URL/api/stats" | grep -i access-control-allow-origin
+curl -s -D - -o /dev/null -H "Origin: https://floatline-app.vercel.app" "$API_URL/api/stats" | grep -i access-control-allow-origin
 curl -s "$API_URL/api/jobs?limit=5" | head -c 400; echo
 curl -s "$API_URL/api/gate" | head -c 400; echo
 docker logs --tail 20 floatline-backend
@@ -776,7 +776,7 @@ nothing changes until the redeploy.
 
 ```
 API_HOST=${API_URL#https://}
-SITE=https://floatline-sooty.vercel.app
+SITE=https://floatline-app.vercel.app
 curl -s "$SITE/" | grep -o '/_next/static/[^"]*\.js' | sort -u | while read -r f; do
   curl -s "$SITE$f" | grep -q "$API_HOST" && echo "API URL is in $f"; done
 ```

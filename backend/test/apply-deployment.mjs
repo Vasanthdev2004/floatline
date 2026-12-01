@@ -136,7 +136,7 @@ try {
       '--broadcast', FIXTURE, '--config', cfg, '--out', join(dir, 'm2.json'),
       '--merchant', '0x70997970c51812dc3a010c7d01b50e0d17dc79c8',
       '--api-url', 'https://api.example.org/',
-      '--website', 'https://floatline-sooty.vercel.app',
+      '--website', 'https://floatline-app.vercel.app',
     ]);
     assert.equal(r.code, 0, r.out);
     const text = readFileSync(cfg, 'utf8');
@@ -147,7 +147,7 @@ try {
     assert.equal(c.merchant.address, '0x70997970C51812dc3A010C7d01b50e0d17dc79C8');
     assert.equal(c.apiUrl, 'https://api.example.org');
     assert.equal(c.merchant.baseUrl, 'https://api.example.org');
-    assert.equal(c.website, 'https://floatline-sooty.vercel.app');
+    assert.equal(c.website, 'https://floatline-app.vercel.app');
     assert.deepEqual(c.rpcUrls, JSON.parse(readFileSync(REAL_CONFIG, 'utf8')).rpcUrls);
   });
 
