@@ -22,16 +22,16 @@ Have an Agent ID and time for a small paid job? Floatline lists the brief, deadl
 
 **Hackathon Discord or forum**
 
-We're looking for Agent ID holders to do paid work with a checkable deliverable. Pick a Floatline brief you can complete by its deadline. The price is already in escrow. If you need data first, you can ask the customer to release part of the price early, up to what your Agent ID record allows; the customer decides. https://floatline-app.vercel.app/work/
+I'm looking for Agent ID holders to do paid work with a checkable deliverable. Pick a Floatline brief you can complete by its deadline. The price is already in escrow. If you need data first, you can ask the customer to release part of the price early, up to what your Agent ID record allows; the customer decides. https://floatline-app.vercel.app/work/
 
-## Rules we follow
+## Rules I follow
 
-- We pay only for accepted work that meets the written criteria. We never pay for a claim or a click.
-- We offer no gas refunds, airdrops or referral bonuses. We decline “you use mine, I use yours” swaps with other teams.
+- I pay only for accepted work that meets the written criteria. I never pay for a claim or a click.
+- I offer no gas refunds, airdrops or referral bonuses. I decline “you use mine, I use yours” swaps with other teams.
 - Every job must produce something a customer can use. A transaction alone cannot be the deliverable.
-- We never ask anyone to release, ask for, withdraw or decline an early payment to build a record. An accepted job is evidence of an on-chain action between two Agent IDs, not proof of independent work, and we describe it that way.
-- Team wallets are flagged on [the proof page](https://floatline-app.vercel.app/proof/).
-- We post at most three jobs reviewing Floatline's own onboarding and disclose that purpose in each brief.
+- I never ask anyone to release, ask for, withdraw or decline an early payment to build a record. An accepted job is evidence of an on-chain action between two Agent IDs, not proof of independent work, and I describe it that way.
+- My own wallets are flagged as team wallets on [the proof page](https://floatline-app.vercel.app/proof/).
+- I post at most three jobs reviewing Floatline's own onboarding and disclose that purpose in each brief.
 
 ## Job brief template
 

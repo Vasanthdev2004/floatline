@@ -9,12 +9,12 @@ BSC mainnet, chain 56, deployed on 2026-12-01.
 
 - **JobVault:** `0xB963298DB304bd78803ecDcbf84E4f643C8DbA08` ([BscScan](https://bscscan.com/address/0xB963298DB304bd78803ecDcbf84E4f643C8DbA08)). Deployed paused with the Safe as
   admin; the Safe then set the job cap to 5 USDT and unpaused it.
-- **Admin, the team Safe:** `0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3` ([BscScan](https://bscscan.com/address/0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3)). Safe 1.4.1 (SafeL2),
+- **Admin, the Safe:** `0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3` ([BscScan](https://bscscan.com/address/0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3)). Safe 1.4.1 (SafeL2),
   **one signer, threshold 1**, no modules, no guard.
-- **The Safe's signer:** `0x49a501aE562ca2278968FfC3c36E4CE12e688576` ([BscScan](https://bscscan.com/address/0x49a501aE562ca2278968FfC3c36E4CE12e688576)), a team wallet. It also
+- **The Safe's signer:** `0x49a501aE562ca2278968FfC3c36E4CE12e688576` ([BscScan](https://bscscan.com/address/0x49a501aE562ca2278968FfC3c36E4CE12e688576)), the builder's wallet. It also
   deployed JobVault.
 
-At launch the Safe has a single signer, so one team key signs every admin move listed below.
+At launch the Safe has a single signer, so one key, the builder's, signs every admin move listed below.
 Signers can be added to the Safe at any time, with no delay; this section will name each one
 when that happens. Moving the admin role to another address takes the 2-day handoff, visible on
 chain while it waits. The full deployment record is
@@ -22,7 +22,7 @@ chain while it waits. The full deployment record is
 
 ## Summary
 
-The team's Safe can pause new risk, set the per-job price cap within fixed bounds, rule on a
+The admin Safe can pause new risk, set the per-job price cap within fixed bounds, rule on a
 delivery the customer has disputed, refund an undelivered job or withdraw an unclaimed posted
 job after its deadline, and hand the admin role to another address with a 2-day delay. It
 cannot release, ask for or decline an early payment, withdraw anyone's ask, rule on a dispute in
@@ -30,8 +30,8 @@ a job where it is itself the customer or the operator, move escrow anywhere but 
 customer or operator, change who gets paid or how much, erase or edit credit history, upgrade
 the contract, or change the token or the registry. It does not choose whose jobs can carry an
 early release, and as admin it contributes no funds to another customer's job: an early release
-comes only out of that customer's own escrow. A team wallet, or the Safe itself when it holds an
-Agent ID, can post or take a job as an ordinary party, with its own USDT. The proof page's holder
+comes only out of that customer's own escrow. The builder's other wallets, or the Safe itself when it holds an
+Agent ID, can post or take a job as an ordinary party, with their own USDT. The proof page's holder
 count counts only transactions sent directly to JobVault, so a post sent through the Safe or
 another contract adds no holder to it; the page shows such a call in its separate "calls through
 another contract" total.
@@ -127,13 +127,13 @@ None of these exist in the code:
 
 ## Conflict of interest
 
-The team controls the Safe that resolves disputes, and team wallets, or the Safe itself when it
+Floatline is a solo build. The builder controls the Safe that resolves disputes, and the builder's own wallets (flagged as team wallets), or the Safe itself when it
 holds an Agent ID, can also post, fund or take jobs as ordinary parties with their own USDT. On
 the proof page a team wallet is flagged only on its holder row. A team wallet whose only direct
 calls to JobVault are ones that do not count, such as a refund, has no holder row and so shows no
 flag. A call sent through the Safe or another contract adds no holder to the holder count and is
 shown only in the page's "calls through another contract" total. This is not independent
-arbitration. A dispute that involves a team wallet is decided by the team, under
+arbitration. A dispute that involves one of the builder's wallets is decided by the builder, under
 the written [dispute policy](DISPUTE-POLICY.md), with the reason published. The Safe itself cannot rule on
 a job where it is the customer or the operator: the contract refuses that ruling. The contract
 sets no deadline for a ruling; the dispute policy says what that means.
@@ -164,7 +164,7 @@ sets no deadline for a ruling; the dispute policy says what that means.
 ## Off-chain services
 
 - **Data merchant and API** (`backend/`): holds no private key and has no login. It receives
-  USDT payments for datasets at a team wallet and reads the chain. It keeps a published file
+  USDT payments for datasets at one of the builder's wallets and reads the chain. It keeps a published file
   (a job's terms, a delivery, or a note on an ask, decline or release) only when its hash is
   already on chain. It cannot move anyone's funds.
 - **Website**: read-only. Nobody connects a wallet to it.

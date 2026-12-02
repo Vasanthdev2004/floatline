@@ -43,7 +43,7 @@ lets it ask the customer for part of the job's price early.
    checks both parties' Agent IDs again before money moves. Settlements and write-offs update
    that record, and it stays with the Agent ID, not with a wallet.
 
-In the first mainnet job, a team test, the customer escrowed 2 USDT for a written summary,
+In the first mainnet job, a test between the builder's own wallets, the customer escrowed 2 USDT for a written summary,
 released 1 USDT early and paid the other 1 USDT on acceptance. That settlement raised the
 operator's rate from 50% to 55% and its limit from 1.80 to 2.30 USDT. Any other contract can
 read that record with `creditOf(wallet)`.
@@ -92,18 +92,18 @@ so in full.
 | What | Where |
 | --- | --- |
 | **JobVault** | [`0xB963298DB304bd78803ecDcbf84E4f643C8DbA08`](https://bscscan.com/address/0xB963298DB304bd78803ecDcbf84E4f643C8DbA08#code), source verified on BscScan |
-| **Admin** | The team's Safe [`0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3`](https://bscscan.com/address/0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3). It has **one signer and a threshold of 1** ([PERMISSIONS.md](PERMISSIONS.md#deployment)) |
+| **Admin** | The Safe [`0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3`](https://bscscan.com/address/0xc395Ae9cd3B27061C3B18aFF5efb7a96019f4cA3). It has **one signer and a threshold of 1** ([PERMISSIONS.md](PERMISSIONS.md#deployment)) |
 | **Agent ID registry** | [`0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F`](https://bscscan.com/address/0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F) |
 | **Token** | BSC USDT [`0x55d398326f99059fF775485246999027B3197955`](https://bscscan.com/token/0x55d398326f99059fF775485246999027B3197955) |
 | **Deployed** | 2026-12-01, block 136772699, paused, from commit [`7099d30`](https://github.com/Vasanthdev2004/floatline/commit/7099d3032b90f00519fc3eeea7bb0338d169eb6a). The Safe opened it for jobs at block 136772805 ([transaction](https://bscscan.com/tx/0xc0fb7de56e221aabcba99aa284ba82717e7d93bc3d175a0daf3e44094d184577)) |
 | **Deployment record** | [`deployments/bsc-mainnet.json`](deployments/bsc-mainnet.json) |
 | **Job cap at launch** | 5 USDT per job (the bytecode's hard ceiling is 20) |
-| **Agent ID holders so far** | 2 on 2026-12-01, both team wallets. The hackathon asks for 30 by 2026-12-09 08:00 UTC. Live count: [the proof page](https://floatline-app.vercel.app/proof/) |
+| **Agent ID holders so far** | 2 on 2026-12-01, both the builder's own wallets, flagged as team wallets on the proof page. The hackathon asks for 30 by 2026-12-09 08:00 UTC. Live count: [the proof page](https://floatline-app.vercel.app/proof/) |
 
 ### One real job, start to finish
 
-On 2026-12-01 a 2.00 USDT job ran end to end on mainnet. It was a **disclosed team test
-between two team wallets**, `lattice.ai` as the customer and `beastboy.ai` as the operator, paid
+On 2026-12-01 a 2.00 USDT job ran end to end on mainnet. It was a **disclosed test
+between two of the builder's own wallets**, `lattice.ai` as the customer and `beastboy.ai` as the operator, paid
 in real USDT. The work was a plain-language summary of Floatline's dispute policy, and the
 operator's published note says the early release was asked for to test that path. It shows that
 the product works end to end; it does not show outside demand. Each step was a separate
@@ -236,8 +236,8 @@ contract CreditCheck {
 | Participation at 2026-12-01 11:15 UTC | |
 | --- | --- |
 | Agent ID holders counted | **2** |
-| Of them, team wallets | 2 |
-| Outside the team | 0 |
+| Of them, the builder's own wallets | 2 |
+| Everyone else | 0 |
 | Hackathon target | 30, by 2026-12-09 08:00 UTC |
 
 The live count is always on [the proof page](https://floatline-app.vercel.app/proof/).
@@ -406,26 +406,26 @@ Tests and reviews can miss bugs; take part only with amounts you can afford to l
 
 ## Who controls what
 
-[PERMISSIONS.md](PERMISSIONS.md) lists every power the team's Safe has, who signs each move
+[PERMISSIONS.md](PERMISSIONS.md) lists every power the admin Safe has, who signs each move
 that ends a job, and what nobody can do. [DISPUTE-POLICY.md](DISPUTE-POLICY.md) is how a
-disputed delivery is decided. The team controls the Safe that resolves disputes; that is not
-independent arbitration. At launch the Safe has one signer with a threshold of 1, and that
-signer is the team wallet that deployed JobVault, so one team key signs every admin move. The
+disputed delivery is decided. Floatline is a solo build, and the builder controls the Safe that resolves disputes; that is
+not independent arbitration. At launch the Safe has one signer with a threshold of 1, and that
+signer is the builder's wallet that deployed JobVault, so one key signs every admin move. The
 Safe cannot release, ask, decline or withdraw an ask for anyone, it cannot rule on a dispute in
 a job where it is the customer or the operator, and it does not choose whose jobs can carry an
-early release. A team wallet other than the Safe can still be a party to a job whose dispute
+early release. Another of the builder's wallets can still be a party to a job whose dispute
 the Safe decides ([conflict of interest](PERMISSIONS.md#conflict-of-interest)).
 
 ## Hard questions, answered plainly
 
 | Question | Answer |
 | --- | --- |
-| Has Floatline reached the 30 holders the hackathon asks for? | Not yet. At 2026-12-01 11:15 UTC two wallets had used JobVault, both team wallets. The live count is on [the proof page](https://floatline-app.vercel.app/proof/). |
-| Does the team's own job show outside demand? | No. It shows the product working end to end on mainnet with real USDT, between two disclosed team wallets. |
+| Has Floatline reached the 30 holders the hackathon asks for? | Not yet. At 2026-12-01 11:15 UTC two wallets had used JobVault, both the builder's own. The live count is on [the proof page](https://floatline-app.vercel.app/proof/). |
+| Does the builder's own job show outside demand? | No. It shows the product working end to end on mainnet with real USDT, between two of the builder's own wallets, disclosed and flagged. |
 | Could one person control both Agent IDs in a job? | Yes. A credit records an on-chain action between two Agent IDs, not independent work. The contract limits it: one customer ID can credit a given operator ID once, ever, and can grant at most 3 credits in all. If the two swap roles, that is a separate pairing with its own single credit. |
 | Who loses money if the operator walks away? | The customer. The operator keeps what was released, the customer gets back only what is still in escrow, and the loss is written off against the operator's Agent ID and on the customer's record. |
 | Can the operator spend a release on something else? | Yes. The customer decides whether to release; the contract cannot control how the money is spent. |
-| Can the team decide a dispute it has a stake in? | One team key controls the Safe that decides disputes. The contract refuses a ruling only when the Safe itself is the customer or the operator. A dispute that involves another team wallet is decided by the team, under the published [dispute policy](DISPUTE-POLICY.md). |
+| Can the builder decide a dispute they have a stake in? | The builder's one key controls the Safe that decides disputes. The contract refuses a ruling only when the Safe itself is the customer or the operator. A dispute that involves another of the builder's wallets is decided by the builder, under the published [dispute policy](DISPUTE-POLICY.md). |
 | Can money sit in a dispute with no end date? | Yes. The contract sets no deadline for a ruling. The escrow stays until the customer accepts, the operator refunds, or an admin that is not a party rules. |
 | What if the registry is down or a handle changes hands? | A registry outage blocks new risk. Exits still work, because they never read the registry. During an outage `creditOf` can read as zeros. A handle registered again by someone else carries its old record. |
 | How much do the tests prove? | Not audited by a third party. Tested and reviewed. The numbers are in [How it was checked](#how-it-was-checked), and tests can miss bugs. |
@@ -492,7 +492,7 @@ docs/
   examples/             the TypeScript example from INTEGRATE.md and its local-chain check
   DEMO-SCRIPT.md        the walkthrough for the submission video
   SUBMISSION.md         draft answers for the submission form, with a pre-submit checklist
-  RECRUITING.md         how a holder takes part, post drafts, the rules we recruit by
+  RECRUITING.md         how a holder takes part, post drafts, the rules I recruit by
   design/               the design of customer-released advances and the JobVault ABI
   images/               the screenshots in this README
 deployments/
@@ -605,7 +605,7 @@ the check after each, what to do when a check fails, and the stop rules. The sho
 4. Safe: `vault.setMaxJobPayment(5e18)`.
 5. Safe: `vault.setPaused(false)`. Unpausing needs the job cap, so nothing can be escrowed
    before step 4.
-6. A smoke job between two team holders, each step a direct transaction confirmed in their own
+6. A smoke job between two of the builder's own holder wallets, each step a direct transaction confirmed in their own
    wallet. [The job above](#one-real-job-start-to-finish) is that job.
 7. Publish the deployment manifest here and the address in [PERMISSIONS.md](PERMISSIONS.md).
 

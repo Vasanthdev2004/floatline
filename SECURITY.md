@@ -38,7 +38,7 @@ bugs.
   wallet. The contract bounds the amount by the operator's Agent ID record; it does not judge
   whether releasing is wise, and it does not check that the operator spends the money on the
   job.
-- **The team's Safe.** It is JobVault's admin. Its powers and their limits are listed in
+- **The admin Safe.** It is JobVault's admin. Its powers and their limits are listed in
   [PERMISSIONS.md](PERMISSIONS.md). In short:
   - The Safe decides disputed deliveries, under [DISPUTE-POLICY.md](DISPUTE-POLICY.md). Its
     choice is limited to settling what is still in escrow to the operator, with no credit, or
@@ -141,7 +141,7 @@ bugs.
   the 3-day review period and the 2-day admin timelock are long enough that this does not
   matter, except that a transaction sent in the last seconds before a deadline may land after
   it.
-- At launch the admin Safe has one signer with a threshold of 1, so a single team key signs
+- At launch the admin Safe has one signer with a threshold of 1, so a single key, the builder's, signs
   every admin move: pausing, the job cap, dispute rulings and the start of an admin handoff.
   The addresses are in [PERMISSIONS.md](PERMISSIONS.md#deployment).
 
@@ -191,5 +191,5 @@ source). 13 are `environment-read-across-mutation` in test files. The 11 on `src
 
 Open a private security advisory on the GitHub repository (Security tab, "Report a
 vulnerability"). If that is not available to you, open an issue that says a security problem
-exists, without the details, and we will arrange a private channel. Please do not post an
+exists, without the details, and I will arrange a private channel. Please do not post an
 exploit publicly before it is fixed.
